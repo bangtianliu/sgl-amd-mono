@@ -252,10 +252,12 @@ def test_each_unsupported_model_is_one_reason():
     "key",
     [
         registry.ShapeKey("target_verify", batch_size=2, tokens_per_request=2),
+        # the family routes up to 8 requests; SGLang's forward is faster from 7
+        registry.ShapeKey("target_verify", batch_size=7, tokens_per_request=4),
         registry.ShapeKey("target_verify", batch_size=9, tokens_per_request=4),
         registry.ShapeKey("decode", batch_size=4, tokens_per_request=1),
     ],
-    ids=["two tokens", "nine requests", "decode"],
+    ids=["two tokens", "seven requests", "nine requests", "decode"],
 )
 def test_a_step_the_launches_do_not_take_runs_the_models_forward(key):
     lm = _Lm()
@@ -265,8 +267,9 @@ def test_a_step_the_launches_do_not_take_runs_the_models_forward(key):
     assert lm.ran == [("ids", "positions", "batch", False, None)]
 
 
+@pytest.mark.parametrize("batch_size", [1, a3b.ROUTED_R], ids=["one request", "widest"])
 @pytest.mark.parametrize("mrope", [True, False], ids=["mrope", "text positions"])
-def test_a_routed_verify_rotates_by_the_positions_sglang_applies(mrope):
+def test_a_routed_verify_rotates_by_the_positions_sglang_applies(mrope, batch_size):
     # with images or video, MRoPE's positions differ from the sequence positions;
     # the kernel takes each request's sequence start from seq_lens
     lm = _Lm()
@@ -277,7 +280,9 @@ def test_a_routed_verify_rotates_by_the_positions_sglang_applies(mrope):
     launched = []
     runner = SimpleNamespace(launch=lambda fb, pos: launched.append(pos) or ("x", "h"))
     fb = SimpleNamespace(mrope_positions="mrope positions")
-    key = registry.ShapeKey("target_verify", batch_size=2, tokens_per_request=4)
+    key = registry.ShapeKey(
+        "target_verify", batch_size=batch_size, tokens_per_request=4
+    )
     out = a3b._Built(lm, runner).forward(registry.Plan(key=key), "ids", "positions", fb)
     assert launched == ["mrope positions" if mrope else "positions"]
     # the residual streams the MTP draft reads, as SGLang's forward hands them on

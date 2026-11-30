@@ -3,9 +3,10 @@
 and its forward (RFC #43949).
 
 SGLang's runtime switches the model's forward at attach: a routed EAGLE verify step
-(1 to 8 requests x 4 tokens, one draft chain of the checkpoint's MTP layer) runs
+(1 to 6 requests x 4 tokens, one draft chain of the checkpoint's MTP layer) runs
 ``_Built.forward`` here, which takes and returns what
-``Qwen4ExpForConditionalGeneration.forward`` does. The whole model runs in 11 launches
+``Qwen4ExpForConditionalGeneration.forward`` does; the family's routed steps of 7 and
+8 requests run SGLang's forward, which is faster there. The whole model runs in 11 launches
 (``gfx950/runner.py``): layer 0 behind the prelude (the token embedding and the PLE
 n-gram history), layers 1-3 behind layer 1's PLE, then 9 launches of 3 Gated DeltaNet
 + 1 QSA layers, the last followed by the model-level hyper-connection mixer. SGLang's
@@ -64,6 +65,9 @@ from sgl_amd_mono.qwen4_35b_a3b import (
 logger = logging.getLogger(__name__)
 
 MAX_R = 8  # requests a launch takes at most (``gfx950/config.MAX_R``)
+# requests a routed verify step takes: SGLang's forward is as fast at 6 requests and
+# faster from 7 (TP 1, ISL 8192 / OSL 1024: 7 -0.2%, 8 -3.1% output tok/s)
+ROUTED_R = 6
 TOKENS = 4  # rows a request: EAGLE's 3 draft steps + 1
 TP = 1
 # the verify widths: whole requests of 4 rows, up to 8 (32 rows)
@@ -346,7 +350,7 @@ class _Built:
         if (
             key.forward_mode != "target_verify"
             or key.tokens_per_request != TOKENS
-            or key.batch_size > MAX_R
+            or key.batch_size > ROUTED_R
         ):
             # an eager step the launches do not take: SGLang's forward
             return type(lm).forward(
@@ -404,7 +408,7 @@ def _build(model, hf_config, ctx) -> _Built:
         # SGLang's bf16 cast of its RoPE table, kept while the table is
         cos_sin=lambda: rope.cos_sin_cache_as(torch.bfloat16),
         ntok=TOKENS,
-        max_reqs=MAX_R,
+        max_reqs=ROUTED_R,
         eos_token_id=int(t.eos_token_id),
         device=m.embed_tokens.weight.device,
         fault=guard.fault_injection(0),
@@ -422,7 +426,7 @@ def _build(model, hf_config, ctx) -> _Built:
         "Qwen4-35B-A3B monokernel: %d launches a verify step; each batch size of %s "
         "compiles at its first forward (minutes on a cold FlyDSL cache)",
         len(runner.plans),
-        sorted(w // TOKENS for w in ctx.widths),
+        sorted(w // TOKENS for w in ctx.widths if w // TOKENS <= ROUTED_R),
     )
     return built
 

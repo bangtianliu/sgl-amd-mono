@@ -2,8 +2,9 @@
 
 The draft is the NEXTN layer the checkpoint ships; SGLang points EAGLE at it. A
 3-step, topk-1, 4-token chain makes a verify step 4 rows a request, so decode
-graphs at batch sizes 1 to 8 are the widths 4 to 32 the kernels serve. The arms
-differ only by the monokernel flag that bench_server.py adds.
+graphs at batch sizes 1 to 6 are the widths 4 to 24 the kernels serve (7 and 8 run
+SGLang's forward in both arms). The arms differ only by the monokernel flag that
+bench_server.py adds.
 """
 
 import os

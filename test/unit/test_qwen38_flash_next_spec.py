@@ -27,6 +27,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 
 import sgl_amd_mono
 from sgl_amd_mono.common.plan import key_tuple
+from sgl_amd_mono.qwen4_exp import spec as family
 from sgl_amd_mono.qwen38_flash_next import (
     HF_CONFIG,
     INDEXER_CONFIG,
@@ -79,7 +80,8 @@ def test_the_plugin_registers_the_target_and_the_draft():
     found, why = registry.find_spec(
         backend=sgl_amd_mono.BACKEND, architectures=[TARGET], isa="gfx950"
     )
-    assert found is q38.SPEC, why
+    # the Qwen4-Exp family spec, which selects this checkpoint's own
+    assert found is family.SPEC and family.model_spec(VL) is q38, why
     found, why = registry.find_spec(
         backend=sgl_amd_mono.BACKEND, architectures=[TARGET], isa="gfx942"
     )

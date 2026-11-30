@@ -57,6 +57,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     )
 
 from sgl_amd_mono.common.plan import BLOCKS
+from sgl_amd_mono.qwen38_flash_next import HF_CONFIG
 from sgl_amd_mono.qwen38_flash_next import spec as target
 
 logger = logging.getLogger(__name__)
@@ -107,6 +108,7 @@ SGLANG_READS = {
     "srt/speculative/draft_utils.py": ('"qsa"',),
     "srt/speculative/*.py": ("hidden_states",),
     "srt/runtime_context.py": ("get_parallel", '"tp_size"'),
+    "srt/configs/qwen3_next.py": ("hidden_size", "num_experts"),
 }
 
 # The draft runs on its own QSA backends whatever --speculative-draft-attention-backend
@@ -327,8 +329,12 @@ SPEC = MonoSpec(
     },
     features=frozenset({Feature.SPECULATIVE_DECODING}),
     # the launcher checks the target's requirements; a draft step is checked
-    # against these by the draft-step wrapper
-    requires=Requirements(attention_backends=DRAFT_ATTENTION_BACKENDS),
+    # against these by the draft-step wrapper. Another Qwen4-Exp checkpoint's draft
+    # (Qwen4-35B-A3B's) is not this launch's model: SGLang keeps its forward.
+    requires=Requirements(
+        attention_backends=DRAFT_ATTENTION_BACKENDS,
+        hf_config={k: HF_CONFIG[k] for k in ("hidden_size", "num_experts")},
+    ),
     numerics=target.NUMERICS,
     model_disable_reasons=_model_disable_reasons,
     build=_build,

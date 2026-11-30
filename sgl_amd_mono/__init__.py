@@ -42,10 +42,9 @@ SPECS = {
     ): "sgl_amd_mono.qwen35_a17b.spec:SPEC",
     # the MTP draft routes its own steps (qwen38_flash_next/draft.py)
     ("Qwen4ExpForCausalLMMTP", None): "sgl_amd_mono.qwen38_flash_next.draft:SPEC",
-    (
-        "Qwen4ExpForConditionalGeneration",
-        None,
-    ): "sgl_amd_mono.qwen38_flash_next.spec:SPEC",
+    # Qwen3.8-Flash-Next and Qwen4-35B-A3B share the architecture: the spec selects
+    # the checkpoint's own (qwen4_exp/spec.py)
+    ("Qwen4ExpForConditionalGeneration", None): "sgl_amd_mono.qwen4_exp.spec:SPEC",
     ("MuseSparkForConditionalGeneration", None): "sgl_amd_mono.muse_spark.spec:SPEC",
     ("DFlash2DraftModel", None): "sgl_amd_mono.muse_spark.draft:SPEC",
 }

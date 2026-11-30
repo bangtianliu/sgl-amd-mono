@@ -27,6 +27,7 @@ The library implements SGLang's monokernel interface ([RFC #43949](https://githu
 | Qwen3.5-397B-A17B-FP8 | MI355X (gfx950) | 4, 8 (MTP verify: 4) | Decode steps of up to 8 rows, and EAGLE/MTP target-verify steps of up to 8 requests x 4 draft tokens: every layer's norms, FP8 quants and dense projections, and the 45 GDN layers' conv and gated delta (two launches a GDN layer in decode, three in verify). Attention, the MoE and the MTP draft run SGLang's kernels. See [its README](sgl_amd_mono/qwen35_a17b/README.md) |
 | Qwen3.8-2.4T-A95B (MXFP4 experts) | MI355X (gfx950) | 8 | All 92 layers in decode steps of up to 8 rows, and the layer tail (K2) of all 92 in NEXTN verify steps of up to 8 rows |
 | Qwen3.8-Flash-Next (MXFP4) | MI355X (gfx950) | 1 | The whole model (48 layers in 13 launches) in NEXTN verify steps of up to 8 requests x 4 tokens; the MTP draft's draft extend (up to 8 x 4 rows) and draft decode steps (up to 8 x 1) are routed to its launch |
+| Qwen4-35B-A3B (BF16) | MI355X (gfx950) | 1 | EAGLE verify steps of up to 8 requests x 4 tokens are routed to its spec, whose forward runs SGLang's layers until its kernels land; the MTP draft keeps SGLang's forward |
 
 ### Design
 
@@ -301,12 +302,16 @@ sgl-amd-mono/
 │   │   ├── spec.py      # spec and forward
 │   │   ├── check.py     # SGLANG_AMD_MONO_CHECK: each layer against SGLang's own
 │   │   └── gfx950/      # kernels and launch runner
-│   └── qwen38_flash_next/
-│       ├── README.md    # how the kernel works, stage by stage
-│       ├── spec.py      # target model: spec and forward
-│       ├── draft.py     # MTP draft: spec and forward
-│       ├── check.py     # SGLANG_AMD_MONO_CHECK: weights and each step against SGLang's own
-│       └── gfx950/      # kernel, layer views and launch runner
+│   ├── qwen38_flash_next/
+│   │   ├── README.md    # how the kernel works, stage by stage
+│   │   ├── spec.py      # target model: spec and forward
+│   │   ├── draft.py     # MTP draft: spec and forward (Flash-Next's shape only)
+│   │   ├── check.py     # SGLANG_AMD_MONO_CHECK: weights and each step against SGLang's own
+│   │   └── gfx950/      # kernel, layer views and launch runner
+│   ├── qwen4_35b_a3b/   # Qwen4-35B-A3B (BF16)
+│   │   └── spec.py      # spec and forward
+│   └── qwen4_exp/
+│       └── spec.py      # Qwen4-Exp family spec: selects Flash-Next's or Qwen4-35B-A3B's
 └── test/
     ├── unit/            # CPU: the specs and the SGLang interface contract
     ├── kernels/         # GPU: each launch against SGLang's reference ops

@@ -21,4 +21,6 @@ sgl_amd_mono/qwen35_a17b/ @yichiche
 **/*qwen35_a17b* @yichiche
 **/*qwen38_a95b_mxfp4* @yichiche
 **/*qwen38_flash_next* @yichiche
+**/*qwen4_35b_a3b* @yichiche
+sgl_amd_mono/qwen4_exp/ @yichiche
 **/*qwen3_8_dense* @yichiche

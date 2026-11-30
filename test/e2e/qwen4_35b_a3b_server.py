@@ -24,6 +24,9 @@ ARGS = [
     "--max-running-requests",
     "16",
     "--disable-radix-cache",
+    # the monokernel's index selection covers 294,848 tokens; the checkpoint allows 1M
+    "--context-length",
+    "262144",
     "--model-loader-extra-config",
     '{"enable_multithread_load": true}',
     "--cuda-graph-config",

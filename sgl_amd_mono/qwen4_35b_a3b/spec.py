@@ -5,18 +5,32 @@ and its forward (RFC #43949).
 SGLang's runtime switches the model's forward at attach: a routed EAGLE verify step
 (1 to 8 requests x 4 tokens, one draft chain of the checkpoint's MTP layer) runs
 ``_Built.forward`` here, which takes and returns what
-``Qwen4ExpForConditionalGeneration.forward`` does. The forward runs SGLang's own
-layers; the gfx950 kernels that replace them land one at a time behind check mode,
-so every routed step keeps SGLang's numerics until a kernel is measured against
-them. The whole model runs on one GPU (TP 1): 105 GB of BF16 weights.
+``Qwen4ExpForConditionalGeneration.forward`` does. The whole model runs in 11 launches
+(``gfx950/runner.py``): layer 0 behind the prelude (the token embedding and the PLE
+n-gram history), layers 1-3 behind layer 1's PLE, then 9 launches of 3 Gated DeltaNet
++ 1 QSA layers, the last followed by the model-level hyper-connection mixer. SGLang's
+logits processor closes the step, and the residual streams after the last layer are
+the hidden states the MTP draft reads, as SGLang's forward hands them on. The whole
+model runs on one GPU (TP 1): 105 GB of BF16 weights.
 
-The draft (``Qwen4ExpForCausalLMMTP``) keeps SGLang's forward: the draft spec of the
-architecture is Flash-Next's, which requires Flash-Next's shape.
+The kernels read SGLang's experts in place (AITER's (16, 16) shuffle of the BF16
+FusedMoE params), and copies packed for the MFMA tiles of every other weight they
+GEMM: the projections, the hyper-connection mixers and the router (with the shared
+expert's gate), logged at startup. The draft (``Qwen4ExpForCausalLMMTP``) keeps
+SGLang's forward: the draft spec of the architecture is Flash-Next's, which requires
+Flash-Next's shape.
+
+``SGLANG_AMD_MONO_CHECK=1`` checks the weights the launches read of three layers
+against the checkpoint at build, then runs SGLang's own forward of every eager routed
+step first and logs the differences of the launches' logits and hidden states
+(``check.py``).
 """
 
 from __future__ import annotations
 
+import importlib.util
 import logging
+import os
 
 import torch
 
@@ -40,16 +54,21 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     )
 
 from sgl_amd_mono.common.plan import BLOCKS
-from sgl_amd_mono.qwen4_35b_a3b import HF_CONFIG, INDEXER_CONFIG, LAYER_PATTERN
+from sgl_amd_mono.qwen4_35b_a3b import (
+    HF_CONFIG,
+    INDEXER_CONFIG,
+    LAYER_PATTERN,
+    MAX_CTX,
+)
 
 logger = logging.getLogger(__name__)
 
-MAX_R = 8  # requests a routed verify step takes at most
+MAX_R = 8  # requests a launch takes at most (``gfx950/config.MAX_R``)
 TOKENS = 4  # rows a request: EAGLE's 3 draft steps + 1
 TP = 1
 # the verify widths: whole requests of 4 rows, up to 8 (32 rows)
 WIDTHS = tuple(range(TOKENS, MAX_R * TOKENS + 1, TOKENS))
-# the GDN SSM state dtypes the forward takes
+# the kernel's GDN SSM state dtypes (``gfx950/config.MonoBuild.ssm_bf16``)
 SSM_DTYPES = (torch.float32, torch.bfloat16)
 
 # The SGLang names this module reads, by file under the sglang package (``f(p)``: a
@@ -63,10 +82,12 @@ SGLANG_READS = {
         "Numerics",
         "NumericsKind",
         "Requirements",
-        "forward_mode",
-        "tokens_per_request",
         "batch_size",
+        "tokens_per_request",
+        "forward_mode",
         "widths",
+        "deadline_s",
+        "copies",
     ),
     "srt/kernel_plugins/amd/binding.py|srt/monokernels/runtime.py": (
         '"target_verify"',
@@ -78,9 +99,15 @@ SGLANG_READS = {
         "speculative_num_draft_tokens",
         "enable_linear_replayssm",
         "enable_linear_replayssm_spec",
+        "ple_offload_embedding",
+        "disable_shared_experts_fusion",
         "moe_runner_backend",
+        "enable_paged_experts",
+        "enable_w4a4_mxfp4_megamoe",
+        "expert_distribution_recorder_mode",
         "kv_cache_dtype",
         "enable_hisparse",
+        "context_length",
     ),
     # NEXTN resolves to EAGLE
     "srt/arg_groups/speculative_hook.py": ('"EAGLE"', '"NEXTN"'),
@@ -114,36 +141,59 @@ SGLANG_READS = {
         "linear_key_head_dim",
         "linear_value_head_dim",
         "linear_conv_kernel_dim",
+        "max_position_embeddings",
     ),
     "srt/configs/mamba_utils.py": ("mamba2_state_dtype", "conv", "temporal"),
-    "srt/environ.py": ("SGLANG_USE_AITER", "SGLANG_ENABLE_PP_SPEC"),
+    "srt/configs/model_config.py": ("context_len",),
+    "srt/environ.py": (
+        "SGLANG_USE_AITER",
+        "SGLANG_SIMULATE_UNIFORM_EXPERTS",
+        "SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS",
+        "SGLANG_ENABLE_PP_SPEC",
+    ),
     "srt/runtime_context.py": (
         "get_parallel",
+        "process_model_config",
         '"tp_size"',
         '"pp_size"',
         '"attn_cp_size"',
         '"moe_ep_size"',
     ),
+    "srt/layers/rotary_embedding/base.py": ("cos_sin_cache_as",),
     "srt/layers/vocab_parallel_embedding.py": ("weight",),
     "srt/models/qwen3_5.py": (
         "layers",
         "embed_tokens",
         "linear_attn",
+        "rotary_emb",
         "start_layer",
         "end_layer",
     ),
     "srt/models/qwen3_vl.py": (
         "model",
+        "lm_head",
+        "logits_processor",
+        "pooler",
         "capture_aux_hidden_states",
         "forward(get_embedding)",
         "forward(pp_proxy_tensors)",
     ),
-    "srt/models/qwen4_exp.py": ("Qwen4ExpForConditionalGeneration", "ple", "is_qsa"),
+    "srt/models/qwen4_exp.py": (
+        "Qwen4ExpForConditionalGeneration",
+        "hyper_connection_mixer",
+        "last_hc_hidden_states",
+        "is_mrope_enabled",
+        "ple",
+        "is_qsa",
+    ),
+    "srt/layers/logits_processor.py": ("hidden_states",),
+    "srt/model_executor/forward_batch_info.py": ("mrope_positions",),
 }
 
-# The routed forward against SGLang's forward of the same eager verify step (check
-# mode), on the step's worst row: SGLang's own run-to-run spread on this model,
-# until each kernel's measured bounds replace them.
+# The launches' logits and hidden states (the residual streams after the last
+# layer) against SGLang's forward of the same eager verify step (check mode), on the
+# step's worst row. Flash-Next's bounds, which catch row, slot or request mix-ups,
+# garbage layouts and NaN, until this model's check-mode runs measure its own.
 NUMERICS = Numerics(
     NumericsKind.TOLERANCE,
     {
@@ -170,20 +220,34 @@ def is_35b_a3b(hf_config) -> bool:
     )
 
 
+def _has_flydsl() -> bool:
+    return importlib.util.find_spec("flydsl") is not None
+
+
 def _kinds(text) -> list[str]:
-    """The layer kinds: ``gdn`` (linear attention) or ``qsa``."""
+    """The kernel's layer kinds: ``gdn`` (linear attention) or ``qsa``."""
     return ["qsa" if t == "full_attention" else "gdn" for t in text.layer_types]
+
+
+def _context_reason(context_len) -> list[str]:
+    if context_len is not None and context_len + 64 > MAX_CTX:
+        return [
+            f"context length {context_len}: the index selection covers {MAX_CTX - 64}"
+            " tokens (serve with --context-length <= that)"
+        ]
+    return []
 
 
 def _config_disable_reasons(cfg, hf_config) -> list[str]:
     """What ``SPEC.requires`` cannot state: the nested text config (its shapes and
-    layer pattern), the checkpoint's dtype and the GDN state dtypes."""
+    layer pattern), the checkpoint's dtype, the GDN state dtypes, the context length,
+    and FlyDSL."""
     from sglang.srt.configs.mamba_utils import mamba2_state_dtype
 
     t = _text(hf_config)
     want = {**HF_CONFIG, **INDEXER_CONFIG}
     reasons = [
-        f"config {k}={getattr(t, k, None)!r}, the forward is built for {v!r}"
+        f"config {k}={getattr(t, k, None)!r}, the kernel is built for {v!r}"
         for k, v in want.items()
         if getattr(t, k, None) != v
     ]
@@ -191,7 +255,7 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
     pattern = list(LAYER_PATTERN) * (HF_CONFIG["num_hidden_layers"] // 4)
     if layer_types != pattern:
         reasons.append(
-            "layer_types: the forward runs 3 linear-attention layers, then a "
+            "layer_types: the kernel runs 3 linear-attention layers, then a "
             "full-attention one, over 40 layers"
         )
     quant = getattr(hf_config, "quantization_config", None) or {}
@@ -202,14 +266,22 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
     dtypes = mamba2_state_dtype(hf_config)
     if dtypes.conv != torch.bfloat16 or dtypes.temporal not in SSM_DTYPES:
         reasons.append(
-            f"GDN states conv {dtypes.conv}, SSM {dtypes.temporal}: the forward "
+            f"GDN states conv {dtypes.conv}, SSM {dtypes.temporal}: the kernel "
             "reads a bf16 conv state and an f32 or bf16 SSM state"
         )
+    reasons += _context_reason(
+        getattr(cfg, "context_length", None)
+        or getattr(t, "max_position_embeddings", None)  # fmt: skip
+    )
+    if not _has_flydsl():
+        reasons.append("needs FlyDSL")
     return reasons
 
 
 def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
-    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.runtime_context import get_parallel, process_model_config
+
+    from sgl_amd_mono.qwen4_35b_a3b.gfx950 import weights
 
     m, p = model.model, get_parallel()
     reasons = []
@@ -217,7 +289,7 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
     if widths != (1, 1, 1, 1):
         reasons.append(
             f"TP {p.tp_size} / PP {p.pp_size} / CP {p.attn_cp_size} / EP "
-            f"{p.moe_ep_size}: the forward runs the whole model on one GPU"
+            f"{p.moe_ep_size}: the launches run the whole model on one GPU"
         )
     if getattr(model, "capture_aux_hidden_states", False):
         reasons.append("auxiliary hidden states (EAGLE3 / DFLASH): none are captured")
@@ -230,24 +302,33 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
         if is_gdn != (kind == "gdn") or (kind == "qsa" and not getattr(layer, "is_qsa", False)):  # fmt: skip
             reasons.append(f"layer {i}: not the {kind} layer the config declares")
             continue
-        if (getattr(layer, "ple", None) is not None) != (i == 1):
-            reasons.append(f"layer {i}: the forward runs PLE on layer 1 only")
+        has_ple = getattr(layer, "ple", None) is not None
+        if has_ple != (i == 1):
+            reasons.append(f"layer {i}: the kernel runs PLE on layer 1 only")
+        reasons += weights.layer_reasons(layer, i, kind)
+    if getattr(m.layers[1], "ple", None) is not None:
+        reasons += weights.ngram_reasons(m.layers[1].ple)
+    reasons += weights.mixer_reasons(getattr(m, "hyper_connection_mixer", None))
     emb = getattr(getattr(m, "embed_tokens", None), "weight", None)
     if (
         not isinstance(emb, torch.Tensor)
         or emb.dtype != torch.bfloat16
         or emb.dim() != 2
         or emb.shape[1] != HF_CONFIG["hidden_size"]
+        or not emb.is_contiguous()
     ):
-        reasons.append("the token embedding must be a bf16 table of the hidden size")
-    return reasons
+        reasons.append("the token embedding must be one contiguous bf16 table")
+    if not hasattr(getattr(m.layers[3], "rotary_emb", None), "cos_sin_cache_as"):
+        reasons.append("layer 3: no rotary embedding with a bf16 cos / sin table")
+    return reasons + _context_reason(process_model_config().context_len)
 
 
 class _Built:
-    """The routed forward of a verify step."""
+    """The monokernels: the runner and the forward."""
 
-    def __init__(self, lm):
-        self.lm = lm
+    def __init__(self, lm, runner):
+        self.lm, self.runner = lm, runner
+        self.check = os.environ.get("SGLANG_AMD_MONO_CHECK", "0") == "1"
 
     def forward(
         self,
@@ -261,33 +342,102 @@ class _Built:
         **__,
     ):
         """``Qwen4ExpForConditionalGeneration.forward`` for a routed verify step."""
-        lm = self.lm
-        return type(lm).forward(
-            lm, input_ids, positions, forward_batch, get_embedding, pp_proxy_tensors
-        )
+        lm, key = self.lm, plan.key
+        if (
+            key.forward_mode != "target_verify"
+            or key.tokens_per_request != TOKENS
+            or key.batch_size > MAX_R
+        ):
+            # an eager step the launches do not take: SGLang's forward
+            return type(lm).forward(
+                lm, input_ids, positions, forward_batch, get_embedding, pp_proxy_tensors
+            )
+        checking = self.check and not torch.cuda.is_current_stream_capturing()
+        ref = None
+        if checking:
+            from sgl_amd_mono.qwen4_35b_a3b import check
+
+            ref = check.reference(
+                lm, input_ids, positions, forward_batch, self.runner.kinds
+            )
+        # the RoPE positions SGLang's forward applies: MRoPE positions [3, rows]
+        # where enabled (they differ from the sequence positions with images or
+        # video)
+        pos = forward_batch.mrope_positions if lm.is_mrope_enabled else positions
+        x, hidden = self.runner.launch(forward_batch, pos)
+        # the VL model's forward hands the streams on, as SGLang's does
+        lm.model.last_hc_hidden_states = hidden
+        if get_embedding:
+            return lm.pooler(x, forward_batch)
+        out = lm.logits_processor(input_ids, x, lm.lm_head, forward_batch, None)
+        out.hidden_states = hidden
+        if ref is not None:
+            from sgl_amd_mono.qwen4_35b_a3b import check
+
+            check.compare(ref, out, forward_batch)
+        return out
 
 
 def _build(model, hf_config, ctx) -> _Built:
+    from sgl_amd_mono.common import guard
+    from sgl_amd_mono.qwen4_35b_a3b.gfx950 import weights
+    from sgl_amd_mono.qwen4_35b_a3b.gfx950.runner import VerifyRunner
+
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Qwen4-35B-A3B monokernel: build inside a capture")
-    logger.info(
-        "Qwen4-35B-A3B monokernel: verify steps of %s requests x %d tokens run "
-        "SGLang's layers",
-        sorted(w // TOKENS for w in ctx.widths),
-        TOKENS,
+    t, m = _text(hf_config), model.model
+    kinds = _kinds(t)
+    params = weights.param_ptrs(model)
+    layers = {
+        i: weights.layer_views(m.layers[i], i, kind, ctx.copies, params)
+        for i, kind in enumerate(kinds)
+    }
+    final = weights.mixer_views(m.hyper_connection_mixer, ctx.copies, params)
+    ngram = weights.ngram_views(m.layers[1].ple, ctx.copies, params)
+    rope = m.layers[3].rotary_emb
+    runner = VerifyRunner(
+        kinds=kinds,
+        layers=layers,
+        final=final,
+        ngram=ngram,
+        embed_w=m.embed_tokens.weight,
+        # SGLang's bf16 cast of its RoPE table, kept while the table is
+        cos_sin=lambda: rope.cos_sin_cache_as(torch.bfloat16),
+        ntok=TOKENS,
+        max_reqs=MAX_R,
+        eos_token_id=int(t.eos_token_id),
+        device=m.embed_tokens.weight.device,
+        fault=guard.fault_injection(0),
     )
-    return _Built(model)
+    runner.set_deadline(ctx.deadline_s)
+    built = _Built(model, runner)
+    if built.check:
+        from sgl_amd_mono.qwen4_35b_a3b import check
+
+        check.weights(model, kinds, layers)
+    # The launches compile the cache strides in, and SGLang sizes the caches after
+    # the build: each batch size's launches compile at its first forward (the
+    # decode graph runner's eager warmup), then come from FlyDSL's disk cache.
+    logger.info(
+        "Qwen4-35B-A3B monokernel: %d launches a verify step; each batch size of %s "
+        "compiles at its first forward (minutes on a cold FlyDSL cache)",
+        len(runner.plans),
+        sorted(w // TOKENS for w in ctx.widths),
+    )
+    return built
 
 
 SPEC = MonoSpec(
-    name="qwen4_35b_a3b",
+    name="qwen4_35b_a3b_hip",
     devices={
         "gfx950": DeviceLimits(widths=WIDTHS, tp_sizes=(TP,), resident_blocks=BLOCKS)
     },
-    # the forward serves EAGLE target verify steps only
+    # the launches serve EAGLE target verify steps only
     features=frozenset({Feature.SPECULATIVE_DECODING}),
     requires=Requirements(
         dtypes=frozenset({"bfloat16"}),
+        # the launches replace every attention of a routed step, and SGLang runs its
+        # GDN + QSA hybrid for the rest
         attention_backends=frozenset({"triton", "aiter"}),
         server_args={
             # the checkpoint's MTP layer (NEXTN resolves to EAGLE): verify steps of
@@ -296,20 +446,35 @@ SPEC = MonoSpec(
             "speculative_eagle_topk": frozenset({1}),
             "speculative_num_steps": frozenset({3}),
             "speculative_num_draft_tokens": frozenset({4}),
-            # the verify writes every draft token's GDN state to the verify
-            # scratch; ReplaySSM keeps none
+            # the launches read the committed GDN state and write every draft
+            # token's state to the verify scratch; ReplaySSM keeps neither
             "enable_linear_replayssm": frozenset({False}),
             "enable_linear_replayssm_spec": frozenset({False}),
-            # the experts in AITER's fused MoE layout
+            # the prelude gathers the PLE n-gram table on the GPU
+            "ple_offload_embedding": frozenset({None, False}),
+            # the shared expert runs as expert 256 of the fused BF16 experts
+            "disable_shared_experts_fusion": frozenset({False}),
+            # the experts in AITER's (16, 16) shuffle, read in place
             "moe_runner_backend": frozenset({"auto", "aiter"}),
-            # bf16 K / V
+            # both lay the experts out otherwise
+            "enable_paged_experts": frozenset({False}),
+            "enable_w4a4_mxfp4_megamoe": frozenset({False}),
+            # the launches record no expert distribution
+            "expert_distribution_recorder_mode": frozenset({None}),
+            # the launches write bf16 K / V
             "kv_cache_dtype": frozenset({"auto", "bfloat16"}),
-            # HiSparse maps the logical KV slots to device rows
+            # HiSparse maps the logical KV slots to device rows; the launches
+            # write raw slots
             "enable_hisparse": frozenset({False}),
         },
         env={
+            # AITER's shuffled BF16 experts, read in place
             "SGLANG_USE_AITER": True,
-            # PP spec remaps verify scratch rows; request r's rows are row r
+            # benchmark routing overrides: the launches route with the model's router
+            "SGLANG_SIMULATE_UNIFORM_EXPERTS": False,
+            "SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS": False,
+            # PP spec remaps verify scratch rows; the launches index request r's
+            # intermediate SSM / conv / PLE rows as row r
             "SGLANG_ENABLE_PP_SPEC": False,
         },
     ),

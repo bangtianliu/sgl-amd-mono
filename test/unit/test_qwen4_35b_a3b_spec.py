@@ -16,9 +16,13 @@ try:
 except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     from sglang.srt.monokernels import spec as registry
 
+from test_qwen4_35b_a3b_views import _hc as view_hc  # noqa: E402
+from test_qwen4_35b_a3b_views import _layer as view_layer  # noqa: E402
+
 import sgl_amd_mono
-from sgl_amd_mono.qwen4_35b_a3b import HF_CONFIG, INDEXER_CONFIG, LAYER_PATTERN
+from sgl_amd_mono.qwen4_35b_a3b import HF_CONFIG, INDEXER_CONFIG, LAYER_PATTERN, MAX_CTX
 from sgl_amd_mono.qwen4_35b_a3b import spec as a3b
+from sgl_amd_mono.qwen4_35b_a3b.gfx950 import layout as LY
 from sgl_amd_mono.qwen4_exp import spec as family
 from sgl_amd_mono.qwen38_flash_next import HF_CONFIG as Q38_CONFIG
 from sgl_amd_mono.qwen38_flash_next import INDEXER_CONFIG as Q38_INDEXER
@@ -41,7 +45,8 @@ FLASH_NEXT = SimpleNamespace(
     architectures=[TARGET],
     quantization_config={"quant_method": "quark"},
 )
-CFG = SimpleNamespace(context_length=None)
+# the server arguments the spec reads: the e2e servers' --context-length
+CFG = SimpleNamespace(context_length=262144)
 
 
 def _replace(ns, **changes):
@@ -97,11 +102,29 @@ def test_sglang_routes_both_models_by_the_same_limits():
     assert a3b.SPEC.widths("gfx950") == (4, 8, 12, 16, 20, 24, 28, 32)
     assert a3b.SPEC.api_version == registry.MONOKERNEL_API_VERSION
     assert registry.Feature.SPECULATIVE_DECODING in family.SPEC.features
+    # the spec's context bound is the kernel's
+    assert MAX_CTX == LY.MAX_CTX
 
 
 # ------------------------------------------------------------------- configs
+def _config_reasons(cfg=CFG, hf_config=VL, flydsl=True):
+    with mock.patch.object(a3b, "_has_flydsl", return_value=flydsl):
+        return a3b._config_disable_reasons(cfg, hf_config)
+
+
 def test_the_35b_a3b_config_is_accepted():
-    assert a3b._config_disable_reasons(CFG, VL) == []
+    assert _config_reasons() == []
+
+
+def test_the_context_is_bounded_by_the_index_selection():
+    # without --context-length the checkpoint's 1,048,576 positions are past it
+    assert len(_config_reasons(_replace(CFG, context_length=None))) == 1
+    assert _config_reasons(_replace(CFG, context_length=MAX_CTX - 64)) == []
+    assert len(_config_reasons(_replace(CFG, context_length=MAX_CTX - 63))) == 1
+
+
+def test_flydsl_is_required():
+    assert len(_config_reasons(flydsl=False)) == 1
 
 
 @pytest.mark.parametrize(
@@ -124,12 +147,12 @@ def test_the_35b_a3b_config_is_accepted():
     ],
 )
 def test_each_unsupported_config_is_one_reason(hf_config):
-    assert len(a3b._config_disable_reasons(CFG, hf_config)) == 1
+    assert len(_config_reasons(hf_config=hf_config)) == 1
 
 
 def _server_args(**changes):
     args = {arg: next(iter(ok)) for arg, ok in a3b.SPEC.requires.server_args.items()}
-    return SimpleNamespace(**{**args, "context_length": None, **changes})
+    return SimpleNamespace(**{**args, "context_length": CFG.context_length, **changes})
 
 
 def _family_reasons(cfg):
@@ -145,6 +168,7 @@ def _family_reasons(cfg):
             overrides, "attention_backends_of", return_value=("aiter", "aiter")
         ),
         mock.patch.dict(os.environ, {"SGLANG_USE_AITER": "1"}),
+        mock.patch.object(a3b, "_has_flydsl", return_value=True),
     ):
         return family._config_disable_reasons(cfg, VL)
 
@@ -156,23 +180,21 @@ def test_the_dispatcher_checks_the_selected_specs_requirements():
 
 
 # -------------------------------------------------------------------- models
-def _layer(kind, ple=False):
-    layer = SimpleNamespace(ple=SimpleNamespace() if ple else None)
-    if kind == "gdn":
-        layer.linear_attn = SimpleNamespace()
-    else:
-        layer.linear_attn, layer.is_qsa = None, True
-    return layer
-
-
 def _model(**changes):
+    """The model as SGLang loads it: the layers of test_qwen4_35b_a3b_views on the
+    meta device, the QSA layers with their rotary embedding."""
     kinds = ["qsa" if t == "full_attention" else "gdn" for t in TEXT.layer_types]
-    layers = [_layer(k, ple=i == 1) for i, k in enumerate(kinds)]
+    layers = [view_layer(k, ple=i == 1) for i, k in enumerate(kinds)]
+    for layer, kind in zip(layers, kinds):
+        if kind == "qsa":
+            layer.linear_attn = None
+            layer.rotary_emb = SimpleNamespace(cos_sin_cache_as=lambda dtype: None)
     emb = torch.empty(248320, 2048, dtype=torch.bfloat16, device="meta")
     m = SimpleNamespace(
         layers=layers,
         start_layer=0,
         end_layer=len(layers),
+        hyper_connection_mixer=view_hc(),
         embed_tokens=SimpleNamespace(weight=emb),
     )
     lm = SimpleNamespace(model=m, capture_aux_hidden_states=False)
@@ -181,9 +203,15 @@ def _model(**changes):
     return lm
 
 
-def _model_reasons(lm, tp=1):
+def _model_reasons(lm, tp=1, context_len=262144):
     parallel = SimpleNamespace(tp_size=tp, pp_size=1, attn_cp_size=1, moe_ep_size=1)
-    with mock.patch("sglang.srt.runtime_context.get_parallel", return_value=parallel):
+    with (
+        mock.patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
+        mock.patch(
+            "sglang.srt.runtime_context.process_model_config",
+            return_value=SimpleNamespace(context_len=context_len),
+        ),
+    ):
         return a3b._model_disable_reasons(lm, VL, {})
 
 
@@ -193,9 +221,18 @@ def test_the_model_is_accepted():
 
 def test_each_unsupported_model_is_one_reason():
     assert len(_model_reasons(_model(), tp=2)) == 1
+    assert len(_model_reasons(_model(), context_len=MAX_CTX)) == 1
     assert len(_model_reasons(_model(capture_aux_hidden_states=True))) == 1
     lm = _model()
-    lm.model.layers[5].ple = SimpleNamespace()
+    lm.model.layers[5].ple = lm.model.layers[1].ple
+    assert len(_model_reasons(lm)) == 1
+    lm = _model()
+    lm.model.layers[0].linear_attn.in_proj_qkvz.weight = torch.empty(
+        12288, 2048, dtype=torch.float16, device="meta"
+    )
+    assert len(_model_reasons(lm)) == 1
+    lm = _model()
+    del lm.model.layers[3].rotary_emb
     assert len(_model_reasons(lm)) == 1
     lm = _model()
     lm.model.layers[3].is_qsa = False
@@ -211,12 +248,41 @@ def test_each_unsupported_model_is_one_reason():
 
 
 # ------------------------------------------------------------------- forward
-def test_a_routed_verify_returns_the_models_forward():
+@pytest.mark.parametrize(
+    "key",
+    [
+        registry.ShapeKey("target_verify", batch_size=2, tokens_per_request=2),
+        registry.ShapeKey("target_verify", batch_size=9, tokens_per_request=4),
+        registry.ShapeKey("decode", batch_size=4, tokens_per_request=1),
+    ],
+    ids=["two tokens", "nine requests", "decode"],
+)
+def test_a_step_the_launches_do_not_take_runs_the_models_forward(key):
     lm = _Lm()
-    key = registry.ShapeKey("target_verify", batch_size=8, tokens_per_request=4)
-    out = a3b._Built(lm).forward(registry.Plan(key=key), "ids", "positions", "batch")
+    built = a3b._Built(lm, runner=None)
+    out = built.forward(registry.Plan(key=key), "ids", "positions", "batch")
     assert out == "the model's forward"
     assert lm.ran == [("ids", "positions", "batch", False, None)]
+
+
+@pytest.mark.parametrize("mrope", [True, False], ids=["mrope", "text positions"])
+def test_a_routed_verify_rotates_by_the_positions_sglang_applies(mrope):
+    # with images or video, MRoPE's positions differ from the sequence positions;
+    # the kernel takes each request's sequence start from seq_lens
+    lm = _Lm()
+    lm.is_mrope_enabled = mrope
+    lm.lm_head = None
+    lm.model = SimpleNamespace()
+    lm.logits_processor = lambda ids, x, head, fb, aux: SimpleNamespace()
+    launched = []
+    runner = SimpleNamespace(launch=lambda fb, pos: launched.append(pos) or ("x", "h"))
+    fb = SimpleNamespace(mrope_positions="mrope positions")
+    key = registry.ShapeKey("target_verify", batch_size=2, tokens_per_request=4)
+    out = a3b._Built(lm, runner).forward(registry.Plan(key=key), "ids", "positions", fb)
+    assert launched == ["mrope positions" if mrope else "positions"]
+    # the residual streams the MTP draft reads, as SGLang's forward hands them on
+    assert out.hidden_states == "h" and lm.model.last_hc_hidden_states == "h"
+    assert lm.ran == []
 
 
 def _draft_mismatch(text) -> list[str]:

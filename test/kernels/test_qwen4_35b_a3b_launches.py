@@ -10,9 +10,13 @@ graph, which replays an unpadded step bitwise and a padded one's layers 0-3 stat
 but KV slot 0 (see Flash-Next's README, Limitations). The prelude's n-gram embedding
 and context are bitwise a torch reference's. Every layer's input projections (GDN
 in_proj_qkvz, QSA qkv_proj + index_qk_proj) match an f32 GEMM of the launch's own
-mixer output; every MoE block's router logits match an f32 router, its output a
-BF16 torch MoE on the launch's input and routes. The GDN and QSA layers are checked
-against SGLang's forward by check mode."""
+mixer output; every GDN layer's gated output a torch gated delta rule on the launch's
+in_proj output and the committed states; every QSA layer's gated attention output,
+for the requests under 2048 tokens of context (whose top-512 keeps every block), a
+dense torch attention; every MoE block's router logits match an f32 router, its
+output a BF16 torch MoE on the launch's input and routes. The index-key selection of
+long contexts and the stages' end-to-end composition are checked against SGLang's
+forward by check mode."""
 
 import contextlib
 from functools import lru_cache
@@ -338,6 +342,7 @@ def target():
     t.snap = t.pools.snapshot()
     t.blocks = {i: (_router(small[i]), layers[i]["moe"]) for i in layers}
     t.projs = {i: _proj_ref(KINDS[i], projs[i]) for i in layers}
+    t.small, t.raw = small, projs
     return t
 
 
@@ -479,6 +484,128 @@ def _check_proj(runner, key, tag: int, projs: list) -> None:
         assert rel.max() < 4e-3, f"launch layer {li}: {name} rel {rel.max()}"
 
 
+def _bf(x: torch.Tensor) -> torch.Tensor:
+    return x.bfloat16().float()
+
+
+def _row_close(got: torch.Tensor, want: torch.Tensor, what: str, rel_max=1e-2):
+    rel = (got - want).norm(dim=1) / want.norm(dim=1)
+    cos = F.cosine_similarity(got, want, dim=1)
+    assert rel.max() < rel_max and cos.min() > 0.9999, (
+        f"{what}: rel {rel.max():.3e} cos {cos.min():.7f}"
+    )
+
+
+def _real_requests(b) -> list:
+    """The step's requests that are not graph pads (pads sit at request slot 0)."""
+    return [r for r in range(b.batch_size) if int(b.req_pool_indices[r]) != 0]
+
+
+def _check_gdn(t, key, tag: int, li: int, lid: int, b) -> None:
+    """GDN layer ``lid`` (launch layer li): og of every real row against a torch gated
+    delta rule on the launch's own in_proj output (conv1d + SiLU over the committed
+    window, l2-normed q / k, the bf16 b / a projection, the request's committed
+    state, the gated RMS norm)."""
+    S, L_ = key.nreq * key.ntok, key.ntok
+    p, lw = "linear_attn.", t.small[lid]
+    x = _mailbox(t.runner, key, li, "a.mixx", S * HIDDEN // 2, tag)[0]
+    x = x.view(torch.bfloat16).view(S, -1).float()
+    ip, ok = _mailbox(t.runner, key, li, "ip", S * LY.IP_ROWS // 2, tag, whole=False)
+    qkvz = ip.view(torch.bfloat16).view(S, LY.IP_ROWS)[:, :GDN_QKVZ].float()
+    og = _mailbox(t.runner, key, li, "og", S * 4096 // 2, tag)[0]
+    og = og.view(torch.bfloat16).view(S, -1).float()
+    ba = _bf(x @ t.raw[lid]["ba"].float().T)
+    beta = torch.sigmoid(ba[:, :GDN_HV])
+    decay = torch.exp(
+        -torch.exp(lw[p + "A_log"].float())
+        * F.softplus(ba[:, GDN_HV:] + lw[p + "dt_bias"].float())
+    )
+    conv_w = lw[p + "conv1d.weight"].float().squeeze(1)  # [8192, 4]
+    norm_w = lw[p + "norm.weight"].float()
+    slots = t.pools.req_index_to_mamba_index_mapping[b.req_pool_indices].long()
+    want, rows = [], []
+    for r in _real_requests(b):
+        win = torch.cat(
+            [
+                t.snap[f"L{lid}.conv"][slots[r]].float(),
+                qkvz[r * L_ : (r + 1) * L_, :GDN_CONV_DIM].T,
+            ],  # fmt: skip
+            dim=1,
+        )
+        conv = torch.stack([(win[:, j : j + 4] * conv_w).sum(1) for j in range(L_)])
+        conv = _bf(F.silu(conv))
+        q = conv[:, :2048].view(L_, 16, 128).repeat_interleave(GDN_HV // 16, 1)
+        k = conv[:, 2048:4096].view(L_, 16, 128).repeat_interleave(GDN_HV // 16, 1)
+        v = conv[:, 4096:].view(L_, GDN_HV, 128)
+        q = q * torch.rsqrt((q * q).sum(-1, keepdim=True) + 1e-6) * 128**-0.5
+        k = k * torch.rsqrt((k * k).sum(-1, keepdim=True) + 1e-6)
+        st = t.snap[f"L{lid}.ssm"][slots[r]].float()  # [HV, V, K]
+        for j in range(L_):
+            tt = r * L_ + j
+            d, bt = decay[tt][:, None], beta[tt][:, None]
+            sk = torch.einsum("hvk,hk->hv", st, k[j])
+            sq = torch.einsum("hvk,hk->hv", st, q[j])
+            vnew = (v[j] - d * sk) * bt
+            o = d * sq + vnew * (k[j] * q[j]).sum(-1, keepdim=True)
+            st = st * d[:, :, None] + vnew[:, :, None] * k[j][:, None, :]
+            z = qkvz[tt, 2 * 2048 + 4096 :].view(GDN_HV, 128)
+            rs = torch.rsqrt((o * o).mean(-1, keepdim=True) + 1e-6)
+            want.append(_bf(o * rs * norm_w * torch.sigmoid(z)).flatten())
+            rows.append(tt)
+    _row_close(og[rows], torch.stack(want), f"layer {lid} GDN og")
+
+
+def _check_qsa(t, key, tag: int, li: int, lid: int, b) -> None:
+    """QSA layer ``lid``: og of the real requests whose context is under 2048
+    tokens (whose top-512 keeps every block: dense causal attention) against torch
+    attention on the launch's own qkv_proj output (gemma q / k norms, partial neox
+    RoPE on 64 dims, the context's K / V from the pools, the output gate)."""
+    S, L_ = key.nreq * key.ntok, key.ntok
+    p, lw = "self_attn.", t.small[lid]
+    qp = _mailbox(t.runner, key, li, "qp", S * LY.QP_ROWS // 2, tag)[0]
+    qp = qp.view(torch.bfloat16).view(S, -1).float()
+    og = _mailbox(t.runner, key, li, "og", S * 4096 // 2, tag)[0]
+    og = og.view(torch.bfloat16).view(S, -1).float()
+    cs = cos_sin().float()
+
+    def norm_rope(xh, w, pos):  # [L, H, 256]
+        y = _bf(xh * torch.rsqrt((xh * xh).mean(-1, keepdim=True) + 1e-6) * (1 + w))
+        c, s = cs[pos, None, :32], cs[pos, None, 32:]
+        x1, x2 = y[..., :32], y[..., 32:64]
+        y[..., :64] = _bf(torch.cat([x1 * c - x2 * s, x2 * c + x1 * s], -1))
+        return y
+
+    want, rows = [], []
+    for r in _real_requests(b):
+        p0 = CONTEXTS[r]
+        if p0 + L_ > 2048:
+            continue
+        pos = torch.arange(p0, p0 + L_, device=DEV)
+        rq = qp[r * L_ : (r + 1) * L_]
+        heads = rq[:, : LY.QP_K_OFF].view(L_, 16, 2, 256)
+        q = norm_rope(heads[:, :, 0], lw[p + "q_norm.weight"].float(), pos)
+        k_new = norm_rope(
+            rq[:, LY.QP_K_OFF : LY.QP_V_OFF].view(L_, 2, 256),
+            lw[p + "k_norm.weight"].float(),
+            pos,
+        )
+        v_new = rq[:, LY.QP_V_OFF : LY.QP_IDX_OFF].view(L_, 2, 256)
+        kk = torch.cat([t.snap[f"L{lid}.k"][BASES[r] : BASES[r] + p0].float(), k_new])
+        vv = torch.cat([t.snap[f"L{lid}.v"][BASES[r] : BASES[r] + p0].float(), v_new])
+        for j in range(L_):
+            n = p0 + j + 1  # causal: positions 0 .. p0 + j
+            kh = kk[:n].repeat_interleave(
+                8, 1
+            )  # [n, 16, 256]: q head h reads kv head h // 8
+            vh = vv[:n].repeat_interleave(8, 1)
+            pr = torch.softmax(torch.einsum("hd,nhd->hn", q[j], kh) / 16, -1)
+            o = _bf(torch.einsum("hn,nhd->hd", pr, vh))
+            want.append(_bf(o * torch.sigmoid(heads[j, :, 1])).flatten())
+            rows.append(r * L_ + j)
+    if rows:
+        _row_close(og[rows], torch.stack(want), f"layer {lid} QSA og")
+
+
 def _unshuffled_experts(moe: dict, e: int) -> tuple:
     gu, dn = packing.unshuffle_moe_expert(moe, e)
     return gu[:MOE_INTER].float(), gu[MOE_INTER:].float(), dn.float()
@@ -532,6 +659,9 @@ def test_verify_step(target, requests, pads):
         i = (tag - 1) % LY.LAUNCH_SLOTS
         ids = plans[i][1]
         _check_proj(target.runner, key, tag, [target.projs[li] for li in ids])
+        for li, lid in enumerate(ids):
+            layer_check = _check_gdn if KINDS[lid] == "gdn" else _check_qsa
+            layer_check(target, key, tag, li, lid, b)
         _check_moe(target.runner, key, tag, [target.blocks[li] for li in ids])
         if i == 0 and not pads:
             _check_prelude(target, b)

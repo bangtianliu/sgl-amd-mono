@@ -27,11 +27,11 @@ The library implements SGLang's monokernel interface ([RFC #43949](https://githu
 | Qwen3.5-397B-A17B-FP8 | MI355X (gfx950) | 4, 8 (MTP verify: 4) | Decode steps of up to 8 rows, and EAGLE/MTP target-verify steps of up to 8 requests x 4 draft tokens: every layer's norms, FP8 quants and dense projections, and the 45 GDN layers' conv and gated delta (two launches a GDN layer in decode, three in verify). Attention, the MoE and the MTP draft run SGLang's kernels. See [its README](sgl_amd_mono/qwen35_a17b/README.md) |
 | Qwen3.8-2.4T-A95B (MXFP4 experts) | MI355X (gfx950) | 8 | All 92 layers in decode steps of up to 8 rows, and the layer tail (K2) of all 92 in NEXTN verify steps of up to 8 rows |
 | Qwen3.8-Flash-Next (MXFP4) | MI355X (gfx950) | 1 | The whole model (48 layers in 13 launches) in NEXTN verify steps of up to 8 requests x 4 tokens; the MTP draft's draft extend (up to 8 x 4 rows) and draft decode steps (up to 8 x 1) are routed to its launch |
-| Qwen4-35B-A3B (BF16) | MI355X (gfx950) | 1 | EAGLE verify steps of up to 8 requests x 4 tokens are routed to its spec, whose forward runs SGLang's layers until its kernels land; the MTP draft keeps SGLang's forward |
+| Qwen4-35B-A3B (BF16) | MI355X (gfx950) | 1 | The whole model (40 layers in 11 launches) in EAGLE verify steps of up to 6 requests x 4 tokens; verify steps of 7 and 8 requests, where SGLang's forward is as fast, and the MTP draft keep SGLang's forward |
 
 ### Design
 
-- **One or two launches per layer, or several layers per launch.** DeepSeek-V4.1-Flash runs two. K1 runs the attention's input mixing and projections and writes the KV cache. K2 runs the sparse attention, the output projections, the FFN mixing, the MoE and both all-reduces. On the indexer layers, K2i runs between them: it scores the FP4 index keys in one launch, and SGLang's top-k kernels select each row's top-k from its logits. GLM-5.3-Flash and GLM-5.3 run each covered layer as one launch; GLM-5.3-Flash also runs the final norm, the LM head and the logits all-gather as one tail launch. MiniMax-M3 runs one too: K1 (the input norm, the fused qkv and index projection, the q / k norms, RoPE, the KV and index-key writes and the index scores) runs in front of the block selection, the sparse attention, o_proj, the router, the MoE and both all-reduces, in one launch. MiniMax-M3.1-Flash keeps SGLang's attention and runs the rest of each sparse layer as one launch: o_proj, the attention all-reduce and residual add, the post-attention norm, the router, the shared and routed experts and the MoE all-reduce. DeepSeek-V4-Pro runs each layer as one launch, its KV compressors and the CSA lightning indexer (its compressor, scores and an exact top-k) included, over SGLang's unified KV, compressor states and FP4 index keys. Qwen3.8-2.4T runs two on its 69 Gated DeltaNet layers: K1 runs the input norm, the GDN projections, the conv and the gated delta rule with their state updates, and the gated norm. K2 runs out_proj (o_proj on the attention layers), the post-attention norm, the router, the experts and both all-reduces. Its 23 full-attention layers run SGLang's attention, then K2. Qwen3.8-Flash-Next runs on one GPU, so a launch holds whole layers: 3 Gated DeltaNet layers and a QSA layer each, 13 launches from the token embedding to the model-level hyper-connection mixer.
+- **One or two launches per layer, or several layers per launch.** DeepSeek-V4.1-Flash runs two. K1 runs the attention's input mixing and projections and writes the KV cache. K2 runs the sparse attention, the output projections, the FFN mixing, the MoE and both all-reduces. On the indexer layers, K2i runs between them: it scores the FP4 index keys in one launch, and SGLang's top-k kernels select each row's top-k from its logits. GLM-5.3-Flash and GLM-5.3 run each covered layer as one launch; GLM-5.3-Flash also runs the final norm, the LM head and the logits all-gather as one tail launch. MiniMax-M3 runs one too: K1 (the input norm, the fused qkv and index projection, the q / k norms, RoPE, the KV and index-key writes and the index scores) runs in front of the block selection, the sparse attention, o_proj, the router, the MoE and both all-reduces, in one launch. MiniMax-M3.1-Flash keeps SGLang's attention and runs the rest of each sparse layer as one launch: o_proj, the attention all-reduce and residual add, the post-attention norm, the router, the shared and routed experts and the MoE all-reduce. DeepSeek-V4-Pro runs each layer as one launch, its KV compressors and the CSA lightning indexer (its compressor, scores and an exact top-k) included, over SGLang's unified KV, compressor states and FP4 index keys. Qwen3.8-2.4T runs two on its 69 Gated DeltaNet layers: K1 runs the input norm, the GDN projections, the conv and the gated delta rule with their state updates, and the gated norm. K2 runs out_proj (o_proj on the attention layers), the post-attention norm, the router, the experts and both all-reduces. Its 23 full-attention layers run SGLang's attention, then K2. Qwen3.8-Flash-Next runs on one GPU, so a launch holds whole layers: 3 Gated DeltaNet layers and a QSA layer each, 13 launches from the token embedding to the model-level hyper-connection mixer. Qwen4-35B-A3B runs the same kernel at its own geometry and on BF16 weights: 40 layers in 11 launches.
 - **Graph-safe routing.** Each step is routed by its CUDA graph key alone, so every rank makes the same decision and a captured graph replays the decision made at capture. Monokernel API 1 does not route a draft model's own steps, so Qwen3.8-Flash-Next's MTP draft spec routes its draft extend and draft decode steps itself: a wrapper it puts in front of the draft's forward at build routes them on the same static step properties and checks the draft's attention backend; it can move to SGLang if a later API routes draft steps. SGLang's capture check does not see draft steps, so the spec logs each draft key at its first launch and refuses to capture a draft-shaped step it cannot run.
 - **Fail-stop synchronization.** Every wait on another workgroup or GPU has a deadline. A failed wait stops the launch on every rank, so no token from a failed step is returned.
 - **In-place weights.** The kernels read the weights SGLang loaded. The few weights that need another layout or precision (MiniMax-M3's attention projections run in FP8; MiniMax-M3.1-Flash's shared expert keeps the checkpoint's MXFP8 values; DeepSeek-V4-Pro's attention and shared-expert matrices, packed from the checkpoint into its tiles, about 6 GB a rank) are copied once at startup, and each copy is logged.
@@ -242,6 +242,24 @@ python -m sglang.launch_server \
   --enable-amd-monokernel
 ```
 
+Qwen4-35B-A3B, with its MTP layer as the EAGLE draft (one MI355X; the server flags of `test/e2e/qwen4_35b_a3b_mtp_server.py`; the launches' index selection covers 294,912 tokens of context, so the context length is capped below the checkpoint's 1M):
+
+```bash
+SGLANG_USE_AITER=1 SGLANG_USE_AITER_UNIFIED_ATTN=1 AITER_FLYDSL_FORCE=1 \
+SGLANG_MAMBA_SSM_DTYPE=bfloat16 \
+python -m sglang.launch_server \
+  --model-path $QWEN4_35B_A3B_MODEL_PATH \
+  --tp 1 \
+  --attention-backend aiter \
+  --context-length 262144 \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 3 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 4 \
+  --cuda-graph-config '{"decode":{"backend":"full","max_bs":8,"bs":[1,2,3,4,5,6,7,8]}}' \
+  --enable-amd-monokernel
+```
+
 If the model, GPU or configuration is not supported, the server refuses to start and lists every reason.
 
 ## Repository Structure
@@ -308,8 +326,10 @@ sgl-amd-mono/
 │   │   ├── draft.py     # MTP draft: spec and forward (Flash-Next's shape only)
 │   │   ├── check.py     # SGLANG_AMD_MONO_CHECK: weights and each step against SGLang's own
 │   │   └── gfx950/      # kernel, layer views and launch runner
-│   ├── qwen4_35b_a3b/   # Qwen4-35B-A3B (BF16)
-│   │   └── spec.py      # spec and forward
+│   ├── qwen4_35b_a3b/   # Qwen4-35B-A3B (BF16): Flash-Next's kernel at its geometry
+│   │   ├── spec.py      # spec and forward
+│   │   ├── check.py     # SGLANG_AMD_MONO_CHECK: weights and each step against SGLang's own
+│   │   └── gfx950/      # kernel, layer views and launch runner
 │   └── qwen4_exp/
 │       └── spec.py      # Qwen4-Exp family spec: selects Flash-Next's or Qwen4-35B-A3B's
 └── test/
@@ -332,6 +352,7 @@ pytest test/kernels -k qwen35_a17b_fp8                          # 1 x MI355X, no
 pytest test/e2e -k qwen35_a17b_fp8                              # MI355X, QWEN35_FP8_MODEL_PATH set; QWEN35_FP8_TP=4 (default) or 8 for decode, MTP at TP4
 pytest test/kernels test/e2e -k qwen38_a95b_mxfp4               # 8 x MI355X, QWEN38_A95B_MXFP4_MODEL_PATH set: K1 on 1 GPU, K2 on 8, server at TP8
 pytest test/kernels test/e2e -k qwen38_flash_next               # 1 x MI355X, QWEN38_FLASH_NEXT_MODEL_PATH set (the kernel test needs no checkpoint)
+pytest test/kernels -k qwen4_35b_a3b                            # 1 x MI355X, no model needed: the 11 launches on random BF16 weights
 pytest test/kernels test/e2e -k "kimi_k3 and not quark"       # 8 x MI350X or MI355X, KIMI_K3_MODEL_PATH and KIMI_K3_DSPARK_MODEL_PATH set
 pytest test/e2e -k kimi_k3_quark                                # 8 x MI355X, KIMI_K3_QUARK_MODEL_PATH and KIMI_K3_DSPARK_MODEL_PATH set; needs sgl-project/sglang#44362 for K1
 ```

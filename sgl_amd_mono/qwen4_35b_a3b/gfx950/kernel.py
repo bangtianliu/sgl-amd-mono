@@ -10,20 +10,19 @@ One persistent launch of 256 CTAs x 512 threads runs whole decoder layers (3 GDN
     [prelude: embedding + n-gram history]  [PLE of layer 1]
     per layer: mix a -> GDN (in_proj -> conv + gated delta rule) | QSA (proj -> prep
       -> scores -> select -> merge select -> attention -> merge) -> out_proj
-      -> mix m -> router -> MXFP4 gate / up -> down (+ the shared expert)
+      -> mix m -> router -> gate / up -> down (+ the shared expert)
     [final mix: the model-level hyper-connection mixer]
 
 R requests x L tokens = S rows (compile-time, S <= 32; row t = request t // L,
 draft step t % L):
 
-* FP8 attention / GDN projections (W8A8): ``mfma_scale_f32_16x16x128_f8f6f4`` on
-  SGLang's AITER-shuffled FP8 weights (per-channel scales) and per-token dynamic FP8
-  activations (AITER's quantization), with the S rows as MFMA N-columns in
+* every weight is BF16 (the checkpoint's): one skinny-GEMM path
+  (``mfma_f32_16x16x32_bf16``) on 16-row x 64-K weight tiles in AITER's
+  ``shuffle_weight(w, (16, 16))`` order, with the S rows as MFMA N-columns in
   NCT = ceil(S / 16) column tiles that share the weight registers;
-* MXFP4 experts read in place from SGLang's FusedMoE params (AITER layout, the
-  shared expert fused at index 512);
-* bf16 skinny GEMMs (``mfma_f32_16x16x32_bf16``) for the hyper-connection mixers,
-  router, PLE and MTP input fusion;
+* the experts read in place from SGLang's FusedMoE params (AITER's shuffle, the
+  shared expert fused at index 256); the projections, hyper-connection mixers,
+  router, PLE and MTP input fusion packed into the same tile order at build;
 * per-request state: positions / RoPE, KV locations (req_to_token row), mamba slot,
   verify-scratch row (row r of intermediate_ssm / intermediate_conv_window / PLE
   intermediate state / n-gram context);
@@ -33,7 +32,7 @@ draft step t % L):
 * QSA: per-row causal sparse attention inside its request (row t sees its request's
   positions <= pos_t, its own top-512 blocks); index-key ring / compression per
   request; two-level exact top-512 per row;
-* MoE: per-row top-10, the union of the routed experts of all rows (+ shared) is
+* MoE: per-row top-8, the union of the routed experts of all rows (+ shared) is
   computed once; only the routed (row, expert) pairs are handed to the down
   projection.
 
@@ -65,9 +64,6 @@ from sgl_amd_mono.common.ops import (
 from sgl_amd_mono.common.ops import bf16_round as bf_round
 from sgl_amd_mono.common.ops import (
     butterfly,
-)
-from sgl_amd_mono.common.ops import fp8_roundtrip as _fp8_roundtrip
-from sgl_amd_mono.common.ops import (
     fresh,
     global_load,
 )
@@ -77,7 +73,6 @@ from sgl_amd_mono.common.ops import hw_rsq as _rsq
 from sgl_amd_mono.common.ops import (
     load_ptr64,
 )
-from sgl_amd_mono.common.ops import mxfp4_to_bf16x8 as _mxfp4_to_bf16x8
 from sgl_amd_mono.common.ops import rsrc as _rsrc
 from sgl_amd_mono.common.ops import uniform as _uniform
 from sgl_amd_mono.common.ops import wave_umax as _wave_umax
@@ -123,13 +118,6 @@ def act_stride(n):
     """LDS row stride (words) of a [T][n] bf16 activation: n/2 + 4 keeps (stride / 4) odd, so the 16 MFMA
     B-operand rows (one per token) of a ds_read_b128 land on distinct bank quads."""
     s = n // 2 + 4
-    assert (s // 4) % 2 == 1, n
-    return s
-
-
-def act_stride8(n):
-    """LDS row stride (words) of a [S][n] FP8 activation: n/4 + 4 keeps (stride / 4) odd (conflict-free B reads)."""
-    s = n // 4 + 4
     assert (s // 4) % 2 == 1, n
     return s
 
@@ -221,29 +209,17 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
     KPH = LY.kphases(NT)  # K phases of the K = HIDDEN activation GEMMs
     KH = HIDDEN // KPH  # K elements staged per phase
     S_ACT = act_stride(KH)  # [S][HIDDEN / KPH] activation rows
-    S_A8 = act_stride8(HIDDEN)  # [S][2560] FP8 rows (fit the LDS for every S <= 32)
-    # QB (8 <= S <= 16): activations staged in LDS as bf16 (raw mailbox copy, row amax reduced on the fly or from the
-    # producers' partials) and quantized to FP8 per token while the MFMA B operands are built (no re-poll, no FP8
-    # staging pass). S < 8: FP8 staging (one poll round); S = 32: FP8 staging (two-pass, bf16 rows do not fit the LDS)
-    QB = 8 <= NT <= 16
-    # OP_KS: out_proj K parts staged one after the other (og [S][6144 / OP_KS]; S = 32:
-    # three parts keep the weights in registers); OG_BATCH: og polls per round
-    if QB:
-        OP_KS = 1 if NT <= 8 else 2
-        S_OG = act_stride(GDN_VAL_DIM // OP_KS)
-        OG_BATCH = 12  # next to the out_proj weight vectors, no spills
-    else:
-        OP_KS = 1 if NT <= 16 else 3
-        S_OG = act_stride8(GDN_VAL_DIM // OP_KS)
-        OG_BATCH = 24 if NT <= 4 else (12 if NT <= 16 else 8)
-    # in_proj / QSA proj: activation polls per round, and weight tiles in flight
-    # (issued before the activation is staged)
-    A8_BATCH = 12 if QB or NT > 16 else POLL_MAX
-    G8_PD = 2 if QB else 1
+    # activation polls per round of the K = HIDDEN GEMMs, next to the first weight tile in flight (S > 16: the
+    # larger rounds spill); out_proj: og polls per round, next to its weight vectors
+    ACT_BATCH = 12 if NT > 16 else POLL_MAX
+    OG_BATCH = 12
     S_HNS = act_stride(HC_DIM // LY.MIX_KSPLIT)  # [S][1024] Hn K-slice of a mix
     S_TACT = act_stride(HC_LOWRANK)  # [S][HC_LOWRANK]
     SG = LY.dn_sg(NT)  # expert slots per down K-group
     S_MID = act_stride(SG * MOE_INTER)  # [S][SG * MOE_INTER]
+    # MoE weight units (16 rows x 64 K, 8 VGPRs) a wave issues together; one piece is in flight during the MMAs of
+    # the previous one
+    MOE_PIECE = 8
     NS_MAX = LY.max_slots(NT)
     NPAIR = LY.MOE_PAIR  # (row, expert) pairs per row
     CN = LY.cnew_slots(L)
@@ -265,9 +241,7 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
     RQ_P0 = RQ_MS - 8  # [R] position of the request's first verify token
     SC_PFX = RQ_P0 - 16  # [R + 1] prefix sums of the index-score tiles of the requests
     SL_PFX = SC_PFX - 48  # [S + 1] prefix sums of the rows' top-512 selection tasks
-    ASC = SL_PFX - 32  # [S] per-token FP8 activation scale of the current GEMM
-    AINV = ASC - 32  # [S] its reciprocal (448 / amax)
-    TAIL_OFF = AINV
+    TAIL_OFF = SL_PFX
     # persistent across the MoE stages of a layer: route tables (expert flags and slots: one per thread)
     PERS_WORDS = NS_MAX + THREADS + 2 * NT * 16 + NT + 16 + 2 * SG * NT
     PERS_OFF = TAIL_OFF - PERS_WORDS
@@ -291,8 +265,13 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
     # GEMV activation
     OUTS = W0  # small per-stage outputs ([S][16] words, merge scratch) after the GEMM (ACT dead)
     ACT = W0 + 256
-    assert ACT + NT * S_OG <= TAIL_OFF, "out_proj activation does not fit LDS"
     assert ACT + NT * S_ACT <= TAIL_OFF
+    # out_proj / o_proj: the og rows [S][4096] are staged in OP_KS K parts one after the other (whole rows fit next
+    # to the accumulator slots up to S = 12, halves above)
+    OP_KS = 1
+    while ACT + NT * act_stride(GDN_VAL_DIM // OP_KS) > TAIL_OFF:
+        OP_KS *= 2
+    S_OG = act_stride(GDN_VAL_DIM // OP_KS)
     # MoE (wave-level tasks, no accumulator exchange): small outputs at 0, then the gate/up activation (live with
     # the route tables) / the staged mid of a down group
     MOE_OUTS = 0  # down: routed pair list [SG S], then the group sums [S][16]
@@ -519,7 +498,8 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
                 )
 
             def unit_bf16(w_rsrc, rg, kc, NKC, b_word, coef=None, subs=(0, 1)):
-                """16 rows x 64 K (chunk kc; subs: its 32-K halves to use) of a packed bf16 weight."""
+                """16 rows x 64 K (chunk kc of NKC; subs: its 32-K halves to use) of a bf16 weight in the packed order
+                (= AITER's (16, 16) shuffle): half sp of the tile is 1 KB, lane l holds row l % 16, K 8 (l / 16) .. + 8."""
                 wv = [
                     (
                         sp,
@@ -536,188 +516,28 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
                 ]
                 return ("bf16", wv, coef, b_word)
 
-            def unit_f8(w_rsrc, rg, kc, NKC, b_word, coef=None, q=False):
-                """16 rows x 128 K (chunk kc of NKC) of a k128-packed FP8 weight (two 1 KB halves). q: the activation is
-                bf16 in LDS (b_word from bcolq), quantized with AINV of the lane's row when the B operand is built."""
-                # SGLang's AITER layout (shuffle_weight (16, 16) of the FP8 [N, K] weight): the (rg, kc) tile is 2 KB at
-                # word (rg NKC + kc) 512, lane (r, g) half h holds K 128 kc + 32 g + 16 h .. +16 at word (2 g + h) 64 + 4 r
-                wv = [
-                    fx.Vector(
-                        bo.buffer_load(
-                            w_rsrc,
-                            (rg * NKC + kc) * 512
-                            + ((lane // 16) * 2 + h) * 64
-                            + (lane % 16) * 4,
-                            vec_width=4,
-                            dtype=T.i32,
-                        )
-                    )
-                    for h in range(2)
-                ]
-                return ("f8q" if q else "f8", wv, coef, b_word)
-
-            def bcolq(act_off, stride, k_word):
-                """-> (ct -> LDS word of this lane's 32 bf16 activation values for the 128-K chunk at k_word (bf16 words))."""
-                return lambda ct: (
-                    act_off + tcol(ct) * stride + k_word + (lane // 16) * 16
-                )
-
-            def bcol8(act_off, stride, k_word):
-                """-> (ct -> LDS word of this lane's 32 FP8 activation bytes for the 128-K chunk at k_word of [S][..] rows)."""
-                return lambda ct: (
-                    act_off + tcol(ct) * stride + k_word + (lane // 16) * 8
-                )
-
-            def mxfp4a_sdw(s_rsrc, rg, d, K):
-                """The lane's scale dword of 8-group block d (128-K chunks 2 d, 2 d + 1) of row tile rg: bytes
-                (kc % 2) * 2 + rg % 2."""
-                D = (K // 32 + 7) // 8
-                return fx.Int32(
-                    bo.buffer_load(
-                        s_rsrc,
-                        ((((rg // 2) * D + d) * 4 + lane // 16) * 16 + lane % 16),
-                        vec_width=1,
-                        dtype=T.i32,
-                    )
-                )
-
-            def unit_mxfp4a(w_rsrc, s_rsrc, rg, kc, K, b_word, coef=None, sdw=None):
-                """16 rows x 128 K (chunk kc) of an expert matrix in SGLang's AITER MXFP4 layout. Weights
-                (shuffle_weight (16, 16)): the tile's 1 KB is contiguous, lane l = row l % 16, K [32 (l / 16), +32) as 4
-                words of 8 values; the MFMA K32 step s takes word s, so step s / lane group j covers K 32 j + 8 s + e (the
-                B operand from bcolq, + 4 words per step). Scales (e8m0_shuffle, 32-row x 8-group blocks, byte
-                ((((a D + kc / 2) 4 + j) 16 + c) 2 + kc % 2) 2 + b for expert row 32 a + 16 b + c, group 4 kc + j): one
-                scale per lane and chunk (group 4 kc + j)."""
-                raw = fx.Vector(
-                    bo.buffer_load(
-                        w_rsrc,
-                        ((rg * (K // 128) + kc) * 64 + lane) * 4,
-                        vec_width=4,
-                        dtype=T.i32,
-                    )
-                )
-                D = (K // 32 + 7) // 8
-                dw = (((rg // 2) * D + kc // 2) * 4 + lane // 16) * 16 + lane % 16
-                # sdw: the dword preloaded by the task (mxfp4a_sdw)
-                if const_expr(sdw is None):
-                    sdw = fx.Int32(bo.buffer_load(s_rsrc, dw, vec_width=1, dtype=T.i32))
-                sw = sdw.shrui(
-                    fx.Int32(8) * (fx.Int32(2) * (fx.Int32(kc) % 2) + fx.Int32(rg) % 2)
-                )
-                return ("mxfp4a", (raw, sw), coef, b_word)
-
             def mma_units(acc, units, nct=NCT):
                 """acc: nct x 4 f32 (column tile major); every unit's weights feed the MFMAs of all column tiles."""
                 acc = list(acc)
-                invs = None
-                if const_expr(any(u[0] == "f8q" for u in units)):
-                    invs = [lds_ld(xs, AINV + tcol(ct)) for ct in range(nct)]
-                for fmt, wv, coef, bw in units:
-                    # 16 x 128 FP8 weight tile x 128 x 16 FP8 activation (W8A8)
-                    if const_expr(fmt in ("f8", "f8q")):
-                        a8 = fx.Vector.from_elements(
-                            [wv[h][e] for h in range(2) for e in range(4)], fx.Int32
-                        )
-                        for ct in range_constexpr(nct):
-                            cf = coef(ct) if const_expr(callable(coef)) else coef
-                            if const_expr(fmt == "f8"):
-                                bv = [
-                                    fx.Vector(
-                                        fx.ptr_load(
-                                            xs + (bw(ct) + 4 * h), result_type=v4f
-                                        )
-                                    ).bitcast(fx.Int32)
-                                    for h in range(2)
-                                ]
-                                b8 = fx.Vector.from_elements(
-                                    [bv[h][e] for h in range(2) for e in range(4)],
-                                    fx.Int32,
-                                )
-                            else:  # 32 bf16 (16 words) -> per-token FP8 (AITER: cvt(x * (1 / (amax / 448))))
-                                bv = [
-                                    fx.Vector(
-                                        fx.ptr_load(
-                                            xs + (bw(ct) + 4 * h), result_type=v4f
-                                        )
-                                    ).bitcast(fx.Int32)
-                                    for h in range(4)
-                                ]
-                                inv = invs[ct]
-                                words = []
-                                for j in range_constexpr(8):
-                                    l0, h0 = bf2_f32(bv[j // 2][(j % 2) * 2])
-                                    l1, h1 = bf2_f32(bv[j // 2][(j % 2) * 2 + 1])
-                                    w01 = fx.Int32(
-                                        rocdl.cvt_pk_fp8_f32(
-                                            T.i32,
-                                            l0 * inv,
-                                            h0 * inv,
-                                            fx.Int32(0),
-                                            False,
-                                        )
-                                    )
-                                    words.append(
-                                        fx.Int32(
-                                            rocdl.cvt_pk_fp8_f32(
-                                                T.i32, l1 * inv, h1 * inv, w01, True
-                                            )
-                                        )
-                                    )
-                                b8 = fx.Vector.from_elements(words, fx.Int32)
-                            # E8M0 1.0: per-channel / per-token scales are applied to the outputs
-                            one = fx.Int32(127)
+                for _, wv, coef, bw in units:
+                    av = [(sp, w.bitcast(fx.BFloat16)) for sp, w in wv]
+                    for ct in range_constexpr(nct):
+                        # per-lane factor (e.g. per-row rstd)
+                        cf = coef(ct) if const_expr(callable(coef)) else coef
+                        c = fx.Vector.filled(4, 0.0, fx.Float32)
+                        # the K32 steps' B operands are 16 words apart
+                        for sp, a in av:
+                            b = fx.ptr_load(
+                                xs + (bw(ct) + sp * 16), result_type=v4f
+                            ).bitcast(fx.BFloat16)
                             c = fx.Vector(
-                                rocdl.mfma_scale_f32_16x16x128_f8f6f4(
-                                    T.vec(4, T.f32),
-                                    [
-                                        a8,
-                                        b8,
-                                        fx.Vector.filled(4, 0.0, fx.Float32),
-                                        0,
-                                        0,
-                                        0,
-                                        one,
-                                        0,
-                                        one,
-                                    ],
-                                )
+                                rocdl.mfma_f32_16x16x32_bf16(T.vec(4, T.f32), [a, b, c])
                             )
-                            for e in range_constexpr(4):
-                                if const_expr(cf is None):
-                                    acc[ct * 4 + e] = acc[ct * 4 + e] + c[e]
-                                else:
-                                    acc[ct * 4 + e] = acc[ct * 4 + e] + c[e] * cf
-                    else:
-                        if const_expr(fmt == "bf16"):
-                            av = [(sp, w.bitcast(fx.BFloat16)) for sp, w in wv]
-                        else:  # mxfp4a: one scale per lane (group 4 kc + lane / 16)
-                            raw, packed = wv
-                            av = []
-                            sc = ((packed & fx.Int32(0xFF)) << fx.Int32(23)).bitcast(
-                                fx.Float32
-                            )
-                            for sp in range_constexpr(4):
-                                av.append((sp, _mxfp4_to_bf16x8(raw[sp], sc)))
-                        # words between the B operands of K32 steps
-                        BSTEP = 4 if fmt == "mxfp4a" else 16
-                        for ct in range_constexpr(nct):
-                            # per-lane factor (e.g. per-row rstd)
-                            cf = coef(ct) if const_expr(callable(coef)) else coef
-                            c = fx.Vector.filled(4, 0.0, fx.Float32)
-                            for sp, a in av:
-                                b = fx.ptr_load(
-                                    xs + (bw(ct) + sp * BSTEP), result_type=v4f
-                                ).bitcast(fx.BFloat16)
-                                c = fx.Vector(
-                                    rocdl.mfma_f32_16x16x32_bf16(
-                                        T.vec(4, T.f32), [a, b, c]
-                                    )
-                                )
-                            for e in range_constexpr(4):
-                                if const_expr(cf is None):
-                                    acc[ct * 4 + e] = acc[ct * 4 + e] + c[e]
-                                else:
-                                    acc[ct * 4 + e] = acc[ct * 4 + e] + c[e] * cf
+                        for e in range_constexpr(4):
+                            if const_expr(cf is None):
+                                acc[ct * 4 + e] = acc[ct * 4 + e] + c[e]
+                            else:
+                                acc[ct * 4 + e] = acc[ct * 4 + e] + c[e] * cf
                 return acc
 
             def zero_acc():
@@ -1335,7 +1155,7 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
 
             def stage_mb_phase(addr):
                 return lambda h: stage_bf16_mb(
-                    addr, KH, ACT, S_ACT, row_elems=HIDDEN, elem0=h * KH
+                    addr, KH, ACT, S_ACT, ACT_BATCH, row_elems=HIDDEN, elem0=h * KH
                 )
 
             def emit_bf_rows(mbx, row_words, valid=None):
@@ -1359,279 +1179,14 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
 
                 return emit
 
-            def stage_f8_mb(
-                base_addr,
-                n_elems,
-                act_off,
-                stride,
-                row_elems=None,
-                elem0=0,
-                amax_known=False,
-                xform=None,
-                batch=POLL_MAX,
-            ):
-                """LDS FP8 [S][n_elems] (row stride words, 4 values per word) := per-token dynamic FP8 quantization of
-                elements [elem0, elem0 + n_elems) of the packed bf16 mailbox [S][row_elems] (optionally transformed by
-                xform(row, element, f32) first). amax_known: ASC / AINV already hold the rows' scales; else the row amax
-                is reduced here (a wave's 64 quads lie in one row) and ASC[t] = amax / 448, AINV[t] = 448 / amax."""
-                row_elems = n_elems if row_elems is None else row_elems
-                nq = n_elems // 4
-                assert nq % 64 == 0
-                tot = NT * nq
-                NI = (tot + THREADS - 1) // THREADS
-                qs = [tid + i * THREADS for i in range(NI)]
-                words = [None] * NI
-
-                def poll_batch(i0):
-                    got = poll(
-                        [
-                            (
-                                base_addr,
-                                (fx.min(q, tot - 1) // nq) * (row_elems // 2)
-                                + elem0 // 2
-                                + (fx.min(q, tot - 1) % nq) * 2,
-                                2,
-                            )
-                            for q in qs[i0 : i0 + batch]
-                        ],
-                        batch,
-                    )
-                    for k_ in range_constexpr(len(got)):
-                        words[i0 + k_] = got[k_]
-
-                def quant_store(i):
-                    q = fx.min(qs[i], tot - 1)
-                    v = vals_of(i)
-                    inv = lds_ld(xs, AINV + q // nq)
-                    w01 = fx.Int32(
-                        rocdl.cvt_pk_fp8_f32(
-                            T.i32, v[0] * inv, v[1] * inv, fx.Int32(0), False
-                        )
-                    )
-                    w = fx.Int32(
-                        rocdl.cvt_pk_fp8_f32(T.i32, v[2] * inv, v[3] * inv, w01, True)
-                    )
-                    if qs[i] < tot:
-                        lds_st(xi, act_off + (q // nq) * stride + q % nq, w)
-
-                def vals_of(i):
-                    q = fx.min(qs[i], tot - 1)
-                    lo0, hi0 = bf2_f32(words[i][0])
-                    lo1, hi1 = bf2_f32(words[i][1])
-                    v = [lo0, hi0, lo1, hi1]
-                    if const_expr(xform is not None):
-                        v = [
-                            xform(q // nq, elem0 + (q % nq) * 4 + e, v[e])
-                            for e in range(4)
-                        ]
-                    return v
-
-                # quantize each poll round as it lands (no values held across rounds)
-                if const_expr(amax_known):
-                    for i0 in range_constexpr(0, NI, batch):
-                        poll_batch(i0)
-                        for i in range_constexpr(i0, min(i0 + batch, NI)):
-                            quant_store(i)
-                    gpu.barrier()
-                    return
-                # more than one poll round: reduce the amax round by round, re-poll to quantize
-                TWO_PASS = NI > batch
-                for i0 in range_constexpr(0, NI, batch):
-                    poll_batch(i0)
-                    if const_expr(TWO_PASS):
-                        for i in range_constexpr(i0, min(i0 + batch, NI)):
-                            v = vals_of(i)
-                            m = fx.max(
-                                fx.max(fx.max(v[0], -v[0]), fx.max(v[1], -v[1])),
-                                fx.max(fx.max(v[2], -v[2]), fx.max(v[3], -v[3])),
-                            )
-                            for off in (32, 16, 8, 4, 2, 1):
-                                m = _xred(m, off, fx.max)
-                            if lane == 0:
-                                lds_st(red, i * WAVES + wave, m)
-                if const_expr(not TWO_PASS):
-                    for i in range_constexpr(NI):
-                        v = vals_of(i)
-                        m = fx.max(
-                            fx.max(fx.max(v[0], -v[0]), fx.max(v[1], -v[1])),
-                            fx.max(fx.max(v[2], -v[2]), fx.max(v[3], -v[3])),
-                        )
-                        for off in (32, 16, 8, 4, 2, 1):
-                            m = _xred(m, off, fx.max)
-                        if lane == 0:
-                            lds_st(red, i * WAVES + wave, m)
-                gpu.barrier()
-                if tid < NT:
-                    NPR = nq // 64  # wave partials per row
-                    am = lds_ld(red, tid * NPR)
-                    for k_ in range_constexpr(1, NPR):
-                        am = fx.max(am, lds_ld(red, tid * NPR + k_))
-                    am = fx.max(am, fx.Float32(1e-12))
-                    lds_st(xs, ASC + tid, am * (1.0 / 448.0))
-                    lds_st(xs, AINV + tid, fx.Float32(1.0) / (am * (1.0 / 448.0)))
-                gpu.barrier()
-                if const_expr(TWO_PASS):
-                    for i0 in range_constexpr(0, NI, batch):
-                        poll_batch(i0)  # the data has landed: one L2 round per batch
-                        for i in range_constexpr(i0, min(i0 + batch, NI)):
-                            quant_store(i)
-                else:
-                    for i in range_constexpr(NI):
-                        quant_store(i)
-                gpu.barrier()
-
-            def stage_bf16_amax(base_addr, n_elems, act_off, stride, batch=POLL_MAX):
-                """stage_bf16_mb of a whole [S][n_elems] mailbox + per-token FP8 scales: the row amax is reduced from the
-                polled words as they land (a wave's 64 quads lie in one row) -> ASC[t] = amax / 448, AINV[t] = 1 / ASC[t]."""
-                nq = n_elems // 4
-                assert nq % 64 == 0
-                tot = NT * nq
-                NI = (tot + THREADS - 1) // THREADS
-                for i0 in range_constexpr(0, NI, batch):
-                    ii = list(range(i0, min(i0 + batch, NI)))
-                    qs = [fx.min(tid + i * THREADS, tot - 1) for i in ii]
-                    vals = poll(
-                        [
-                            (base_addr, (q // nq) * (n_elems // 2) + (q % nq) * 2, 2)
-                            for q in qs
-                        ],
-                        batch,
-                    )
-                    for k_ in range_constexpr(len(ii)):
-                        i = ii[k_]
-                        q = qs[k_]
-                        w = act_off + (q // nq) * stride + (q % nq) * 2
-                        if const_expr((i + 1) * THREADS <= tot):
-                            lds_st(xi, w, vals[k_][0])
-                            lds_st(xi, w + 1, vals[k_][1])
-                        else:
-                            if tid + i * THREADS < tot:
-                                lds_st(xi, w, vals[k_][0])
-                                lds_st(xi, w + 1, vals[k_][1])
-                        lo0, hi0 = bf2_f32(vals[k_][0])
-                        lo1, hi1 = bf2_f32(vals[k_][1])
-                        m = fx.max(
-                            fx.max(fx.max(lo0, -lo0), fx.max(hi0, -hi0)),
-                            fx.max(fx.max(lo1, -lo1), fx.max(hi1, -hi1)),
-                        )
-                        for off in (32, 16, 8, 4, 2, 1):
-                            m = _xred(m, off, fx.max)
-                        if lane == 0:
-                            lds_st(red, i * WAVES + wave, m)
-                gpu.barrier()
-                if tid < NT:
-                    NPR = nq // 64  # wave partials per row
-                    am = lds_ld(red, tid * NPR)
-                    for k_ in range_constexpr(1, NPR):
-                        am = fx.max(am, lds_ld(red, tid * NPR + k_))
-                    am = fx.max(am, fx.Float32(1e-12))
-                    lds_st(xs, ASC + tid, am * (1.0 / 448.0))
-                    lds_st(xs, AINV + tid, fx.Float32(1.0) / (am * (1.0 / 448.0)))
-                gpu.barrier()
-
-            def stage_act8(addr):
-                """The [S][2560] activation of an FP8 GEMM: bf16 + scales (QB) or quantized FP8 rows."""
-                if const_expr(QB):
-                    stage_bf16_amax(addr, HIDDEN, ACT, S_ACT, batch=A8_BATCH)
-                else:
-                    stage_f8_mb(addr, HIDDEN, ACT, S_A8, batch=A8_BATCH)
-
-            def act_gemm8(stage_phase, r_w, r_s, NTI, rg_of, emit, split=None):
-                """Row tiles rg_of(i) (i < NTI) of a k128-packed FP8 [*, 2560] weight (F32 row scales r_s) times the S
-                FP8 activation rows staged by stage_phase() into ACT [S][S_A8]; tiles one after the other, next weights in
-                flight during the MMAs. emit(i, rg, val(r, t)) with val = dequantized output of row r, batch row t."""
-                NKC = HIDDEN // 128  # 20 chunks of 128 K
-                UPW = (NKC + WAVES - 1) // WAVES
-
-                def rs_of(rg):
-                    """(weight, scale) descriptors of tile rg; split = (RG0, w, s, w2, s2): tiles >= RG0 come from the
-                    second param (base moved back RG0 tiles so tile rg keeps its offset)."""
-                    if const_expr(split is None):
-                        return r_w, r_s
-                    RG0, pw, ps, pw2, ps2 = split
-                    lo = rg < RG0
-                    return (
-                        _rsrc(lo.select(pw, pw2 - fx.Int64(RG0 * NKC * 2048))),
-                        _rsrc(lo.select(ps, ps2 - fx.Int64(RG0 * 16 * 4))),
-                    )
-
-                def units_for(i):
-                    rg = rg_of(i)
-                    rw_, _ = rs_of(rg)
-                    out = []
-                    for j in range_constexpr(UPW):
-                        kc = wave + WAVES * j
-                        kcc = fx.min(kc, NKC - 1)
-                        out.append(
-                            unit_f8(
-                                rw_,
-                                rg,
-                                kcc,
-                                NKC,
-                                bcolq(ACT, S_ACT, kcc * 64)
-                                if QB
-                                else bcol8(ACT, S_A8, kcc * 32),
-                                coef=None
-                                if NKC % WAVES == 0 or j + 1 < UPW
-                                else (kc < NKC).select(
-                                    fx.Float32(1.0), fx.Float32(0.0)
-                                ),
-                                q=QB,
-                            )
-                        )
-                    return out
-
-                PD = min(G8_PD, NTI)  # weight tiles in flight
-                q_ = [units_for(i) for i in range(PD)]
-                stage_phase()
-                for i in range_constexpr(NTI):
-                    if const_expr(i + PD < NTI):
-                        q_.append(units_for(i + PD))
-                    cur = q_.pop(0)
-                    gemm_tile(cur)
-                    gpu.barrier()
-                    rg = rg_of(i)
-
-                    _, rs_ = rs_of(rg)
-
-                    def val(r, t, rg=rg, rs_=rs_):
-                        ws = fx.Float32(
-                            bo.buffer_load(rs_, rg * 16 + r, vec_width=1, dtype=T.f32)
-                        )
-                        return red_rows(0, WAVES, r, t) * ws * lds_ld(xs, ASC + t)
-
-                    emit(i, rg, val)
-                    gpu.barrier()
-
-            def emit8_bf_rows(mbx, row_words, valid=None):
-                """emit(i, rg, val): rows [16 rg, 16 rg + 16) of every batch row -> bf16 pairs of mailbox [S][row_words]."""
-
-                def emit(i, rg, val):
-                    for p0 in range_constexpr(0, 8 * NT, THREADS):
-                        q = tid + p0
-                        ok = q < 8 * NT
-                        if const_expr(valid is not None):
-                            ok = ok & valid(i)
-                        if ok:
-                            t = q // 8
-                            p = q % 8
-                            put_bf(
-                                mbx,
-                                t * row_words + rg * 8 + p,
-                                val(p * 2, t),
-                                val(p * 2 + 1, t),
-                            )
-
-                return emit
-
             def stage_in_proj(layer):
-                act_gemm8(
-                    lambda: stage_act8(mb(layer, "a.mixx")),
+                """GDN in_proj_qkvz (bf16, packed): IP_RG_MAIN row tiles of [q k v z], 3 a CTA, all rows -> ip."""
+                act_gemm(
+                    stage_mb_phase(mb(layer, "a.mixx")),
                     _rsrc(ptr(layer, LY.P_IP)),
-                    _rsrc(ptr(layer, LY.P_IP_S)),
                     LY.IP_RG_MAIN // G,
                     lambda i: bid + i * G,
-                    emit8_bf_rows(mb(layer, "ip"), LY.IP_ROWS // 2),
+                    emit_bf_rows(mb(layer, "ip"), LY.IP_ROWS // 2),
                 )
 
             # ---- GDN: conv + recurrence over the T tokens
@@ -1721,33 +1276,17 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
                             for k_ in range(3)
                         ]
                     )
-                # b/a rows of head h (row-major FP8) -> LDS C_BA [2][2560] FP8 (640 words per row) + their scales
-                r_ba = rsrc_if(ptr(layer, LY.P_BA), is_core, LY.BA_ROWS * HIDDEN)
-                NW_BA = HIDDEN // 4  # words per row
-                bav = []
-                for i in range_constexpr((2 * NW_BA + THREADS - 1) // THREADS):
-                    q = fx.min(tid + i * THREADS, 2 * NW_BA - 1)
-                    hr = (q < NW_BA).select(h, GDN_HV + h)
-                    # K bytes 4 w_ .. of row hr in SGLang's AITER-shuffled in_proj_ba (16 x 32-byte pieces)
-                    w_ = q % NW_BA
-                    wa = (
-                        ((hr // 16) * (HIDDEN // 32) + w_ // 8) * 128
-                        + ((w_ % 8) // 4) * 64
-                        + (hr % 16) * 4
-                        + w_ % 4
+                # b/a rows h, GDN_HV + h of SGLang's row-major bf16 in_proj_ba -> LDS C_BA [2][HIDDEN] (4 words a
+                # thread: threads [0, 256) the b row, the others the a row)
+                r_ba = rsrc_if(ptr(layer, LY.P_BA), is_core, LY.BA_ROWS * HIDDEN * 2)
+                NW_BA = HIDDEN // 2  # words per row
+                assert 2 * NW_BA == 4 * THREADS
+                q_ba = tid * 4
+                hr = (q_ba < NW_BA).select(h, GDN_HV + h)
+                wba = fx.Vector(
+                    bo.buffer_load(
+                        r_ba, hr * NW_BA + q_ba % NW_BA, vec_width=4, dtype=T.i32
                     )
-                    bav.append(
-                        (
-                            q,
-                            fx.Int32(
-                                bo.buffer_load(r_ba, wa, vec_width=1, dtype=T.i32)
-                            ),
-                        )
-                    )
-                r_bas = _rsrc(ptr(layer, LY.P_BA_S))
-                sb = fx.Float32(bo.buffer_load(r_bas, h, vec_width=1, dtype=T.f32))
-                sa = fx.Float32(
-                    bo.buffer_load(r_bas, GDN_HV + h, vec_width=1, dtype=T.f32)
                 )
                 # q/k channels are shared by the GDN_VPK * CSPLIT tasks of a k head: (h % GDN_VPK == 0, s == 0)
                 # writes their windows
@@ -1762,8 +1301,8 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
                 )
                 if is_core:
                     mixx = mb(layer, "a.mixx")
-                    for q, wba in bav:
-                        lds_st(xi, C_BA + q, wba)
+                    for e in range_constexpr(4):
+                        lds_st(xi, C_BA + q_ba + e, wba[e])
                     if tid < NCH:
                         xw = poll(
                             [
@@ -1831,7 +1370,8 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
                             _rsrc(ptr(layer, LY.P_NEG_A)), h, vec_width=1, dtype=T.f32
                         )
                     )
-                    NQX = HIDDEN // 4 // 64  # 10 quads of x per lane
+                    NQX = HIDDEN // 4 // 64  # 8 quads of x per lane
+                    v2f = fx.Vector.make_type(2, fx.Float32)
                     for t0 in range_constexpr(0, NT, WAVES):
                         if wave + t0 < NT:
                             t = wave + t0
@@ -1841,47 +1381,28 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
                                     for i in range(NQX)
                                 ]
                             )
-                            # W8A8 b/a: per-token dynamic FP8 quantization of x[t] (as for in_proj), FP8 rows, f32 sums
+                            # b / a = the bf16 rows . x[t], f32 sums (rounded to bf16 like SGLang's GEMM output)
                             xvs = [
                                 fx.Vector.from_elements(xq[i], fx.Int32)
                                 .bitcast(fx.BFloat16)
                                 .to(fx.Float32)
                                 for i in range(NQX)
                             ]
-                            am = fx.Float32(0.0)
-                            for i in range_constexpr(NQX):
-                                for e in range_constexpr(4):
-                                    am = fx.max(am, fx.max(xvs[i][e], -xvs[i][e]))
-                            for off in (32, 16, 8, 4, 2, 1):
-                                am = _xred(am, off, fx.max)
-                            am = fx.max(am, fx.Float32(1e-12))
-                            xinv = fx.Float32(1.0) / (am * (1.0 / 448.0))
                             pb = fx.Float32(0.0)
                             pa = fx.Float32(0.0)
-                            f2 = fx.Vector.make_type(2, fx.Float32)
                             for i in range_constexpr(NQX):
                                 qd = lane + 64 * i
-                                xq8 = []
-                                for e in range_constexpr(2):
-                                    d0, d1 = _fp8_roundtrip(
-                                        xvs[i][2 * e] * xinv, xvs[i][2 * e + 1] * xinv
-                                    )
-                                    xq8 += [d0, d1]
-                                for rw, ab in ((C_BA + qd, 0), (C_BA + NW_BA + qd, 1)):
-                                    wd = lds_ld(xi, rw)
-                                    wf = []
-                                    for half in range_constexpr(2):
-                                        pr = fx.Vector(
-                                            rocdl.cvt_pk_f32_fp8(
-                                                res=f2, src=wd, word_sel=bool(half)
-                                            )
-                                        )
-                                        wf += [pr[0], pr[1]]
+                                for rw, ab in ((C_BA, 0), (C_BA + NW_BA, 1)):
+                                    wd = fx.Vector(
+                                        fx.ptr_load(xs + (rw + 2 * qd), result_type=v2f)
+                                    ).bitcast(fx.Int32)
+                                    w0, w1 = bf2_f32(wd[0])
+                                    w2, w3 = bf2_f32(wd[1])
                                     acc_ = (
-                                        xq8[0] * wf[0]
-                                        + xq8[1] * wf[1]
-                                        + xq8[2] * wf[2]
-                                        + xq8[3] * wf[3]
+                                        xvs[i][0] * w0
+                                        + xvs[i][1] * w1
+                                        + xvs[i][2] * w2
+                                        + xvs[i][3] * w3
                                     )
                                     if const_expr(ab == 0):
                                         pb = pb + acc_
@@ -1910,9 +1431,6 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
                                     C_Q + t * C_QS + GDN_DK + lane + 64 * i,
                                     kv[i] * rk,
                                 )
-                            # AITER's per-token quant: s = amax / 448, q = x * (1 / s)
-                            pb = pb * (am * (1.0 / 448.0)) * sb
-                            pa = pa * (am * (1.0 / 448.0)) * sa
                             if lane == 0:
                                 xa = bf_round(pa) + dtb
                                 sp = (xa > 20.0).select(
@@ -2003,7 +1521,6 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
                     gpu.barrier()
                     # outputs: per-(row, task) sum of squares of o; then, with the head's CSPLIT split partials, the
                     # gated RMS-normalized og = bf16(o rstd w sigmoid(z)) (one rounding, as SGLang's fused gated norm)
-                    # and its per-(row, task) max |og| (the out_proj FP8 activation scale)
                     for t0 in range_constexpr(0, NT, WAVES):
                         if wave + t0 < NT:
                             t = wave + t0
@@ -2039,12 +1556,7 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
                             on = lds_ld(xs, C_O + t * ROWS + jl) * rs * nwl
                             og = bf_round(on * sigmoid(lds_ld(xs, C_Z + t * ROWS + jl)))
                             og = (lane < ROWS).select(og, fx.Float32(0.0))
-                            gm = fx.max(og, -og)
-                            for off in (32, 16, 8, 4, 2, 1):
-                                gm = _xred(gm, off, fx.max)
                             nb_ = _xshfl(og, 1)
-                            if lane == 0:
-                                put(mb(layer, "og_amax"), t * C_TASKS + bc, gm)
                             if (lane < ROWS) & (lane % 2 == 0):
                                 put_bf(
                                     mb(layer, "og"),
@@ -2055,44 +1567,45 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
                                 )
                     gpu.barrier()
 
-            # ---- norm + out_proj + combine
-            def stage_out_proj(layer, src, kind):
-                """W8A8 out_proj (GDN) / o_proj (QSA) + combine. The activation (GDN: the gated-RMS-normalized og, QSA: the
-                merged attention output) is quantized per row with the scale from the producers' max |og| partials;
-                output = acc x weight row scale x activation scale."""
+            # ---- out_proj + combine
+            def stage_out_proj(layer, src):
+                """out_proj (GDN) / o_proj (QSA), bf16 (packed), + combine: CTA rg < OUT_RG takes output rows
+                [16 rg, 16 rg + 16) over the K = 4096 og rows (GDN: the gated-RMS-normalized og, QSA: the gated
+                attention output), staged in OP_KS K parts one after the other; the outputs, rounded to bf16 as
+                SGLang's GEMM output, go into the combine."""
                 is_op = bid < LY.OUT_RG
                 rg = fx.min(bid, LY.OUT_RG - 1)
-                r_w = rsrc_if(ptr(layer, LY.P_OUT), is_op, HIDDEN * GDN_VAL_DIM)
-                r_ws = _rsrc(ptr(layer, LY.P_OUT_S))
-                NKC = GDN_VAL_DIM // 128  # 48 chunks of 128 K
+                r_w = rsrc_if(ptr(layer, LY.P_OUT), is_op, HIDDEN * GDN_VAL_DIM * 2)
+                NKC = GDN_VAL_DIM // 64  # 64 chunks of 64 K
                 NKH = NKC // OP_KS  # chunks per staged K part
                 CPW = NKH // WAVES
                 KP = GDN_VAL_DIM // OP_KS
 
                 def part_units(hh):
-                    part = []
                     # part hh + 1 loads stay behind part hh's MMAs
                     rg_p = rg if hh == 0 else _ordered_i32(rg)
-                    for c in range_constexpr(CPW):
-                        kc = hh * NKH + wave * CPW + c
-                        part.append(
-                            unit_f8(
-                                r_w,
-                                rg_p,
-                                kc,
-                                NKC,
-                                bcolq(ACT, S_OG, (kc - hh * NKH) * 64)
-                                if QB
-                                else bcol8(ACT, S_OG, (kc - hh * NKH) * 32),
-                                q=QB,
-                            )
+                    return [
+                        unit_bf16(
+                            r_w,
+                            rg_p,
+                            hh * NKH + wave * CPW + c,
+                            NKC,
+                            bcol(ACT, S_OG, (wave * CPW + c) * 32),
                         )
-                    return part
+                        for c in range(CPW)
+                    ]
 
-                units0 = part_units(0)
                 if is_op:
-                    # og part 0 lands while the producers' amax partials are reduced below
-                    if const_expr(QB):
+                    # part 0's weights are in flight while its og rows land; part hh + 1's are issued before the MMAs
+                    # of part hh (whose og polls are done)
+                    cur = part_units(0)
+                    acc = zero_acc()
+                    for hh in range_constexpr(OP_KS):
+                        if const_expr(hh > 0):
+                            _pin(
+                                acc
+                            )  # part hh - 1 MMAs complete before part hh is staged
+                            gpu.barrier()
                         stage_bf16_mb(
                             mb(layer, "og"),
                             KP,
@@ -2100,119 +1613,21 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
                             S_OG,
                             batch=OG_BATCH,
                             row_elems=GDN_VAL_DIM,
+                            elem0=hh * KP,
                         )
-                    og_amax = mb(layer, "og_amax")
-                    if const_expr(kind == "gdn"):
-                        # row amax = max over the core tasks' max |og| (a wave's 64 tasks lie in one row)
-                        NA = C_TASKS * NT
-                        assert C_TASKS % 64 == 0
-                        NIA = (NA + THREADS - 1) // THREADS
-                        # S <= 16: one poll round; S = 32: one partial at a time (next to the out_proj weights)
-                        vam = (
-                            poll(
-                                [
-                                    (og_amax, fx.min(tid + i * THREADS, NA - 1), 1)
-                                    for i in range(NIA)
-                                ]
-                            )
-                            if NT <= 16
-                            else None
-                        )
-                        for i in range_constexpr(NIA):
-                            if const_expr(NT <= 16):
-                                v = vam[i][0].bitcast(fx.Float32)
-                            else:
-                                v = poll(
-                                    [(og_amax, fx.min(tid + i * THREADS, NA - 1), 1)]
-                                )[0][0].bitcast(fx.Float32)
-                            for off in (32, 16, 8, 4, 2, 1):
-                                v = _xred(v, off, fx.max)
-                            if lane == 0:
-                                lds_st(red, i * WAVES + wave, v)
-                        gpu.barrier()
-                        if tid < NT:
-                            NPR = C_TASKS // 64
-                            am = lds_ld(red, tid * NPR)
-                            for k_ in range_constexpr(1, NPR):
-                                am = fx.max(am, lds_ld(red, tid * NPR + k_))
-                            am = fx.max(am, fx.Float32(1e-12))
-                            lds_st(xs, ASC + tid, am * (1.0 / 448.0))
-                            lds_st(
-                                xs, AINV + tid, fx.Float32(1.0) / (am * (1.0 / 448.0))
-                            )
-                    else:
-                        if tid < NT:  # merge tasks published max |og| per (row, head)
-                            got = poll(
-                                [
-                                    (og_amax, tid * N_HEADS + h_, 1)
-                                    for h_ in range(N_HEADS)
-                                ]
-                            )
-                            am = got[0][0].bitcast(fx.Float32)
-                            for h_ in range_constexpr(1, N_HEADS):
-                                am = fx.max(am, got[h_][0].bitcast(fx.Float32))
-                            am = fx.max(am, fx.Float32(1e-12))
-                            lds_st(xs, ASC + tid, am * (1.0 / 448.0))
-                            lds_st(
-                                xs, AINV + tid, fx.Float32(1.0) / (am * (1.0 / 448.0))
-                            )
-                    gpu.barrier()
-                if is_op:
-                    if const_expr(not QB):
-                        stage_f8_mb(
-                            mb(layer, "og"),
-                            KP,
-                            ACT,
-                            S_OG,
-                            row_elems=GDN_VAL_DIM,
-                            amax_known=True,
-                            batch=OG_BATCH,
-                        )
-                if is_op:
-                    # K part hh + 1: weights issued before the MMA of part hh (the og polls of part hh are done)
-                    nxt = part_units(1) if OP_KS > 1 else None
-                    acc = mma_units(zero_acc(), units0)
-                    for hh in range_constexpr(1, OP_KS):
-                        cur = nxt
                         nxt = part_units(hh + 1) if hh + 1 < OP_KS else None
-                        _pin(acc)  # part hh - 1 MMAs complete before part hh is staged
-                        gpu.barrier()
-                        if const_expr(QB):
-                            stage_bf16_mb(
-                                mb(layer, "og"),
-                                KP,
-                                ACT,
-                                S_OG,
-                                batch=OG_BATCH,
-                                row_elems=GDN_VAL_DIM,
-                                elem0=hh * KP,
-                            )
-                        else:
-                            stage_f8_mb(
-                                mb(layer, "og"),
-                                KP,
-                                ACT,
-                                S_OG,
-                                row_elems=GDN_VAL_DIM,
-                                elem0=hh * KP,
-                                amax_known=True,
-                                batch=OG_BATCH,
-                            )
                         acc = mma_units(acc, cur)
+                        cur = nxt
                     store_acc(acc)
                     gpu.barrier()
                     for p0 in range_constexpr(0, 16 * NT, THREADS):
                         q = tid + p0
                         if q < 16 * NT:
-                            r = q % 16
-                            t = q // 16
-                            ws = fx.Float32(
-                                bo.buffer_load(
-                                    r_ws, rg * 16 + r, vec_width=1, dtype=T.f32
-                                )
+                            lds_st(
+                                xs,
+                                OUTS + q,
+                                bf_round(red_rows(0, WAVES, q % 16, q // 16)),
                             )
-                            ov_ = red_rows(0, WAVES, r, t) * ws * lds_ld(xs, ASC + t)
-                            lds_st(xs, OUTS + q, ov_)
                     gpu.barrier()
                     combine_rows(
                         layer,
@@ -2435,9 +1850,11 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
 
             def stage_gate_up(layer):
                 """Wave-level tasks (slot, 16-row gate/up tile) over all CTAs, all S rows as MFMA columns, no barriers in
-                the task loop; only the routed (row, expert) pairs p = t * 11 + rank are published. KPG 1: mid[p][640] =
-                silu(g) * u (bf16, the up rows of a tile are lane ^ 32); KPG 2: CTA parity = K half, f32 partials
-                mid[half][p][tile * 16 + r] (the down staging sums the halves)."""
+                the task loop; only the routed (row, expert) pairs p = t * MOE_PAIR + rank are published. KPG 1:
+                mid[p][MOE_INTER] = silu(g) * u (bf16); KPG 2: CTA parity = K half, f32 partials
+                mid[half][p][tile * 16 + r] (the down staging sums the halves). The experts are SGLang's BF16 w13
+                [E, 2 MOE_INTER, HIDDEN] in AITER's (16, 16) shuffle (the kernel's bf16 tile order), read in place: gate
+                tile n is row tile n of the expert, up tile n row tile UP_TILE0 + n."""
                 if const_expr(KPG == 1):
                     kh = 0
                     cta, NCTA = bid, G
@@ -2456,7 +1873,6 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
                     )
                 route(layer)
                 gu = ptr(layer, LY.P_GU)
-                gus = ptr(layer, LY.P_GU_S)
                 mid = mb(layer, "mid")
                 gupart = mb(layer, "gupart") if KPG == 2 else None
                 ns = n_slots()
@@ -2465,6 +1881,8 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
                 gw = cta * WAVES + wave
                 NWV = NCTA * WAVES
                 nloop = _uniform((ntask - gw + NWV - 1) // NWV)
+                NKC = HIDDEN // 64  # 64-K chunks of a w13 row tile
+                KTP = NKC // KPG  # chunks of this CTA's K range
                 for it, _c in range(fx.Int32(0), nloop, 1, init=[fx.Int32(0)]):
                     it = fx.Int32(it)
                     task = gw + it * NWV
@@ -2472,20 +1890,18 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
                     tile = task % TPS
                     e = _uniform(lds_ld(xi, SLOT_E + sl))
                     r_g = _rsrc(gu + fx.Int64(e) * LY.GU_BYTES)
-                    r_s = _rsrc(gus + fx.Int64(e) * LY.GU_SBYTES)
-                    KTP = (HIDDEN // 128) // KPG  # 128-K chunks of this CTA's K range
-                    # units [0, KTP): gate tile `tile`; [KTP, 2 KTP): up tile `tile + 48` (w13 rows 768 + 16 tile ..)
+                    # units [0, KTP): gate tile `tile`; [KTP, 2 KTP): up tile `tile + UP_TILE0` (w13 rows
+                    # MOE_INTER + 16 tile ..), in pieces of MOE_PIECE units (the next piece's weights in flight)
                     accg, accu = wave_mma(
-                        lambda u: unit_mxfp4a(
+                        lambda u: unit_bf16(
                             r_g,
-                            r_s,
                             tile + (0 if u < KTP else LY.UP_TILE0),
                             kh * KTP + u % KTP,
-                            HIDDEN,
-                            bcolq(GU_ACT, S_GU, (u % KTP) * 64),
+                            NKC,
+                            bcol(GU_ACT, S_GU, (u % KTP) * 32),
                         ),
                         2 * KTP,
-                        KTP // 2,
+                        MOE_PIECE,
                         acc_of=lambda u: 0 if u < KTP else 1,
                         nacc=2,
                     )
@@ -2508,8 +1924,9 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
                                 put_bf(mid, base, hv[0], hv[1])
                                 put_bf(mid, base + 1, hv[2], hv[3])
                         else:
-                            # K half 0 publishes its f32 gate (pairs [0, 640)) / up (pairs [640, 1280)) partials; the
-                            # sibling CTA's wave (half 1, same task at the same loop step) adds them
+                            # K half 0 publishes its f32 gate (pairs [0, MOE_INTER)) / up (pairs [MOE_INTER,
+                            # 2 MOE_INTER)) partials; the sibling CTA's wave (half 1, same task at the same loop step)
+                            # adds them
                             pidx = (
                                 (tc * NPAIR + fx.max(rk, fx.Int32(0))) * (2 * MOE_INTER)
                                 + tile * 16
@@ -2552,12 +1969,12 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
             def stage_down(layer, h1_src, out_global):
                 """Expert-group split down projection: CTA block of group g stages mid of slots [SG g, SG g + SG)
                 (routed pairs; zero for unrouted rows) once and loops over its output row groups; partials
-                dpart[g][t][2560]; then CTA rg < 160 sums the groups, applies the combine and publishes h2 (+ sum-of-squares
-                partials)."""
-                KT = MOE_INTER // 128  # 128-K MXFP4 chunks per slot
+                dpart[g][t][HIDDEN]; then CTA rg < DN_RG sums the groups, applies the combine and publishes h2 (+
+                sum-of-squares partials). The experts are SGLang's BF16 w2 [E, HIDDEN, MOE_INTER] in AITER's (16, 16)
+                shuffle, read in place."""
+                KT = MOE_INTER // 64  # 64-K chunks per slot
                 NU = SG * KT
                 dn = ptr(layer, LY.P_DN)
-                dns = ptr(layer, LY.P_DN_S)
                 mid = mb(layer, "mid")
                 dpart = mb(layer, "dpart")
                 ns = n_slots()
@@ -2611,7 +2028,7 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
                 gpu.barrier()
                 npr = _uniform(lds_ld(xi, NSV + 1))
                 if live_g:
-                    # stage the routed rows' mid of the group's slots: LDS [S][SG * 640] (zero elsewhere)
+                    # stage the routed rows' mid of the group's slots: LDS [S][SG * MOE_INTER] (zero elsewhere)
                     NQP = MOE_INTER // 4  # 16-byte output quads per pair
                     IB = 4  # items per thread per poll round
                     nit = npr * NQP
@@ -2659,45 +2076,27 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
                     sl = gc * SG + sj
                     slc = fx.min(sl, ns - 1)
                     e = _uniform(lds_ld(xi, SLOT_E + slc))
-                    okl = sl < ns
                     rds.append(
-                        (
-                            rsrc_if(dn + fx.Int64(e) * LY.DN_BYTES, okl, LY.DN_BYTES),
-                            rsrc_if(
-                                dns + fx.Int64(e) * LY.DN_SBYTES, okl, LY.DN_SBYTES
-                            ),
-                        )
+                        rsrc_if(dn + fx.Int64(e) * LY.DN_BYTES, sl < ns, LY.DN_BYTES)
                     )
 
-                def dn_unit(u, rg, sdws):
+                def dn_unit(u, rg):
                     sj, kt = u // KT, u % KT
                     coef = lambda ct, sj=sj: lds_ld(xs, SWG + sj * NT + tcol(ct))
-                    return unit_mxfp4a(
-                        rds[sj][0],
-                        rds[sj][1],
+                    return unit_bf16(
+                        rds[sj],
                         rg,
                         kt,
-                        LY.MOE_INTER_PAD,  # w2 rows: padded K
-                        bcolq(MID, S_MID, sj * (MOE_INTER // 2) + kt * 64),
+                        KT,
+                        bcol(MID, S_MID, sj * (MOE_INTER // 2) + kt * 32),
                         coef=coef,
-                        sdw=sdws[sj][kt // 2],
                     )
 
                 for ir, _c in range(fx.Int32(0), nrg, 1, init=[fx.Int32(0)]):
                     ir = fx.Int32(ir)
                     rg = jw + ir * (cpg * WAVES)
-                    # the task's scale dwords (3 blocks of 8 groups per slot) ahead of its weight stream: an AITER scale
-                    # block is 256 B per 32 rows x 8 groups, of which one unit uses 64 B
-                    sdws = [
-                        [
-                            mxfp4a_sdw(rds[sj][1], rg, d, LY.MOE_INTER_PAD)
-                            for d in range((KT + 1) // 2)
-                        ]
-                        for sj in range(SG)
-                    ]
-                    acc = wave_mma(
-                        lambda u: dn_unit(u, rg, sdws), NU, KT if NU > 2 * KT else NU
-                    )
+                    # the group's slots one after the other, MOE_PIECE units at a time (the next piece in flight)
+                    acc = wave_mma(lambda u: dn_unit(u, rg), NU, MOE_PIECE)
                     for ct in range_constexpr(NCT):
                         t = lane % 16 + 16 * ct
                         if t < NT:
@@ -2745,7 +2144,8 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
                             res[0] if isinstance(res, (list, tuple)) else res
                         )
                         if qok:
-                            lds_st(xs, MOE_OUTS + q, tot)
+                            # the MoE block's output, rounded to bf16 as SGLang's fused MoE output
+                            lds_st(xs, MOE_OUTS + q, bf_round(tot))
                     gpu.barrier()
                     combine_rows(
                         layer,
@@ -2829,23 +2229,17 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
                 return out
 
             def stage_qsa_proj(layer):
-                act_gemm8(
-                    lambda: stage_act8(mb(layer, "a.mixx")),
-                    None,
-                    None,
+                """qkv_proj + indexer.index_qk_proj (bf16, packed as one [QP_ROWS, HIDDEN] weight): QP_RG row tiles
+                over the CTAs, all rows -> qp."""
+                act_gemm(
+                    stage_mb_phase(mb(layer, "a.mixx")),
+                    _rsrc(ptr(layer, LY.P_IP)),
                     (LY.QP_RG + G - 1) // G,
                     lambda i: fx.min(bid + i * G, LY.QP_RG - 1),
-                    emit8_bf_rows(
+                    emit_bf_rows(
                         mb(layer, "qp"),
                         LY.QP_ROWS // 2,
                         valid=lambda i: bid + i * G < LY.QP_RG,
-                    ),
-                    split=(
-                        LY.QP_RG_QKV,
-                        ptr(layer, LY.P_IP),
-                        ptr(layer, LY.P_IP_S),
-                        ptr(layer, LY.P_IP2),
-                        ptr(layer, LY.P_IP2_S),
                     ),
                 )
 
@@ -3811,7 +3205,8 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
                             O = O + wgt * got[cc][0].bitcast(fx.Float32)
                         glo, ghi = bf2_f32(got[NC][0])
                         gt = (d % 2 == 0).select(glo, ghi)
-                        og = O * _rcp(L) * sigmoid(gt)
+                        # SGLang: the bf16 attention output times the sigmoid gate
+                        og = bf_round(O * _rcp(L)) * sigmoid(gt)
                         fx.ptr_store(og.to(fx.BFloat16), xb + ((OUTS + 128) * 2 + tid))
                     gpu.barrier()
                     if tid < HEAD_DIM // 2:
@@ -3819,20 +3214,6 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
                             mb(layer, "og"),
                             t * (N_HEADS * HEAD_DIM // 2) + h * (HEAD_DIM // 2) + tid,
                             lds_ld(xi, OUTS + 128 + tid),
-                        )
-                    # max |og| of (row, head) for the o_proj FP8 activation scale (waves 0, 1 hold the 256 values)
-                    g0_, g1_ = bf2_f32(lds_ld(xi, OUTS + 128 + fx.min(tid, 127)))
-                    gm = fx.max(fx.max(g0_, -g0_), fx.max(g1_, -g1_))
-                    for off in (32, 16, 8, 4, 2, 1):
-                        gm = _xred(gm, off, fx.max)
-                    if lane == 0:
-                        lds_st(red, wave, gm)
-                    gpu.barrier()
-                    if tid == 0:
-                        put(
-                            mb(layer, "og_amax"),
-                            t * N_HEADS + h,
-                            fx.max(lds_ld(red, 0), lds_ld(red, 1)),
                         )
                     gpu.barrier()
                     _ = yield [fx.Int32(0)]
@@ -4071,8 +3452,8 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
             # ---- verify prelude (embeddings + n-gram history)
             def stage_prelude():
                 """CTA PRELUDE_CTA0 + t (row t of request r = t // L, step j = t % L): 16 PLE n-gram ids from (the
-                request's history, its batch tokens) -> fp8 rows * scale -> emb[t] (global bf16); the n-gram context
-                after step j -> intermediate_context[r][j]."""
+                request's history, its batch tokens) -> the BF16 table's rows -> emb[t] (global bf16); the n-gram
+                context after step j -> intermediate_context[r][j]."""
                 if (bid >= LY.PRELUDE_CTA0) & (bid < LY.PRELUDE_CTA0 + NT):
                     t = bid - LY.PRELUDE_CTA0
                     r = t // L
@@ -4113,66 +3494,25 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
                         lds_st(xi, PREP_OFF + 2 * tid, fx.Int32(nid))
                         lds_st(xi, PREP_OFF + 2 * tid + 1, fx.Int32(nid >> 32))
                     gpu.barrier()
-                    scale = fx.Float32(
-                        fx.BFloat16(
-                            bo.buffer_load(
-                                _rsrc(ptr(GI, LY.G_NGRAM_SCALE)),
-                                0,
-                                vec_width=1,
-                                dtype=T.bf16,
-                            )
-                        )
-                    )
                     r_emb = _rsrc(ptr(GI, LY.G_PLE_EMB))
-                    DW = LY.NGRAM_DIM // 4  # 40 dwords per head row
+                    DW = LY.NGRAM_DIM // 2  # 64 dwords (bf16 pairs) per head row
                     for rr in range_constexpr((NH + WAVES - 1) // WAVES):
                         hd = wave + WAVES * rr
                         if hd < NH:
                             lo = _uniform(lds_ld(xi, PREP_OFF + 2 * hd))
                             hi = _uniform(lds_ld(xi, PREP_OFF + 2 * hd + 1))
-                            rowaddr = (
-                                ptr(GI, LY.G_NGRAM_W)
-                                + ((fx.Int64(hi) << 32) | fx.Int64(fx.Uint32(lo)))
-                                * LY.NGRAM_DIM
-                            )
+                            # the BF16 table is tens of GB: a 64-bit row address
+                            rowaddr = ptr(GI, LY.G_NGRAM_W) + (
+                                (fx.Int64(hi) << 32) | fx.Int64(fx.Uint32(lo))
+                            ) * (LY.NGRAM_DIM * 2)
                             if lane < DW:
                                 word = fx.Int32(
                                     bo.buffer_load(
                                         _rsrc(rowaddr), lane, vec_width=1, dtype=T.i32
                                     )
                                 )
-                                one = fx.Float32(1.0).ir_value()
-                                vals = []
-                                for half in range_constexpr(2):
-                                    pr = fx.Vector(
-                                        rocdl.cvt_scalef32_pk_bf16_fp8(
-                                            T.vec(2, T.bf16),
-                                            word.ir_value(),
-                                            one,
-                                            bool(half),
-                                        )
-                                    )
-                                    vals += [
-                                        fx.Float32(pr[0]) * scale,
-                                        fx.Float32(pr[1]) * scale,
-                                    ]
-                                # = t * HIDDEN + hd * 160 + 4 lane
-                                e0 = (t * NH + hd) * LY.NGRAM_DIM + lane * 4
-                                bo.buffer_store(
-                                    fx.Vector.from_elements(
-                                        [
-                                            bf16_pair(vals[0], vals[1]).bitcast(
-                                                fx.Int32
-                                            ),
-                                            bf16_pair(vals[2], vals[3]).bitcast(
-                                                fx.Int32
-                                            ),
-                                        ],
-                                        fx.Int32,
-                                    ),
-                                    r_emb,
-                                    e0 // 2,
-                                )
+                                # head hd's row at elements t * HIDDEN + hd * NGRAM_DIM of emb
+                                bo.buffer_store(word, r_emb, (t * NH + hd) * DW + lane)
                     if tid == 0:
                         bo.buffer_store(
                             fx.Vector.from_elements(
@@ -4595,7 +3935,7 @@ def build_qwen4_35b_a3b_kernel(key: MonoBuild):
                     tid = fresh(tid0)
                     lane = tid % 64
                     wave = tid // 64
-                stage_out_proj(li, src, kind)
+                stage_out_proj(li, src)
                 tid = fresh(tid0)
                 lane = tid % 64
                 wave = tid // 64

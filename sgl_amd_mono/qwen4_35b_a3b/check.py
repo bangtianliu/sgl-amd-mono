@@ -119,8 +119,8 @@ def compare(ref: dict, out, forward_batch) -> None:
 
 
 # ---------------------------------------------------------------- weights
-# the checkpoint's names: the text model's prefix, and the tensors each FP8
-# projection the kernel reads merges (kernel name -> checkpoint names in the layer)
+# the checkpoint's names: the text model's prefix, and the tensors each projection
+# the kernel reads merges (kernel name -> checkpoint names in the layer)
 PREFIX = "model.language_model."
 CHECKED_LAYERS = {0: "gdn", 1: "gdn", 3: "qsa"}  # a GDN, the PLE and a QSA layer
 SHARED_EXPERT = 256  # fused after the 256 routed experts
@@ -133,11 +133,18 @@ PROJ_SOURCES = {
         "ba": ("linear_attn.in_proj_b", "linear_attn.in_proj_a"),
     },
     "qsa": {
-        "qp": ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"),
-        "qp2": ("self_attn.indexer.index_qk_proj",),
+        "qp": (
+            "self_attn.q_proj",
+            "self_attn.k_proj",
+            "self_attn.v_proj",
+            "self_attn.indexer.index_qk_proj",
+        ),
         "out": ("self_attn.o_proj",),
     },
 }
+# the routed experts' fused [E, 2 I, H] / [E, H, I] tensors; the shared expert's own
+ROUTED = ("mlp.experts.gate_up_proj", "mlp.experts.down_proj")
+SHARED = tuple(f"mlp.shared_expert.{w}_proj.weight" for w in ("gate", "up", "down"))
 
 
 def _checkpoint_dir() -> str:
@@ -161,11 +168,8 @@ def _checkpoint_dir() -> str:
     return path
 
 
-def _expert_name(e: int) -> str:
-    return "mlp.shared_expert" if e == SHARED_EXPERT else f"mlp.experts.{e}"
-
-
-def _load(path: str, names: list[str], device) -> dict:
+def _load(path: str, names: list, device) -> dict:
+    """Checkpoint tensors by name; a (name, i) entry loads row i of the tensor."""
     import json
     import os
 
@@ -175,20 +179,37 @@ def _load(path: str, names: list[str], device) -> dict:
         index = json.load(f)["weight_map"]
     by_file: dict = {}
     for n in names:
-        by_file.setdefault(index[n], []).append(n)
+        by_file.setdefault(index[n if isinstance(n, str) else n[0]], []).append(n)
     out = {}
     for fname, ns in by_file.items():
         with safe_open(os.path.join(path, fname), "pt", device="cpu") as f:
             for n in ns:
-                out[n] = f.get_tensor(n).to(device)
+                t = f.get_tensor(n) if isinstance(n, str) else f.get_slice(n[0])[n[1]]
+                out[n] = t.to(device)
     return out
 
 
-def weights(model, kinds: list[str]) -> None:
+def _proj_reads(kind: str, v: dict) -> dict:
+    """The projections the launches read, as row-major [N, K]: the packed copies
+    unpacked, in_proj_ba in place."""
+    from sgl_amd_mono.qwen4_35b_a3b.gfx950 import layout as LY
+    from sgl_amd_mono.qwen4_35b_a3b.gfx950.config import GDN_QKVZ, GDN_VAL_DIM, HIDDEN
+    from sgl_amd_mono.qwen4_35b_a3b.gfx950.packing import unpack_bf16
+
+    out = {"out": unpack_bf16(v["out"], HIDDEN, GDN_VAL_DIM)}
+    if kind == "gdn":
+        out["ip"] = unpack_bf16(v["ip"], GDN_QKVZ, HIDDEN)
+        out["ba"] = v["ba"]
+    else:
+        out["qp"] = unpack_bf16(v["qp"], LY.QP_ROWS, HIDDEN)
+    return out
+
+
+def weights(model, kinds: list[str], layer_views: dict) -> None:
     """Check mode, at build: the tensors the launches read of layers 0, 1 and 3
-    (SGLang's params, its AITER-shuffled experts and FP8 projections un-shuffled)
-    against the checkpoint's bytes. A layout SGLang changed would not fault, it
-    would produce plausible garbage."""
+    (SGLang's params, the packed projections of ``layer_views`` (the runner's) and
+    SGLang's AITER-shuffled experts, unpacked) against the checkpoint's bytes. A
+    layout SGLang changed would not fault, it would produce plausible garbage."""
     from sgl_amd_mono.qwen4_35b_a3b.gfx950 import packing
     from sgl_amd_mono.qwen4_35b_a3b.gfx950 import weights as views
 
@@ -197,41 +218,30 @@ def weights(model, kinds: list[str]) -> None:
         assert kinds[i] == kind, (i, kinds[i])
         layer, p = layers[i], f"{PREFIX}layers.{i}."
         small = views.checkpoint_dict(layer, kind, layer.ple is not None)
-        table = views.GDN_PROJ if kind == "gdn" else views.QSA_PROJ
-        proj = views.proj_params(layer, table)
+        proj = _proj_reads(kind, layer_views[i])
         names = [p + k for k in small]
-        names += [f"{p}{x}.{y}" for k in proj for x in PROJ_SOURCES[kind][k] for y in ("weight", "weight_scale")]  # fmt: skip
-        for e in CHECKED_EXPERTS:
-            src = _expert_name(e)
-            names += [f"{p}{src}.{w}_proj.{y}" for w in ("gate", "up", "down") for y in ("weight", "weight_scale")]  # fmt: skip
+        names += [f"{p}{x}.weight" for k in proj for x in PROJ_SOURCES[kind][k]]
+        names += [p + n for n in SHARED]
+        names += [(p + n, e) for n in ROUTED for e in CHECKED_EXPERTS if e != SHARED_EXPERT]  # fmt: skip
         ref = _load(path, names, layer.mlp.experts.w13_weight.device)
         bad = [
             k
             for k, t in small.items()
             if not torch.equal(t.float().reshape(-1), ref[p + k].float().reshape(-1))
         ]
-        for k, (w, sc) in proj.items():
-            srcs = PROJ_SOURCES[kind][k]
-            ref_w = torch.cat([ref[f"{p}{x}.weight"] for x in srcs]).view(torch.uint8)
-            ref_s = torch.cat([ref[f"{p}{x}.weight_scale"].float().reshape(-1) for x in srcs])  # fmt: skip
-            n = ref_w.shape[0]
-            got = packing.unshuffle16(w)
-            if not (
-                torch.equal(got[:n], ref_w)
-                and torch.equal(sc[:n], ref_s)
-                and not got[n:].any()
-            ):
+        for k, got in proj.items():
+            want = torch.cat([ref[f"{p}{x}.weight"] for x in PROJ_SOURCES[kind][k]])
+            if not torch.equal(got, want):
                 bad.append(k)
         moe = views.moe_params(layer.mlp.experts)
         for e in CHECKED_EXPERTS:
-            src = _expert_name(e)
             got = packing.unshuffle_moe_expert(moe, e)
-            want = [
-                ref[f"{p}{src}.{w}_proj.{y}"].view(torch.uint8)
-                for y in ("weight", "weight_scale")
-                for w in ("gate", "up", "down")
-            ]
-            bad += [f"expert {e} {n}" for n, g, r in zip(("gate", "up", "down", "gate_s", "up_s", "down_s"), got, want) if not torch.equal(g, r)]  # fmt: skip
+            if e == SHARED_EXPERT:
+                gate, up, down = (ref[p + n] for n in SHARED)
+                want = (torch.cat([gate, up]), down)
+            else:
+                want = tuple(ref[(p + n, e)] for n in ROUTED)
+            bad += [f"expert {e} {n}" for n, g, r in zip(("gate_up", "down"), got, want) if not torch.equal(g, r)]  # fmt: skip
         del ref, proj
         if bad:
             logger.error(
@@ -246,6 +256,6 @@ def weights(model, kinds: list[str]) -> None:
                 "%d experts equal the checkpoint",
                 i,
                 len(small),
-                len(table),
+                len(PROJ_SOURCES[kind]),
                 len(CHECKED_EXPERTS),
             )

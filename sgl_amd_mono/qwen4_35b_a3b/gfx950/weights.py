@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The layer views the Qwen3.8-Flash-Next launches read, from SGLang's params.
+"""The layer views the Qwen4-35B-A3B launches read, from SGLang's params (the BF16
+checkpoint).
 
-The MXFP4 experts (FusedMoE w13 / w2, AITER's (16, 16) shuffle, the shared expert
-fused at index 512) and the FP8 projections AITER pre-shuffles are read in place.
-The small bf16 tensors (hyper-connection norms and mixers, GDN norms, q / k norms,
-router, PLE) are SGLang's params too: the views pack the ones the kernel reads in
-its MFMA tile layout, and every pack is a copy logged in ``copies``. Each pointer
+The BF16 experts (FusedMoE w13 / w2 in AITER's (16, 16) shuffle, the shared expert
+fused at index 256), GDN's in_proj_ba, the token embedding and the BF16 PLE n-gram
+table are read in place. The bf16 matrices SGLang keeps row-major and the kernel
+streams through its MFMA tiles (the GDN / QSA projections, hyper-connection mixers,
+router, PLE) are packed, and every pack is a copy logged in ``copies``. Each pointer
 the kernel reads is checked first (dtype, shape, contiguity, shuffle): a weight in
 another layout would not fault, it would produce plausible garbage.
 """
@@ -26,28 +27,28 @@ from .config import (
     HC_DIM,
     HC_LOWRANK,
     HIDDEN,
+    MOE_INTER,
     N_EXPERTS,
 )
 
 # The SGLang names this module reads, by file under the sglang package (``f(p)``: a
 # parameter, ``"x"``: a string literal); test/unit/test_contract.py pins them.
 SGLANG_READS = {
-    "srt/layers/quantization/fp8_utils.py": ("use_aiter_bpreshuffle_gemm",),
     "srt/layers/moe/fused_moe_triton/layer.py": (
         "num_fused_shared_experts",
         "moe_runner_config",
+        "quant_method",
     ),
-    "srt/layers/quantization/quark/schemes/quark_w4a4_mxfp4_moe.py": (
+    # UnquantizedLinearMethod / UnquantizedFusedMoEMethod: BF16 weights, the
+    # experts shuffled for AITER at load
+    "srt/layers/quantization/unquant.py": (
+        "weight",
         "w13_weight",
         "w2_weight",
-        "w13_weight_scale",
-        "w2_weight_scale",
         "is_shuffled",
+        "w13_swiglu_interleaved",
     ),
-    "srt/layers/quantization/quark/schemes/quark_w8a8_fp8.py": (
-        "weight",
-        "weight_scale",
-    ),
+    "srt/layers/linear.py": ('"bias"',),
     "srt/layers/moe/moe_runner/base.py": ("activation",),
     "srt/layers/hyperconnection.py": (
         "hc_norm",
@@ -92,6 +93,7 @@ SGLANG_READS = {
         "ple",
         "ple_embedding",
         "ngram_embedding",
+        '"weight_scale"',
         '"layer_multipliers"',
         '"ngram_heads_vocab_sizes"',
         '"ngram_heads_offsets"',
@@ -206,73 +208,53 @@ def _tensor_reason(t, shape, dtypes, what: str) -> Optional[str]:
 
 
 def moe_reasons(experts) -> list[str]:
-    """What the kernel assumes of SGLang's MXFP4 FusedMoE params."""
+    """What the kernel assumes of SGLang's BF16 FusedMoE params
+    (UnquantizedFusedMoEMethod for AITER's fused MoE)."""
     reasons = []
     if getattr(experts, "num_fused_shared_experts", 0) != 1:
         reasons.append(
-            "needs the shared expert fused into the FusedMoE as expert 512 (AITER "
-            "shared-expert fusion)"
+            f"needs the shared expert fused into the FusedMoE as expert {N_EXPERTS} "
+            "(AITER shared-expert fusion)"
         )
     activation = getattr(getattr(experts, "moe_runner_config", None), "activation", None)  # fmt: skip
     if activation not in (None, "silu"):
-        # SiTU reorders w13 into AITER's gate / up interleaved layout
         reasons.append(f"expert activation {activation!r}, the kernel runs silu")
-    E, IP = N_EXPERTS + 1, LY.MOE_INTER_PAD
+    if getattr(getattr(experts, "quant_method", None), "w13_swiglu_interleaved", False):
+        reasons.append(
+            "experts.w13_weight interleaves the gate / up rows, the kernel reads them "
+            "as two blocks"
+        )
+    E = N_EXPERTS + 1
     for name, shape in (
-        ("w13_weight", (E, 2 * IP, HIDDEN // 2)),
-        ("w2_weight", (E, HIDDEN, IP // 2)),
-        ("w13_weight_scale", (E, 2 * IP, LY.GU_SGROUPS)),
-        ("w2_weight_scale", (E, HIDDEN, LY.DN_SGROUPS)),
+        ("w13_weight", (E, 2 * MOE_INTER, HIDDEN)),
+        ("w2_weight", (E, HIDDEN, MOE_INTER)),
     ):
-        t = _get(experts, name)
-        # the scales are E8M0 bytes, whichever 1-byte dtype holds them
-        scale = name.endswith("_scale") and isinstance(t, torch.Tensor)
-        ok = (t.dtype,) if scale and t.element_size() == 1 else (torch.uint8,)
-        why = _tensor_reason(t, shape, ok, f"experts.{name}")
+        why = _tensor_reason(_get(experts, name), shape, (_BF16,), f"experts.{name}")
         if why is not None:
             reasons.append(why)
-        elif name.endswith("_weight") and not getattr(
-            _attr(experts, name), "is_shuffled", False
-        ):
+        elif not getattr(_attr(experts, name), "is_shuffled", False):
             reasons.append(
                 f"experts.{name} is not in AITER's (16, 16) shuffle (SGLANG_USE_AITER "
-                "on gfx950 shuffles MXFP4 experts at load)"
+                "on gfx950 shuffles the BF16 experts at load for AITER's fused MoE)"
             )
     return reasons
 
 
 def proj_reasons(layer, table: dict) -> list[str]:
-    """What the kernel assumes of SGLang's Quark W8A8 FP8 per-channel linears."""
+    """What the kernel assumes of SGLang's BF16 linears (UnquantizedLinearMethod):
+    a contiguous row-major [N, K] bf16 weight on the GPU and no bias."""
     reasons = []
     for _, (name, rows, k) in table.items():
         w = _get(layer, f"{name}.weight")
-        sc = _get(layer, f"{name}.weight_scale")
-        if not isinstance(w, torch.Tensor):
-            reasons.append(f"no {name}.weight")
-            continue
-        if w.dtype != torch.float8_e4m3fn:
+        why = _tensor_reason(w, (rows, k), (_BF16,), f"{name}.weight")
+        if why is not None:
+            reasons.append(why)
+        elif w.device.type == "cpu":
             reasons.append(
-                f"{name}.weight is {str(w.dtype).replace('torch.', '')}, the kernel "
-                "reads FP8 E4M3 (Quark W8A8)"
+                f"{name}.weight is on the CPU, the kernel reads it on the GPU"
             )
-            continue
-        if not isinstance(sc, torch.Tensor):
-            # SGLang serves a linear whose N is not a multiple of 16 dequantized on HIP
-            reasons.append(f"{name} has no per-channel weight scale")
-            continue
-        n = sc.numel()
-        if sc.dtype != torch.float32 or not sc.is_contiguous() or n > rows:
-            reasons.append(
-                f"{name}.weight_scale is {str(sc.dtype).replace('torch.', '')} [{n}],"
-                f" the kernel reads float32 [<= {rows}]"
-            )
-            continue
-        wt = w.t() if tuple(w.shape) == (k, n) else w
-        if tuple(wt.shape) != (n, k) or not wt.is_contiguous():
-            reasons.append(
-                f"{name}.weight is {tuple(w.shape)} with strides {w.stride()}, the kernel "
-                f"reads a contiguous [{n}, {k}]"
-            )
+        if getattr(_attr(layer, name), "bias", None) is not None:
+            reasons.append(f"{name} has a bias, the kernel adds none")
     return reasons
 
 
@@ -306,48 +288,17 @@ def mixer_reasons(mixer) -> list[str]:
 
 # ---------------------------------------------------------------- views
 def moe_params(experts) -> dict:
-    """SGLang's FusedMoE params (AITER MXFP4 layout), read in place."""
-    m = {
-        "gu": experts.w13_weight.data,
-        "gu_s": experts.w13_weight_scale.data.view(torch.uint8),
-        "dn": experts.w2_weight.data,
-        "dn_s": experts.w2_weight_scale.data.view(torch.uint8),
-    }
+    """SGLang's FusedMoE BF16 params (AITER's (16, 16) shuffle), read in place."""
+    m = {"gu": experts.w13_weight.data, "dn": experts.w2_weight.data}
     packing.check_moe_params(m)
     return m
 
 
 def proj_params(layer, table: dict) -> dict:
-    """SGLang's Quark W8A8 FP8 per-channel params of a decoder layer -> {kernel name:
-    (weight [rows, K] in AITER's shuffle_weight (16, 16) layout, f32 scale [rows])}.
-    The ones SGLang keeps AITER-shuffled are read in place; the narrow ones it keeps
-    row-major (N not a multiple of 64: use_aiter_bpreshuffle_gemm) are a zero-padded,
-    shuffled copy with unit scales on the pad rows."""
-    from aiter.ops.shuffle import shuffle_weight
-    from sglang.srt.layers.quantization.fp8_utils import use_aiter_bpreshuffle_gemm
-
-    params = dict(layer.named_parameters())
-    out = {}
-    for key, (name, rows, k) in table.items():
-        w, sc = params[name + ".weight"].data, params[name + ".weight_scale"].data
-        n = sc.numel()
-        # SGLang keeps the [N, K] weight behind a transposed view
-        wt = w.t() if tuple(w.shape) == (k, n) else w
-        if n == rows and use_aiter_bpreshuffle_gemm(n):
-            kw, ks = wt, sc.reshape(-1)
-        else:
-            if use_aiter_bpreshuffle_gemm(n):
-                raise ValueError(
-                    f"Qwen3.8-Flash-Next monokernel: {name} has {n} rows, past the "
-                    f"kernel's {rows}"
-                )
-            kw = torch.zeros(rows, k, dtype=wt.dtype, device=wt.device)
-            kw[:n] = wt
-            kw = shuffle_weight(kw, (16, 16))
-            ks = torch.ones(rows, dtype=torch.float32, device=sc.device)
-            ks[:n] = sc.reshape(-1)
-        out[key] = (kw, ks)
-    return out
+    """SGLang's BF16 projection weights of a decoder layer (row-major [N, K], in
+    place) -> {kernel name: weight}; ``packing`` packs the ones the kernel streams
+    through its MFMA tiles."""
+    return {key: _get(layer, f"{name}.weight") for key, (name, _, _) in table.items()}
 
 
 def checkpoint_dict(layer, kind: str, ple: bool) -> dict:
@@ -404,9 +355,8 @@ def mixer_views(mixer, copies: dict, params: set) -> dict:
 
 
 def ngram_views(ple_layer, copies: dict, params: set) -> dict:
-    """Layer 1's PLE n-gram embedding: the FP8 table and its scale in place, and the
-    int64 metadata (layer multipliers, per-head vocab sizes and offsets) as one
-    table."""
+    """Layer 1's PLE n-gram embedding: the BF16 table in place, and the int64
+    metadata (layer multipliers, per-head vocab sizes and offsets) as one table."""
     emb = ple_layer.ple_embedding
     meta = (
         torch.cat(
@@ -420,26 +370,39 @@ def ngram_views(ple_layer, copies: dict, params: set) -> dict:
         .contiguous()
     )
     _log_copies(copies, "ngram metadata", (1,), meta, params)
-    return {
-        "meta": meta,
-        "table": emb.ngram_embedding.weight,
-        "scale": emb.ngram_embedding.weight_scale,
-    }
+    return {"meta": meta, "table": emb.ngram_embedding.weight}
 
 
 def ngram_reasons(ple_layer) -> list[str]:
-    emb = getattr(ple_layer, "ple_embedding", None)
-    table = getattr(getattr(emb, "ngram_embedding", None), "weight", None)
+    """The prelude gathers rows of the BF16 n-gram table on the GPU, unscaled (the
+    BF16 checkpoint's weight_scale is 1)."""
+    ne = getattr(getattr(ple_layer, "ple_embedding", None), "ngram_embedding", None)
+    table, scale = getattr(ne, "weight", None), getattr(ne, "weight_scale", None)
     reasons = []
-    if not isinstance(table, torch.Tensor) or table.dtype != torch.float8_e4m3fn:
+    if not isinstance(table, torch.Tensor) or table.dtype != torch.bfloat16:
         reasons.append(
-            "layer 1: the PLE n-gram table must be FP8 E4M3 (the PLEFP8 checkpoint)"
+            "layer 1: the PLE n-gram table must be BF16 (the BF16 checkpoint)"
         )
-    elif table.shape[1] != LY.NGRAM_DIM or table.device.type == "cpu":
+    elif (
+        table.dim() != 2
+        or table.shape[1] != LY.NGRAM_DIM
+        or not table.is_contiguous()
+        or table.device.type == "cpu"
+    ):
         reasons.append(
             f"layer 1: the PLE n-gram table is {tuple(table.shape)} on "
-            f"{table.device}, the kernel reads it as a device pointer [n, "
+            f"{table.device}, the kernel reads it as a contiguous device table [n, "
             f"{LY.NGRAM_DIM}] (no --ple-offload-embedding)"
+        )
+    # read once at build (a meta tensor has no value)
+    if (
+        isinstance(scale, torch.Tensor)
+        and scale.device.type != "meta"
+        and not bool((scale.float() == 1).all())
+    ):
+        reasons.append(
+            "layer 1: the PLE n-gram table's weight_scale is not 1, the prelude "
+            "gathers its rows unscaled"
         )
     return reasons
 

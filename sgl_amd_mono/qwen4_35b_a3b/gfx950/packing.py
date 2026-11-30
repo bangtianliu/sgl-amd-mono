@@ -1,20 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Host-side packing and pointer tables of the Qwen3.8-Flash-Next launches.
+"""Host-side packing and pointer tables of the Qwen4-35B-A3B launches.
 
-The MXFP4 experts and the FP8 attention / GDN projections are SGLang's own params
-(AITER layouts), read in place; only the small bf16 tensors SGLang does not keep in
-the kernel's tile layout (hyper-connection mixers, router, PLE, MTP input fusion)
-are packed here. Plain torch: the kernel module does not import it, so it stays out
-of the kernels' cache key."""
+The experts are SGLang's own FusedMoE params (AITER layout), read in place. The
+bf16 matrices SGLang keeps row-major and the kernel streams through its MFMA tiles
+(the GDN and QSA projections, hyper-connection mixers, router, PLE, MTP input
+fusion) are packed here; GDN's narrow in_proj_ba is read in place. Plain torch: the
+kernel module does not import it, so it stays out of the kernels' cache key."""
 
 import torch
 
 from . import layout as LY
-from .config import HIDDEN, N_EXPERTS
+from .config import HIDDEN, MOE_INTER, N_EXPERTS
 
 
 def pack_bf16(w: torch.Tensor) -> torch.Tensor:
-    """Pack BF16 ``[N, K]`` for the kernel's 16-row, 64-K MFMA tiles."""
+    """Pack BF16 ``[N, K]`` for the kernel's 16-row, 64-K MFMA tiles: tile (16-row
+    group, 64-K chunk) is 2 KB, its 32-K half h 1 KB of 64 lanes, lane l holding row
+    l % 16, K 8 (l / 16) .. + 8 of the half. The same order as AITER's
+    ``shuffle_weight(w, (16, 16))`` of a bf16 matrix."""
     rows, k = w.shape
     if rows % 16 or k % 64:
         raise ValueError(
@@ -24,33 +27,28 @@ def pack_bf16(w: torch.Tensor) -> torch.Tensor:
     return w16.permute(0, 2, 3, 4, 1, 5).contiguous().view(-1)
 
 
+def unpack_bf16(p: torch.Tensor, rows: int, k: int) -> torch.Tensor:
+    """``pack_bf16``'s inverse: the packed (or AITER (16, 16)-shuffled) bf16 storage
+    of ``[rows, k]`` -> the row-major matrix."""
+    w16 = p.contiguous().view(torch.int16).reshape(rows // 16, k // 64, 2, 4, 16, 8)
+    return w16.permute(0, 4, 1, 2, 3, 5).reshape(rows, k).view(torch.bfloat16)
+
+
 def check_moe_params(m):
-    """Shape / dtype / layout asserts on the (sglang) MXFP4 MoE params the kernel reads."""
+    """Shape / dtype / layout asserts on the (sglang) BF16 MoE params the kernel reads:
+    w13 [257, 2 * 512, 2048], w2 [257, 2048, 512], contiguous."""
     E = N_EXPERTS + 1
-    assert m["gu"].dtype == torch.uint8 and tuple(m["gu"].shape) == (
-        E,
-        2 * LY.MOE_INTER_PAD,
-        HIDDEN // 2,
-    ), m["gu"].shape
-    assert m["dn"].dtype == torch.uint8 and tuple(m["dn"].shape) == (
-        E,
-        HIDDEN,
-        LY.MOE_INTER_PAD // 2,
-    ), m["dn"].shape
-    assert tuple(m["gu_s"].shape) == (E, 2 * LY.MOE_INTER_PAD, LY.GU_SGROUPS), m[
-        "gu_s"
-    ].shape
-    assert tuple(m["dn_s"].shape) == (E, HIDDEN, LY.DN_SGROUPS), m["dn_s"].shape
-    for k in ("gu", "dn", "gu_s", "dn_s"):
-        assert m[k].is_contiguous() and m[k].element_size() == 1, k
-    assert m["gu"].numel() == E * LY.GU_BYTES and m["dn"].numel() == E * LY.DN_BYTES
-    assert (
-        m["gu_s"].numel() == E * LY.GU_SBYTES and m["dn_s"].numel() == E * LY.DN_SBYTES
-    )
+    for k, shape, nbytes in (
+        ("gu", (E, 2 * MOE_INTER, HIDDEN), LY.GU_BYTES),
+        ("dn", (E, HIDDEN, MOE_INTER), LY.DN_BYTES),
+    ):
+        t = m[k]
+        assert t.dtype == torch.bfloat16 and tuple(t.shape) == shape, (k, t.shape)
+        assert t.is_contiguous() and t[0].numel() * 2 == nbytes, k
 
 
 def pack_hc_down(w_down, w_inj=None):
-    """Mix down weights [320, HC_DIM] + one extra 16-row tile whose rows 0..3 are the
+    """Mix down weights [HC_LOWRANK, HC_DIM] + one extra 16-row tile whose rows 0..3 are the
     combine-gate (inject) rows: the down GEMM of a K-slice also yields the gate
     partials."""
     extra = torch.zeros(16, w_down.shape[1], dtype=w_down.dtype, device=w_down.device)
@@ -60,7 +58,7 @@ def pack_hc_down(w_down, w_inj=None):
 
 
 def pack_router(lw):
-    """Router rows: the 512 routed logits, the shared-expert gate, 15 zero rows."""
+    """Router rows: the 256 routed logits, the shared-expert gate, 15 zero rows."""
     gate, shared = lw["mlp.gate.weight"], lw["mlp.shared_expert_gate.weight"]
     pad = torch.zeros(15, HIDDEN, dtype=torch.bfloat16, device=gate.device)
     return pack_bf16(torch.cat([gate, shared, pad], dim=0).contiguous())
@@ -79,26 +77,21 @@ def pack_hc(lw, name):
 
 
 def pack_gdn_layer(lw, moe, proj):
-    """A GDN layer's views. moe / proj: SGLang's FusedMoE params / FP8 projection
-    params {"ip", "out", "ba": (weight, scale)} of the layer (AITER layouts, read in
-    place)."""
+    """A GDN layer's views. moe: SGLang's FusedMoE params (read in place); proj: the
+    layer's bf16 projections {"ip": in_proj_qkvz, "out": out_proj, "ba": in_proj_ba}
+    as SGLang keeps them (row-major [N, K]): in_proj_qkvz and out_proj packed for the
+    MFMA tiles, in_proj_ba read in place (the GDN core dots its head's two rows)."""
     a = "linear_attn."
-    (ip, ip_s), (out, out_s), (ba, ba_s) = proj["ip"], proj["out"], proj["ba"]
     return {
         "hca": pack_hc(lw, "attn_hyper_connection"),
         "hcm": pack_hc(lw, "mlp_hyper_connection"),
-        "ip": ip,
-        "ip_s": ip_s,
+        "ip": pack_bf16(proj["ip"]),
         "conv_w": lw[a + "conv1d.weight"].squeeze(1).contiguous(),
         "neg_a": (-torch.exp(lw[a + "A_log"].float())).contiguous(),
         "dt_bias": lw[a + "dt_bias"].float().contiguous(),
         "norm_w": lw[a + "norm.weight"].float().contiguous(),
-        "out": out,
-        "out_s": out_s,
-        # b/a rows stay row-major FP8 (the GDN core dots them with the per-token FP8
-        # activation)
-        "ba": ba,
-        "ba_s": ba_s,
+        "out": pack_bf16(proj["out"]),
+        "ba": proj["ba"],
         "router": pack_router(lw),
         "moe": moe,
     }
@@ -118,30 +111,28 @@ def gdn_ptr_row(t, conv_state, ssm_state):
     row[LY.P_CONV_STATE] = conv_state.data_ptr()
     row[LY.P_SSM_STATE] = ssm_state.data_ptr()
     row[LY.P_BA] = t["ba"].data_ptr()
-    row[LY.P_IP_S] = t["ip_s"].data_ptr()
-    row[LY.P_OUT_S] = t["out_s"].data_ptr()
-    row[LY.P_BA_S] = t["ba_s"].data_ptr()
     return row
 
 
+def pack_qsa_proj(proj):
+    """SGLang's qkv_proj and indexer.index_qk_proj (bf16 [N, K]) as the kernel's one
+    packed projection [QP_ROWS, HIDDEN]."""
+    return pack_bf16(torch.cat([proj["qp"], proj["qp2"]]))
+
+
 def pack_qsa_layer(lw, moe, proj):
-    """A QSA layer's views. proj: SGLang's FP8 params {"qp": qkv_proj, "qp2":
-    indexer.index_qk_proj, "out": o_proj} as (weight, scale)."""
+    """A QSA layer's views. proj: SGLang's bf16 projections {"qp": qkv_proj, "qp2":
+    indexer.index_qk_proj, "out": o_proj} (row-major [N, K]), packed."""
     a = "self_attn."
-    (qp, qp_s), (qp2, qp2_s), (out, out_s) = proj["qp"], proj["qp2"], proj["out"]
     return {
         "hca": pack_hc(lw, "attn_hyper_connection"),
         "hcm": pack_hc(lw, "mlp_hyper_connection"),
-        "qp": qp,
-        "qp_s": qp_s,
-        "qp2": qp2,
-        "qp2_s": qp2_s,
-        "out_s": out_s,
+        "qp": pack_qsa_proj(proj),
         "qnorm": lw[a + "q_norm.weight"].contiguous(),
         "knorm": lw[a + "k_norm.weight"].contiguous(),
         "iqnorm": lw[a + "indexer.q_layernorm.weight"].contiguous(),
         "iknorm": lw[a + "indexer.k_layernorm.weight"].contiguous(),
-        "out": out,
+        "out": pack_bf16(proj["out"]),
         "router": pack_router(lw),
         "moe": moe,
     }
@@ -159,9 +150,7 @@ def _common_rows(row, t):
     row[LY.P_HCM_INJ] = t["hcm"]["inj"].data_ptr()
     row[LY.P_ROUTER] = t["router"].data_ptr()
     row[LY.P_GU] = t["moe"]["gu"].data_ptr()
-    row[LY.P_GU_S] = t["moe"]["gu_s"].data_ptr()
     row[LY.P_DN] = t["moe"]["dn"].data_ptr()
-    row[LY.P_DN_S] = t["moe"]["dn_s"].data_ptr()
 
 
 def qsa_ptr_row(t, k_buf, v_buf, ring, comp):
@@ -177,10 +166,6 @@ def qsa_ptr_row(t, k_buf, v_buf, ring, comp):
     _common_rows(row, t)
     row[LY.P_IP] = t["qp"].data_ptr()
     row[LY.P_OUT] = t["out"].data_ptr()
-    row[LY.P_IP_S] = t["qp_s"].data_ptr()
-    row[LY.P_IP2] = t["qp2"].data_ptr()
-    row[LY.P_IP2_S] = t["qp2_s"].data_ptr()
-    row[LY.P_OUT_S] = t["out_s"].data_ptr()
     row[LY.P_QNORM] = t["qnorm"].data_ptr()
     row[LY.P_KNORM] = t["knorm"].data_ptr()
     row[LY.P_IQNORM] = t["iqnorm"].data_ptr()
@@ -247,28 +232,11 @@ def add_ple_ptrs(row, t, state):
 
 
 def pack_mtp(lw, moe, proj):
-    """MTP draft head: QSA layer 0 (FP8 projections, MXFP4 routed + shared experts),
-    input fusion, final mixer."""
+    """MTP draft head: QSA layer 0 (bf16 projections packed, the routed + shared
+    experts in place), input fusion, final mixer."""
     p = "layers.0."
-    a = p + "self_attn."
-    (qp, qp_s), (qp2, qp2_s), (out, out_s) = proj["qp"], proj["qp2"], proj["out"]
     sub = {k[len(p) :]: v for k, v in lw.items() if k.startswith(p)}
-    layer = {
-        "hca": pack_hc(sub, "attn_hyper_connection"),
-        "hcm": pack_hc(sub, "mlp_hyper_connection"),
-        "qp": qp,
-        "qp_s": qp_s,
-        "qp2": qp2,
-        "qp2_s": qp2_s,
-        "qnorm": lw[a + "q_norm.weight"].contiguous(),
-        "knorm": lw[a + "k_norm.weight"].contiguous(),
-        "iqnorm": lw[a + "indexer.q_layernorm.weight"].contiguous(),
-        "iknorm": lw[a + "indexer.k_layernorm.weight"].contiguous(),
-        "out": out,
-        "out_s": out_s,
-        "router": pack_router(sub),
-        "moe": moe,
-    }
+    layer = pack_qsa_layer(sub, moe, proj)
     return {
         "layer": layer,
         "pe": lw["pre_fc_norm_embedding.weight"].contiguous(),
@@ -303,40 +271,10 @@ def mtp_rows(m, k_buf, v_buf, ring, comp, grow):
     return [row, grow, frow]
 
 
-def unshuffle16(w):
-    """aiter shuffle_weight(w, (16, 16)) inverse for 1-byte elements: [N, K] storage
-    -> row-major [N, K] bytes."""
-    w = w.view(torch.uint8)
-    rows, kb = w.shape
-    return (
-        w.reshape(rows // 16, kb // 32, 2, 16, 16)
-        .permute(0, 3, 1, 2, 4)
-        .reshape(rows, kb)
-    )
-
-
 def unshuffle_moe_expert(m, e):
-    """Expert e of the AITER-layout MoE params back to the checkpoint layout, real
-    rows / K only: -> (gate [640, 1280], up [640, 1280], down [2560, 320],
-    gate_s [640, 80], up_s [640, 80], down_s [2560, 20])."""
-    I, IP = LY.MOE_INTER, LY.MOE_INTER_PAD
-
-    def s_un(s):
-        # e8m0_shuffle inverse: [a, d, f, c, e, b] -> [32 a + 16 b + c, 8 d + 4 e + f]
-        rows, g = s.shape
-        return (
-            s.reshape(rows // 32, g // 8, 4, 16, 2, 2)
-            .permute(0, 5, 3, 1, 4, 2)
-            .reshape(rows, g)
-        )
-
-    gu, gus = unshuffle16(m["gu"][e]), s_un(m["gu_s"][e])
-    dn, dns = unshuffle16(m["dn"][e]), s_un(m["dn_s"][e])
+    """Expert e of SGLang's AITER-shuffled BF16 MoE params back to the checkpoint
+    layout: (gate_up [2 * 512, 2048]: gate rows, then up rows; down [2048, 512])."""
     return (
-        gu[:I],
-        gu[IP : IP + I],
-        dn[:, : I // 2],
-        gus[:I, :],
-        gus[IP : IP + I, :],
-        dns[:, : I // 32],
+        unpack_bf16(m["gu"][e], 2 * MOE_INTER, HIDDEN),
+        unpack_bf16(m["dn"][e], HIDDEN, MOE_INTER),
     )

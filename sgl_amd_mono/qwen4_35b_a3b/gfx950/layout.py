@@ -74,18 +74,13 @@ ROUTER_ROWS = N_EXPERTS + 16  # 256 routed logits + shared gate + 15 zero rows
 ROUTER_RG = ROUTER_ROWS // 16  # 17
 # BF16 experts in SGLang's AITER layout: FusedMoE w13 [257, 2 * 512, 2048] (gate rows
 # 0..511, up rows 512..1023), w2 [257, 2048, 512], each shuffle_weight(w, (16, 16))'d
-# by UnquantizedFusedMoEMethod.process_weights_after_loading; no scales.
-MOE_INTER_PAD = MOE_INTER  # the BF16 layout pads nothing
+# by UnquantizedFusedMoEMethod.process_weights_after_loading; no scales, no padding.
 # gate/up tasks per expert (32): gate tile n + up tile n + UP_TILE0
 GU_PAIRS = MOE_INTER // 16
-UP_TILE0 = MOE_INTER_PAD // 16  # 32: first up row tile of w13
+UP_TILE0 = MOE_INTER // 16  # 32: first up row tile of w13
 DN_RG = HIDDEN // 16  # 128
-GU_BYTES = 2 * MOE_INTER_PAD * HIDDEN * 2  # bf16 bytes per expert (w13)
-GU_SGROUPS = 0
-GU_SBYTES = 0
-DN_BYTES = HIDDEN * MOE_INTER_PAD * 2  # w2: bf16 [2048, 512]
-DN_SGROUPS = 0
-DN_SBYTES = 0
+GU_BYTES = 2 * MOE_INTER * HIDDEN * 2  # bf16 bytes per expert (w13)
+DN_BYTES = HIDDEN * MOE_INTER * 2  # w2: bf16 [2048, 512]
 
 
 def max_slots(T):
@@ -164,11 +159,11 @@ P_HCA_NORM, P_HCA_DOWN, P_HCA_UP, P_HCA_INJ = 0, 1, 2, 3
 P_IP, P_CONV_W, P_NEG_A, P_DT_BIAS, P_NORM_W, P_OUT = 4, 5, 6, 7, 8, 9
 P_CONV_STATE, P_SSM_STATE = 10, 11
 P_HCM_NORM, P_HCM_DOWN, P_HCM_UP, P_HCM_INJ = 12, 13, 14, 15
-P_ROUTER, P_GU, P_GU_S, P_DN, P_DN_S = 16, 17, 18, 19, 20
-# QSA reuses P_IP (fused q/k/v/index projection) and P_OUT (o_proj)
+P_ROUTER, P_GU, P_DN = 16, 17, 19
+# QSA reuses P_IP (packed [qkv_proj; indexer.index_qk_proj]) and P_OUT (o_proj)
 P_QNORM, P_KNORM, P_IQNORM, P_IKNORM = 5, 6, 7, 8
 P_KBUF, P_VBUF, P_RING, P_COMP = 10, 11, 21, 22
-P_BA = 23  # GDN: row-major [b (32) ; a (32)] x HIDDEN bf16
+P_BA = 23  # GDN: SGLang's row-major in_proj_ba [b (32) ; a (32)] x HIDDEN bf16
 # PLE (layer 1 only): fused into the start of the launch whose first layer carries it
 P_PLE_W, P_PLE_NK, P_PLE_NQ, P_PLE_NC, P_PLE_CW, P_PLE_STATE = 24, 25, 26, 27, 28, 29
 # GDN verify scratch: per-draft-step SSM states / conv windows (batch row 0)
@@ -182,11 +177,8 @@ PLE_STATE_SLOT_BYTES = HC_DIM * PLE_STATE_LEN * 2
 PLE_CH_PER_CTA = HC_DIM // 256  # 32
 PLE_PARTS = HIDDEN // PLE_CH_PER_CTA  # 64 ple_h producers per branch
 N_PTR = 40
-# Flash-Next's FP8 per-channel scale slots; the BF16 projections leave them unset
-P_IP_S, P_OUT_S, P_BA_S = 32, 33, 34
-# QSA: SGLang keeps qkv_proj and indexer.index_qk_proj as separate params (rows
-# [0, 576 * 16) / the rest of QP)
-P_IP2, P_IP2_S = 35, 36
+# QSA: rows [0, 576 * 16) of the packed projection are SGLang's qkv_proj, the rest
+# its indexer.index_qk_proj
 QP_RG_QKV = (N_HEADS * QH_ROWS + 2 * KV_ROWS) // 16  # 576
 BA_ROWS = 2 * GDN_HV  # in_proj_ba: [b (32) ; a (32)], bf16 row-major, unpadded
 # global row (index n_layers of the table)
@@ -196,7 +188,9 @@ G_PLE_EMB = 9  # (slot 8 is unused)
 G_FIN_OUT = 10  # final mixer output x [T, HIDDEN] bf16 (final_mix launches)
 G_HIN_SSQ, G_HOUT_SSQ = 11, 12  # f32 [T, 4, NPART] sum-of-squares of h_in / h_out
 G_INPUT_IDS, G_EMBED_W = 13, 14
-G_NGRAM_W, G_NGRAM_SCALE, G_NGRAM_CTX, G_NGRAM_META = 15, 16, 17, 18
+# the BF16 PLE n-gram table [rows, NGRAM_DIM] (SGLang's, in place), the context pool,
+# the n-gram metadata (slot 16 is unused)
+G_NGRAM_W, G_NGRAM_CTX, G_NGRAM_META = 15, 17, 18
 # int64 [T, 2] per-draft-step n-gram history (batch row 0 of intermediate_context)
 G_NGRAM_ICTX = 19
 # MTP draft launches (first_src "mtp"): input fusion of the draft model
@@ -250,8 +244,6 @@ def scratch_layout(n_layers: int, T: int, R: int = 1):
         add(p + "ip", T * IP_ROWS // 2)  # bf16 pairs
         # per (token, head, split) sum of squares of the GDN output
         add(p + "ssq", T * GDN_HV * MAX_CORE_SPLIT)
-        # per (row, producer task) max |og| (Flash-Next's FP8 activation scale)
-        add(p + "og_amax", T * GDN_HV * MAX_CORE_SPLIT)
         add(p + "h1", T * HC_DIM // 2)  # bf16 pairs
         add(p + "h1ssq", T * 4 * NPART)
         add(p + "logit", T * ROUTER_ROWS)  # f32

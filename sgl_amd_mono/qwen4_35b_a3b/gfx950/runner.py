@@ -497,7 +497,6 @@ class VerifyRunner(_Base):
             g[LY.G_INPUT_IDS] = fb.input_ids.data_ptr()
             g[LY.G_EMBED_W] = self.embed_w.data_ptr()
             g[LY.G_NGRAM_W] = self.ngram["table"].data_ptr()
-            g[LY.G_NGRAM_SCALE] = self.ngram["scale"].data_ptr()
             g[LY.G_NGRAM_CTX] = ngram_ctx.data_ptr()
             g[LY.G_NGRAM_META] = self.ngram["meta"].data_ptr()
             g[LY.G_NGRAM_ICTX] = ngram_ictx[0].data_ptr()

@@ -5,11 +5,13 @@ build keys, the scratch (mailbox) regions, and every stage's task split on the
 shapes, so each split is re-derived here)."""
 
 import pytest
+import torch
 
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, key_tuple
 from sgl_amd_mono.qwen4_35b_a3b import HF_CONFIG, INDEXER_CONFIG, LAYER_PATTERN
 from sgl_amd_mono.qwen4_35b_a3b.gfx950 import config as C
 from sgl_amd_mono.qwen4_35b_a3b.gfx950 import layout as LY
+from sgl_amd_mono.qwen4_35b_a3b.gfx950 import packing
 from sgl_amd_mono.qwen4_35b_a3b.gfx950.config import ConvStrides, MonoBuild
 from sgl_amd_mono.qwen4_35b_a3b.gfx950.runner import (
     PLE_LAUNCH,
@@ -193,6 +195,48 @@ def test_the_moe_stages_split_over_the_grid():
     for T in range(1, C.MAX_T + 1):
         assert LY.max_groups(T, LY.dn_sg(T)) <= BLOCKS
         assert LY.kphases(T) == LY.gu_kphases(T) == 1
+
+
+# ---------------------------------------------------------------- packing
+def _bf16(*shape, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    return torch.randn(*shape, generator=g).bfloat16()
+
+
+def _shuffle_weight():
+    """AITER's shuffle (CPU torch); skipped where AITER does not import."""
+    try:
+        from aiter.ops.shuffle import shuffle_weight
+    except Exception as e:  # noqa: BLE001 - no AITER, or no ROCm to import it on
+        pytest.skip(f"AITER does not import: {type(e).__name__}: {e}")
+    return shuffle_weight
+
+
+@pytest.mark.parametrize(
+    "shape", [(1024, 2048), (2048, 512), (2, 32, 64)], ids=["w13", "w2", "experts"]
+)
+def test_the_bf16_tiles_are_aiters_16_16_shuffle(shape):
+    # the kernel reads SGLang's (16, 16)-shuffled BF16 experts in place with the same
+    # tile loads as its packed projections
+    w = _bf16(*shape, seed=shape[-1])
+    shuffled = _shuffle_weight()(w.clone(), (16, 16))
+    packed = torch.cat([packing.pack_bf16(m) for m in w.reshape(-1, *shape[-2:])])
+    assert torch.equal(shuffled.contiguous().view(-1).view(torch.int16), packed)
+
+
+def test_unpack_bf16_inverts_the_packing():
+    w = _bf16(9856, 128, seed=1)
+    assert torch.equal(packing.unpack_bf16(packing.pack_bf16(w), 9856, 128), w)
+
+
+def test_the_qsa_projection_packs_qkv_then_the_indexer():
+    qkv, idx = _bf16(LY.QP_RG_QKV * 16, 64, seed=2), _bf16(LY.IDX_ROWS, 64, seed=3)
+    got = packing.unpack_bf16(
+        packing.pack_qsa_proj({"qp": qkv, "qp2": idx}), LY.QP_ROWS, 64
+    )
+    assert torch.equal(got[: LY.QP_IDX_OFF], qkv) and torch.equal(
+        got[LY.QP_IDX_OFF :], idx
+    )
 
 
 def test_the_prelude_and_ple_split_over_the_grid():

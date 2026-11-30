@@ -24,7 +24,6 @@ are the guard block (``common/guard.py``).
 
 from __future__ import annotations
 
-import inspect
 import os
 from pathlib import Path
 from typing import Optional
@@ -109,24 +108,6 @@ def no_capture(what: str) -> None:
             f"Qwen4-35B-A3B monokernel: {what} inside a graph capture; the "
             "decode graph runner's eager warmup prepares every batch size first"
         )
-
-
-def compile_only(launch) -> None:
-    """Compile a launch for this process without running it (FlyDSL's compile-only
-    mode, for the one call); the first real call then only loads the code."""
-    from flydsl.utils.env import CompileEnvManager
-
-    names = [n for n in inspect.signature(launch.func).parameters if n != "stream"]
-    var = CompileEnvManager.options["compile_only"].env_var
-    old = os.environ.get(var)
-    os.environ[var] = "1"
-    try:
-        launch(*([0] * len(names)), stream=torch.cuda.current_stream())
-    finally:
-        if old is None:
-            os.environ.pop(var, None)
-        else:
-            os.environ[var] = old
 
 
 def ensure_writable_flydsl_cache() -> None:

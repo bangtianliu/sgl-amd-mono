@@ -149,10 +149,11 @@ def embedding() -> torch.Tensor:
 
 
 def _compile(key) -> None:
+    from sgl_amd_mono.common.precompile import compile_only
     from sgl_amd_mono.qwen4_35b_a3b.gfx950 import kernel, runner
 
     runner.ensure_writable_flydsl_cache()
-    runner.compile_only(kernel.build_qwen4_35b_a3b_kernel(key))
+    compile_only(kernel.build_qwen4_35b_a3b_kernel(key))
 
 
 def precompile(keys) -> None:

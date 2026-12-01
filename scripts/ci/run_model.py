@@ -748,7 +748,8 @@ class Run:
             return "skip", f"no server here: {why}"
         if not self.m.get("e2e_tests"):
             return "skip", "no serving tests for this model"
-        self.pytest("e2e", self.m["e2e_tests"], 4 * 3600, first_failure=True)
+        # the 2 + 4 hours the two runs it replaces had
+        self.pytest("e2e", self.m["e2e_tests"], 6 * 3600, first_failure=True)
         return self._tests_state("e2e")
 
     def kernel_tests(self, why):

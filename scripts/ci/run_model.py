@@ -18,9 +18,9 @@ differ only in the package or in ``--enable-amd-monokernel``. Sides:
 
 PR mode runs a model's stages in order (``models.PR_STAGES``; the unit tests run
 once, in ``common`` and on CPU, not here): server-check (the PR's server with the
-monokernels on, its routing lines and a few requests, then the serving tests that
-check routing and the steps against prefill), serving-tests (the model's other
-serving tests), kernel-tests (its kernel tests and timing scripts), then
+monokernels on, its routing lines and a few requests), e2e-tests (the model's
+serving tests, stopping at the first failure), kernel-tests (its kernel tests and
+timing scripts), then
 accuracy-and-perf (the base side's timing scripts and speed test, then on and
 off, GSM8K only; each speed test after an untimed pass of the same load). The first stage that fails stops the rest. A model whose
 ``models.py`` entry merged before its package has no base package; its off side
@@ -77,7 +77,6 @@ from models import (  # noqa: E402
     PR_STAGES,
     PROMPTS_PER_SLOT,
     RANGE_RATIO,
-    SERVER_CHECK_SELECT,
     weekly_eval,
 )
 
@@ -215,10 +214,20 @@ class Run:
 
     # -- tests ----------------------------------------------------------------
 
-    def pytest(self, name, files, timeout, src=None, into="tests", select=""):
+    def pytest(
+        self,
+        name,
+        files,
+        timeout,
+        src=None,
+        into="tests",
+        select="",
+        first_failure=False,
+    ):
         """Run ``files`` of the checkout ``src`` (default: the PR), only the tests
-        ``select`` (pytest -k) picks if given, and record the counts, which tests
-        ran and which failed, as ``result[into][name]``."""
+        ``select`` (pytest -k) picks if given, stopping at the first failure if
+        ``first_failure`` (pytest -x), and record the counts, which tests ran and
+        which failed, as ``result[into][name]``."""
         src = src or self.args.pr
         files = [f for f in files if (Path(src) / f).exists()]
         if not files:
@@ -226,8 +235,9 @@ class Run:
         log = name if into == "tests" else f"{into.split('_')[0]}-{name}"  # base-unit
         xml = self.logs / f"{log}.xml"
         k = f"-k {shlex.quote(select)} " if select else ""
+        x = "-x " if first_failure else ""
         rc = self.sh(
-            f"python3 -m pytest -v -rA --junitxml={xml} {k}" + " ".join(files),
+            f"python3 -m pytest -v -rA --junitxml={xml} {x}{k}" + " ".join(files),
             log,
             cwd=src,
             timeout=timeout,
@@ -667,7 +677,7 @@ class Run:
         ``why``: why the model's server cannot run here, or None."""
         stages = [
             ("server-check", self.server_check),
-            ("serving-tests", self.serving_tests),
+            ("e2e-tests", self.e2e_tests),
             ("kernel-tests", self.kernel_tests),
         ]
         if self.args.tier != "tests":
@@ -722,35 +732,23 @@ class Run:
         ) or "no tests"
 
     def server_check(self, why):
-        """The PR's server with the monokernels on (routing lines, a few requests),
-        then the serving tests that check its routing and its steps against prefill."""
+        """The PR's server with the monokernels on: its routing lines, a few requests."""
         self.install(self.args.pr)
         if why:
             return "skip", f"no server here: {why}"
         verdict = self.result["server_check"] = self.smoke("on")
         self.save()
-        if verdict.startswith("fail"):
-            return "fail", verdict
-        self.pytest(
-            "e2e-gate",
-            self.m.get("e2e_tests", []),
-            2 * 3600,
-            select=SERVER_CHECK_SELECT,
-        )
-        state, detail = self._tests_state("e2e-gate")
-        return state, f"server {verdict}; {detail}"
+        return ("fail" if verdict.startswith("fail") else "pass"), f"server {verdict}"
 
-    def serving_tests(self, why):
+    def e2e_tests(self, why):
+        """The model's serving tests, in one run that stops at the first failure: a
+        PR that breaks one is red without the GSM8K and fault tests after it, which
+        take up to two hours. The nightly runs them all."""
         if why:
             return "skip", f"no server here: {why}"
         if not self.m.get("e2e_tests"):
             return "skip", "no serving tests for this model"
-        self.pytest(
-            "e2e",
-            self.m["e2e_tests"],
-            4 * 3600,
-            select=f"not ({SERVER_CHECK_SELECT})",
-        )
+        self.pytest("e2e", self.m["e2e_tests"], 4 * 3600, first_failure=True)
         return self._tests_state("e2e")
 
     def kernel_tests(self, why):

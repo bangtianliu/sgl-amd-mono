@@ -377,16 +377,15 @@ def _names(ids, n=3):
 # a PR test's model job: which stage runs each of its test runs (no unit tests:
 # `common` and the CPU stage run them)
 PR_TEST_RUNS = {
-    "e2e-gate": "server-check",
-    "e2e": "serving-tests",
+    "e2e": "e2e-tests",
     "kernels": "kernel-tests",
 }
-# what each test run is, in the report: test/unit, test/kernels and test/e2e
+# what each test run is, in the report: its name (the directory it runs) and what
+# it checks; the same three names in the PR test, the nightly and the weekly run
 RUN_LABEL = {
-    "unit": "logic tests (test/unit, no GPU kernels)",
-    "kernels": "kernel tests (test/kernels: each launch against SGLang's ops)",
-    "e2e-gate": "server tests: routing and KL vs prefill (test/e2e)",
-    "e2e": "server tests: the rest (test/e2e)",
+    "unit": "`unit` (test/unit: logic, no GPU kernels)",
+    "kernels": "`kernels` (test/kernels: each launch against SGLang's ops)",
+    "e2e": "`e2e` (test/e2e: serving tests on the model's server)",
 }
 
 
@@ -395,7 +394,7 @@ def tests_check(key, r):
     t = r.get("tests", {})
     serving = m.get("e2e_tests") and not r.get("skipped", {}).get("e2e")
     if "stages" in r:
-        expected = (["e2e-gate", "e2e"] if serving else []) + (
+        expected = (["e2e"] if serving else []) + (
             ["kernels"] if m.get("kernel_tests") else []
         )
     else:
@@ -410,14 +409,6 @@ def tests_check(key, r):
         if c is None and (why := stopped(r, PR_TEST_RUNS.get(name, ""))):
             states.append(NOT_RUN)
             parts.append(f"{RUN_LABEL.get(name, name)}: not run ({why})")
-            continue
-        if c is None and name == "e2e-gate" and "stages" in r:
-            # server-check stopped at the server, before its serving tests
-            st = r["stages"].get("server-check", {})
-            states.append(FAIL if st.get("state") == FAIL else WARN)
-            parts.append(
-                f"{RUN_LABEL.get(name, name)}: did not run ({st.get('why', '?')})"
-            )
             continue
         if c is None:
             states.append(FAIL)
@@ -450,6 +441,9 @@ def tests_check(key, r):
     if r.get("skipped", {}).get("e2e"):
         states.append(WARN)
         parts.append(f"e2e not run: {r['skipped']['e2e']}")
+    if states and all(s == NOT_RUN for s in states):
+        # an earlier stage (server-check) stopped every run: no verdict here
+        return NOT_RUN, " · ".join(parts)
     return worst(*states), " · ".join(parts)
 
 

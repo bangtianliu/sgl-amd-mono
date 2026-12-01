@@ -329,7 +329,7 @@ jobs:
         if: always()
         run: rm -rf "$RESULTS/common"
 
-  # 3-6. Each model's job: server-check, serving-tests, kernel-tests,
+  # 3-6. Each model's job: server-check, e2e-tests, kernel-tests,
   #    accuracy-and-perf, in order (run_model.py); the first that fails stops it.
   test:
     needs: [plan, common]

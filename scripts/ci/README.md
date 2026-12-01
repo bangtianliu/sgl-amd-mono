@@ -80,8 +80,8 @@ stopped as not run (⏭️).
 | --- | --- | --- |
 | `static-checks` | `cpu-tests.yml`, a GitHub-hosted CPU runner | every test under `test/unit` (the SGLang contract, each model's spec logic, the copied-code digests) against the SGLang commit inside the newest ROCm image, the one the GPU stages run on (`image_sglang.py`; `SGLANG_FALLBACK_REF` if Docker Hub cannot be read); a test that also fails on the PR's merge-base, the same way, is the base branch's (`cpu_tests.py`). A test that fails only for want of AITER or a GPU is left to `common-runtime`, which runs it on a GPU node |
 | `common-runtime` | the `test (common, full)` job, a CI node | the unit tests again on a GPU node (the base branch's failures excused the same way) and the common kernel tests |
-| `server-check` | each model's job | the PR's server with the monokernels on: startup, its routing lines, 8 requests; then the model's serving tests that check routing and KL against prefill (`SERVER_CHECK_SELECT`) |
-| `serving-tests` | same | the model's other serving tests: MTP verify, per-layer numerics, passkey, GSM8K 200, the fault stop |
+| `server-check` | each model's job | the PR's server with the monokernels on: startup, its routing lines, 8 requests |
+| `e2e-tests` | same | `e2e`: the model's serving tests (`test/e2e`: routing, KL against prefill, MTP verify, per-layer numerics, passkey, GSM8K 200, the fault stop last), in one pytest run that stops at the first failure (`-x`); the nightly runs them all |
 | `kernel-tests` | same | the model's kernel tests at the PR's widths, and its kernel timing scripts |
 | `accuracy-and-perf` | same | the base branch's timing scripts and speed test, then GSM8K on and off (GPQA too with `run-ci-extra`) and the PR's speed test; each speed test runs after an untimed pass of the same load and a radix-cache flush (`/flush_cache`) |
 
@@ -145,7 +145,7 @@ these sides:
 
 | Check | PR test, full tier | PR test, smoke tier | Nightly, tests tier (models the PR test runs) | Nightly, full (a dispatch with `models`) | Weekly |
 | --- | --- | --- | --- | --- | --- |
-| Tests | unit (in `static-checks` and `common`, on the base branch too), the model's kernel tests and serving tests (`test/e2e`) | same | unit, kernel (the PR test's widths) and serving tests | unit, kernel and serving tests | same |
+| Tests | `unit` (`test/unit`, in `static-checks` and `common`, on the base branch too), `kernels` (the model's `test/kernels`) and `e2e` (its `test/e2e`, to the first failure) | same | `unit`, `kernels` (the PR test's widths) and `e2e` | `unit`, `kernels` and `e2e` | same |
 | Kernel microbenchmark | the model's timing scripts, base and PR | same | main | main | main |
 | Accuracy | sgl-eval GSM8K (1319 questions), on and off; GPQA too with `run-ci-extra` | the serving tests' GSM8K and KL bounds | the serving tests' bounds | GSM8K, GPQA Diamond (and MMMU-Pro for vision models), on | every benchmark (AIME26 x4 too), on and off |
 | E2E performance | InferenceX fixed length at the model's concurrencies, base and on | the gate concurrencies only | none | on (against the monokernel-off reference) | off and on |

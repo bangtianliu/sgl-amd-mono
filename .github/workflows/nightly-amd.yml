@@ -85,7 +85,9 @@ jobs:
 
   test:
     needs: plan
-    name: ${{ needs.plan.outputs.mode }} (${{ matrix.model }})
+    # `<mode> (<model>, <tier>)`, as the PR test's `test (<model>, <tier>)`;
+    # queue_status.py finds the scheduled nightly's jobs by the `nightly (` prefix.
+    name: ${{ needs.plan.outputs.mode }} (${{ matrix.model }}, ${{ matrix.tier }})
     runs-on: [self-hosted, sgl-amd-mono-mi355x]
     timeout-minutes: 1440
     strategy:

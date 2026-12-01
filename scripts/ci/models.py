@@ -77,11 +77,11 @@ PR_STAGES = [
     ),
     (
         "server-check",
-        "the PR's server with the monokernels on: startup, routing lines, 8 requests; the serving tests that check routing and KL against prefill",
+        "the PR's server with the monokernels on: startup, routing lines, 8 requests",
     ),
     (
-        "serving-tests",
-        "the model's other serving tests (MTP verify, per-layer numerics, passkey, GSM8K 200, the fault stop last)",
+        "e2e-tests",
+        "`e2e`: the model's serving tests (routing, KL vs prefill, MTP verify, per-layer numerics, passkey, GSM8K 200, the fault stop last), stopping at the first failure",
     ),
     (
         "kernel-tests",
@@ -92,8 +92,6 @@ PR_STAGES = [
         "the base branch's speed test and timing scripts, then GSM8K with the monokernels on vs off and the PR's speed test (each after an untimed warm-up pass and a cache flush)",
     ),
 ]
-# The tests in a model's serving test file that the server-check stage runs.
-SERVER_CHECK_SELECT = "match_prefill or run_the_monokernels"
 
 # Paths whose change runs every model.
 SHARED_PATHS = ("sgl_amd_mono/common/", "sgl_amd_mono/__init__.py", "pyproject.toml")

@@ -398,8 +398,9 @@ def tests_check(key, r):
             ["kernels"] if m.get("kernel_tests") else []
         )
     else:
-        expected = ["unit"] + (
-            ["kernels"] if key == "common" or m.get("kernel_tests") else []
+        # the unit tests run once, in `common`
+        expected = (["unit", "kernels"] if key == "common" else []) + (
+            ["kernels"] if key != "common" and m.get("kernel_tests") else []
         )
         if serving:
             expected.append("e2e")
@@ -482,7 +483,10 @@ def pinned_check(r):
         return FAIL, "did not run"
     parts = [
         f"`{p.get('commit') or '?'}`",
-        f"contract test {p.get('contract', 'did not run')}",
+        # the contract test runs in `common`, the served steps in each model's job
+        f"contract test {p['contract']}"
+        if "contract" in p
+        else "contract test in `common`",
     ]
     if "serve" in p:
         parts.append(f"served steps {p['serve']}")

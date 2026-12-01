@@ -34,8 +34,10 @@ representative; the nightly and weekly run every width. ``common`` runs the base
 branch's unit tests (kept per merge-base and image, so run once), then the PR's
 unit tests and the common kernel tests.
 
-Nightly mode (``--pr`` and ``--base`` both main): the tests, then the on side with
-the model's benchmarks but the weekly ones, and the speed test. It runs no off
+Nightly mode (``--pr`` and ``--base`` both main): the model's kernel tests and
+timing scripts and its serving tests (the unit tests and the pinned commit's
+contract test run once, in ``common``), then the on side with the model's
+benchmarks but the weekly ones, and the speed test. It runs no off
 side: the report holds the on scores to the model's fixed ``baseline`` and shows
 the monokernel-off reference. A model the PR test runs is in the nightly at the
 tests tier (``models.nightly_tier``): its tests at the PR test's kernel widths
@@ -623,8 +625,14 @@ class Run:
         ).stdout.strip()
         why = self.model_ready() if self.key != "common" else None
         if a.mode in ("nightly", "weekly"):
-            # first the sgl-amd-mono the image pins: what a user of this SGLang runs
-            self.step("pinned", self.pinned, serve=self.key != "common" and not why)
+            # first the sgl-amd-mono the image pins: what a user of this SGLang runs;
+            # its contract test once, in `common`, its server in each model's job
+            self.step(
+                "pinned",
+                self.pinned,
+                contract=self.key == "common",
+                serve=self.key != "common" and not why,
+            )
         if a.mode == "pr":
             os.environ["MONO_CI_QUICK_KERNELS"] = "1"
         if self.key == "common":
@@ -648,9 +656,10 @@ class Run:
                 # the weekly run sweeps every width
                 os.environ["MONO_CI_QUICK_KERNELS"] = "1"
             self.install(a.pr)
-            self.step("tests", self.tests)
+            # the PR test's stage functions, run to the end: no stage stops another
+            self.step("kernel-tests", self.kernel_tests, why)
             if not why and a.tier == "tests":
-                self.step("e2e", self.e2e)
+                self.step("e2e-tests", self.e2e_tests, why)
             elif not why:
                 evals = [
                     e
@@ -663,7 +672,7 @@ class Run:
                     self.step("off", self.side, "off", False, evals=evals, fresh=True)
                 else:
                     self.step("off", self.read_monokernel_off_ref, evals, perf=True)
-                self.step("e2e", self.e2e)
+                self.step("e2e-tests", self.e2e_tests, why)
             return
         self.pr_stages(why)
 
@@ -741,15 +750,19 @@ class Run:
         return ("fail" if verdict.startswith("fail") else "pass"), f"server {verdict}"
 
     def e2e_tests(self, why):
-        """The model's serving tests, in one run that stops at the first failure: a
-        PR that breaks one is red without the GSM8K and fault tests after it, which
-        take up to two hours. The nightly runs them all."""
+        """The model's serving tests in one run. The PR test's stops at the first
+        failure: a PR that breaks one is red without the GSM8K and fault tests after
+        it, which take up to two hours. The nightly and weekly run them all."""
         if why:
             return "skip", f"no server here: {why}"
         if not self.m.get("e2e_tests"):
             return "skip", "no serving tests for this model"
-        # the 2 + 4 hours the two runs it replaces had
-        self.pytest("e2e", self.m["e2e_tests"], 6 * 3600, first_failure=True)
+        self.pytest(
+            "e2e",
+            self.m["e2e_tests"],
+            6 * 3600,
+            first_failure=self.args.mode == "pr",
+        )
         return self._tests_state("e2e")
 
     def kernel_tests(self, why):
@@ -801,12 +814,13 @@ class Run:
             return "skip", f"no server here: {why}"
         return "done", "judged by the report"
 
-    def pinned(self, serve):
+    def pinned(self, contract, serve):
         """The nightly's first step: the image's own sgl-amd-mono, the commit this
         SGLang pins, before main replaces it. SGLang can add a field to an op that
         the pinned commit does not set; the contract test (every SGLang name the
-        package reads) and a served step with the monokernels on catch it the day
-        the image changes."""
+        package reads; with ``contract``, in `common`) and a served step with the
+        monokernels on (with ``serve``, in a model's job) catch it the day the image
+        changes."""
         src = Path(PINNED_SRC)
         res = self.result["pinned"] = {}
         if not (src / "sgl_amd_mono").is_dir():
@@ -819,14 +833,15 @@ class Run:
             text=True,
         ).stdout.strip()
         os.environ["SGLANG_AMD_MONO_CACHE_DIR"] = "/tmp/sgl-amd-mono-cache-pinned"
-        xml = self.logs / "pinned-contract.xml"
-        rc = self.sh(
-            f"python3 -m pytest -v -rA --junitxml={xml} test/unit/test_contract.py",
-            "pinned-contract",
-            cwd=str(src),
-            timeout=1800,
-        )
-        res["contract"] = "pass" if rc == 0 else f"fail (exit {rc})"
+        if contract:
+            xml = self.logs / "pinned-contract.xml"
+            rc = self.sh(
+                f"python3 -m pytest -v -rA --junitxml={xml} test/unit/test_contract.py",
+                "pinned-contract",
+                cwd=str(src),
+                timeout=1800,
+            )
+            res["contract"] = "pass" if rc == 0 else f"fail (exit {rc})"
         if serve and not all(
             (src / "sgl_amd_mono" / p).is_dir() for p in self.m["packages"]
         ):
@@ -957,15 +972,6 @@ class Run:
             self.result.setdefault("step_errors", {})[name] = f"{type(e).__name__}: {e}"
             self.log(f"step {name} failed: {self.result['step_errors'][name]}")
             self.save()
-
-    def tests(self):
-        """The unit, kernel and timing tests of the installed PR."""
-        self.pytest("unit", ["test/unit"], 1800)
-        self.pytest("kernels", self.m.get("kernel_tests", []), 2 * 3600)
-        self.microbench("pr", self.args.pr)
-
-    def e2e(self):
-        self.pytest("e2e", self.m.get("e2e_tests", []), 4 * 3600)
 
     def skip_e2e(self, why):
         if self.m.get("e2e_tests"):

@@ -10,8 +10,9 @@ nodes:
   SGLang ROCm image, `common` (the unit and common kernel tests) and the models
   marked `nightly` in `models.py` (DeepSeek-V4.1-Flash, GLM-5.3,
   Qwen3.8-Flash-Next). The PR test runs those models, so the nightly runs them at
-  the **tests** tier (`nightly_tier`): the pinned sgl-amd-mono check, their unit,
-  kernel and serving tests, and no accuracy benchmark or speed test. Every change
+  the **tests** tier (`nightly_tier`): the pinned sgl-amd-mono's server, their
+  kernel and serving tests, and no accuracy benchmark or speed test (`common` runs
+  the unit tests and the pinned commit's contract test, once). Every change
   to them is measured by the PR test, so between PRs only the SGLang image changes,
   and these tests catch that the day it does. (A nightly model the PR test does not
   run would run in full: its accuracy benchmarks but the `weekly` ones and the
@@ -69,6 +70,21 @@ cancelled this way.
 
 ## What runs
 
+### Names
+
+Every mode names the same things the same way, in the jobs, the report and the
+artifacts (`result.json` keys, `logs/<name>.log` and `.xml`):
+
+| Kind | Names |
+| --- | --- |
+| Test run | `unit` (`test/unit`), `kernels` (a model's `kernel_tests`, or `COMMON_KERNEL_TESTS` in `common`), `e2e` (a model's `e2e_tests`) |
+| PR stage | `static-checks`, `common-runtime`, `server-check`, `e2e-tests` (runs `e2e`), `kernel-tests` (runs `kernels` and the timing scripts), `accuracy-and-perf` |
+| Nightly or weekly step | `pinned`, `kernel-tests`, `e2e-tests`, `on`, `off` (the same functions as the PR stages, run to the end) |
+| Job | PR test: `static-checks`, `test (common, full)`, `test (<model>, <tier>)`; nightly and weekly: `nightly (<model>, <tier>)`, `weekly (<model>, full)` |
+
+`scripts/ci/test_ci.py` (run by `cpu-tests.yml`) checks with mocks which test runs
+each mode and stage starts, and how the report names them.
+
 ### Stages
 
 A PR test runs in stages (`PR_STAGES` in `models.py`); each starts only once the
@@ -78,7 +94,7 @@ stopped as not run (⏭️).
 
 | Stage | Where | Runs |
 | --- | --- | --- |
-| `static-checks` | `cpu-tests.yml`, a GitHub-hosted CPU runner | every test under `test/unit` (the SGLang contract, each model's spec logic, the copied-code digests) against the SGLang commit inside the newest ROCm image, the one the GPU stages run on (`image_sglang.py`; `SGLANG_FALLBACK_REF` if Docker Hub cannot be read); a test that also fails on the PR's merge-base, the same way, is the base branch's (`cpu_tests.py`). A test that fails only for want of AITER or a GPU is left to `common-runtime`, which runs it on a GPU node |
+| `static-checks` | `cpu-tests.yml`, a GitHub-hosted CPU runner | `scripts/ci/test_ci.py`, then every test under `test/unit` (the SGLang contract, each model's spec logic, the copied-code digests) against the SGLang commit inside the newest ROCm image, the one the GPU stages run on (`image_sglang.py`; `SGLANG_FALLBACK_REF` if Docker Hub cannot be read); a test that also fails on the PR's merge-base, the same way, is the base branch's (`cpu_tests.py`). A test that fails only for want of AITER or a GPU is left to `common-runtime`, which runs it on a GPU node |
 | `common-runtime` | the `test (common, full)` job, a CI node | the unit tests again on a GPU node (the base branch's failures excused the same way) and the common kernel tests |
 | `server-check` | each model's job | the PR's server with the monokernels on: startup, its routing lines, 8 requests |
 | `e2e-tests` | same | `e2e`: the model's serving tests (`test/e2e`: routing, KL against prefill, MTP verify, per-layer numerics, passkey, GSM8K 200, the fault stop last), in one pytest run that stops at the first failure (`-x`); the nightly runs them all |
@@ -145,7 +161,7 @@ these sides:
 
 | Check | PR test, full tier | PR test, smoke tier | Nightly, tests tier (models the PR test runs) | Nightly, full (a dispatch with `models`) | Weekly |
 | --- | --- | --- | --- | --- | --- |
-| Tests | `unit` (`test/unit`, in `static-checks` and `common`, on the base branch too), `kernels` (the model's `test/kernels`) and `e2e` (its `test/e2e`, to the first failure) | same | `unit`, `kernels` (the PR test's widths) and `e2e` | `unit`, `kernels` and `e2e` | same |
+| Tests | `unit` (`test/unit`, in `static-checks` and `common`, on the base branch too), `kernels` (the model's `test/kernels`) and `e2e` (its `test/e2e`, to the first failure) | same | `kernels` (the PR test's widths) and `e2e`; `unit` in `common` | `kernels` and `e2e`; `unit` only if `models` lists `common` | `kernels` and `e2e`; `unit` in `common` |
 | Kernel microbenchmark | the model's timing scripts, base and PR | same | main | main | main |
 | Accuracy | sgl-eval GSM8K (1319 questions), on and off; GPQA too with `run-ci-extra` | the serving tests' GSM8K and KL bounds | the serving tests' bounds | GSM8K, GPQA Diamond (and MMMU-Pro for vision models), on | every benchmark (AIME26 x4 too), on and off |
 | E2E performance | InferenceX fixed length at the model's concurrencies, base and on | the gate concurrencies only | none | on (against the monokernel-off reference) | off and on |
@@ -196,9 +212,9 @@ The PR test's status fails when:
 
 Before the nightly or weekly run installs main, it checks the sgl-amd-mono the
 SGLang image pins (`/sgl-workspace/sgl-amd-mono`, the commit SGLang's
-`rocm.Dockerfile` installs): its `test/unit/test_contract.py`, and for each model
-the pinned commit serves, a server with the monokernels on answering a few
-requests. A change in SGLang that the pinned commit does not follow, such as a
+`rocm.Dockerfile` installs): its `test/unit/test_contract.py` in `common`, and in
+each model's job, when the pinned commit serves the model, a server with the
+monokernels on answering a few requests. A change in SGLang that the pinned commit does not follow, such as a
 field added to an op, fails that check the day the image picks it up.
 
 The nightly fails the same way on tests. For a model it runs in full, it holds each on score to the model's

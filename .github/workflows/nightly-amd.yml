@@ -24,7 +24,7 @@ on:
         type: boolean
         default: false
       models:
-        description: "Models to run instead of the nightly set, comma-separated (see scripts/ci/models.py)"
+        description: "Models to run instead of the nightly set, comma-separated (see scripts/ci/models.py); list common for the unit tests and the pinned contract test"
         default: ""
       image:
         description: "SGLang ROCm image (default: the newest rocm/sgl-dev v*-rocm10-mi35x-YYYYMMDD)"

@@ -101,6 +101,9 @@ jobs:
           uv pip list --system 2>/dev/null | grep -iE "^(torch|flydsl|sglang|sgl-kernel|triton|transformers) " || true
           echo "SGLANG_SHA=$(git -C sglang rev-parse --short=10 HEAD)" >> "$GITHUB_ENV"
 
+      - name: Test the CI scripts
+        run: python3 -m pytest -q -p no:cacheprovider harness/scripts/ci/test_ci.py
+
       - name: Run test/unit
         shell: bash
         run: |

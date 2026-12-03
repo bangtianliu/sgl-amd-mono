@@ -33,6 +33,7 @@ from models import (  # noqa: E402
     MODELS,
     PERF_LOSS,
     evals_for,
+    speed_levels,
 )
 
 PASS, WARN, FAIL = "pass", "warn", "fail"
@@ -141,9 +142,9 @@ def speed_result(key, r):
     """server-speed: (state, text, the table's rows). The PR test: base side (the
     PR's merge-base) → PR, both monokernels on, with the loss gate. Nightly and
     weekly: monokernels off → on, for the record. Only median TPOT gates: a loss
-    over PERF_LOSS at a covered concurrency (``gate_concurrency``) fails a PR, at
-    the others it warns. Output throughput is shown, and a loss over PERF_LOSS at
-    a covered concurrency warns. The other serving metrics swing too much with
+    over PERF_LOSS at a covered concurrency (``gate_concurrency``, all a PR
+    measures) fails a PR; on main it warns. Output throughput is shown, and a loss
+    over PERF_LOSS at a covered concurrency warns. The other serving metrics swing too much with
     the monokernels to judge on."""
     m = MODELS.get(key, {})
     nightly = r.get("mode") in ("nightly", "weekly")
@@ -153,7 +154,7 @@ def speed_result(key, r):
         return FAIL, f"monokernels on: {new['error']}", []
     # rows: (conc, base TPOT, new TPOT, TPOT gain, base tok/s, new tok/s, note)
     rows, states = [], []
-    for c in m["gate_concurrency" if r.get("gate_speed") else "concurrency"]:
+    for c in speed_levels(m, r.get("mode", "pr")):
         p, b = new.get(str(c), {}), base.get(str(c), {})
         bt, pt = b.get("output_throughput"), p.get("output_throughput")
         if not p.get("median_tpot_ms"):

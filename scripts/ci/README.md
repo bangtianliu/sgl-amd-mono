@@ -20,11 +20,13 @@ log, the report, `result.json` and the log files (`CHECKS` in `models.py`).
 | `kernel-speed` | the kernel timing scripts (`microbench`); shown, not judged |
 | `server-startup` | the server with the monokernels on: it starts, logs its routing lines and answers 8 requests |
 | `server-tests` | the model's `test/e2e/test_*_server.py` (`e2e_tests`) |
-| `server-speed` | median TPOT of a fixed-length load (InferenceX 8k/1k): a PR against its base, main against monokernels off |
+| `server-speed` | median TPOT of a fixed-length load (InferenceX 8k/1k) at the model's `gate_concurrency` (the weekly run: every `concurrency`): a PR against its base, main against monokernels off |
 | `server-accuracy` | sgl-eval (GSM8K; GPQA too with `run-ci-extra`; every benchmark weekly), monokernels on against off |
 
-The nightly and weekly run two more, on the sgl-amd-mono the SGLang image pins:
-`pinned-contract-test` (in `common`) and `pinned-server-startup` (in a model's job).
+The nightly and weekly run two more, on the sgl-amd-mono inside the SGLang image
+(the sgl-amd-mono commit the image installs, which is what a user of that image
+runs): `image-mono-contract-test` (in `common`) and `image-mono-server-startup` (in
+a model's job).
 
 **3. One table says which checks a job runs.**
 
@@ -34,7 +36,7 @@ The nightly and weekly run two more, on the sgl-amd-mono the SGLang image pins:
 | `common` in a PR | | ✓ | | | | | |
 | `common` in the nightly and weekly | ✓ | ✓ | | | | | |
 | PR: only the model's tests changed | | ✓ | ✓ | ✓ | ✓ | | |
-| PR: shared code changed, or code in more than 3 models | | ✓ | ✓ | ✓ | ✓ | ✓ at `gate_concurrency` only | |
+| PR: shared code changed, or code in more than 3 models | | ✓ | ✓ | ✓ | ✓ | ✓ | |
 | PR: the model's own code changed | | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | nightly | | ✓ | ✓ | ✓ | ✓ | | |
 | weekly | | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
@@ -45,7 +47,7 @@ The nightly and weekly run two more, on the sgl-amd-mono the SGLang image pins:
   run 33 of about 570 unit tests (19 fail for want of AITER or a GPU and are
   excused, 14 skip), so a PR runs those nowhere, and the nightly's `common` is
   the first to see them.
-- A model's job runs them in this order: `[pinned-server-startup →] server-startup →
+- A model's job runs them in this order: `[image-mono-server-startup →] server-startup →
   server-tests → kernel-tests → kernel-speed → [server-speed → server-accuracy]`.
 - A PR test stops at its first failed check: the checks after it are not run (⏭️),
   and `server-tests` runs with `pytest -x`. The nightly and weekly run every check,
@@ -80,7 +82,7 @@ The nightly and weekly run two more, on the sgl-amd-mono the SGLang image pins:
   those run on every PR that changes a model, so between PRs only the SGLang image
   changes, and the other checks catch that the day it does. Run by hand, `models` picks the models
   (list `common` for `unit-tests`, the common `kernel-tests` and
-  `pinned-contract-test`), and `speed` and
+  `image-mono-contract-test`), and `speed` and
   `accuracy` add those two checks. A run from a branch other than `main` has its
   own concurrency group: it waits for the runners, never cancels a scheduled
   nightly waiting to start, nor is cancelled by one.
@@ -149,8 +151,8 @@ checkpoint is not on the CI nodes. A dispatch with
 
 - a model whose own package code (`sgl_amd_mono/<pkg>/`) changed runs every check;
 - a change to `sgl_amd_mono/common/`, `sgl_amd_mono/__init__.py` or
-  `pyproject.toml` runs every model, with `server-speed` at its gate concurrencies
-  and no `server-accuracy`;
+  `pyproject.toml` runs every model, with `server-speed` and no
+  `server-accuracy`;
 - so does each model of a PR whose package code changes in more than
   `MAX_MODELS_MEASURED` (3) models, such as a refactor or an API move across
   packages: fourteen jobs with both would hold both GPU runners for most of a day.
@@ -212,7 +214,8 @@ The PR test's status fails when a check fails:
 - `kernel-speed`: a timing script of the PR exits non-zero;
 - `server-speed`: median TPOT is more than 5% worse than the base side at a covered
   concurrency (`gate_concurrency`; `PERF_LOSS`: a single run of the same code moves
-  ~3.5%); at the model's other concurrencies it is a warning;
+  ~3.5%). A PR measures only those concurrencies; the weekly run sweeps the
+  model's whole `concurrency` list, where a loss is a warning;
 - `server-accuracy`: GSM8K (and GPQA, with `run-ci-extra`) loses significantly with
   the monokernels on: of the questions the on and off runs answer differently, the
   on run gets more wrong, and an exact one-sided McNemar test gives p < 0.05;
@@ -220,12 +223,12 @@ The PR test's status fails when a check fails:
 - the PR changes existing lines of `.github/CODEOWNERS` (a new model's added
   owner line is a warning for the reviewer).
 
-Before the nightly or weekly run installs main, the two pinned checks test the
-sgl-amd-mono the SGLang image pins (`/sgl-workspace/sgl-amd-mono`, the commit
-SGLang's `rocm.Dockerfile` installs): `pinned-contract-test` runs its
-`test/unit/test_contract.py`, and `pinned-server-startup`, when the pinned commit
+Before the nightly or weekly run installs main, the two image-mono checks test the
+sgl-amd-mono inside the SGLang image (`/sgl-workspace/sgl-amd-mono`, the commit
+SGLang's `rocm.Dockerfile` installs): `image-mono-contract-test` runs its
+`test/unit/test_contract.py`, and `image-mono-server-startup`, when that commit
 serves the model, its server with the monokernels on. A change in SGLang that the
-pinned commit does not follow, such as a field added to an op, fails them the day
+image's commit does not follow, such as a field added to an op, fails them the day
 the image picks it up.
 
 The nightly and weekly fail the same way on their checks. A nightly dispatched

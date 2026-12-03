@@ -54,12 +54,12 @@ def package_of(path: str):
     return None
 
 
-# Why a model's job has no server-speed or server-accuracy, or the gate
-# concurrencies only: the sentence the report prints under the job's title.
+# Why a model's job has no server-speed or no server-accuracy: the sentence the
+# report prints under the job's title.
 TESTS_ONLY = (
     "no server-speed or server-accuracy: the served kernels are the base branch's"
 )
-GATE_ONLY = "server-speed at the gate concurrencies only, no server-accuracy"
+SPEED_ONLY = "no server-accuracy"
 
 
 def models_for(files):
@@ -71,7 +71,7 @@ def models_for(files):
       server-accuracy;
     * shared code changed (every model runs, and ``common``), or code changed in
       more than ``MAX_MODELS_MEASURED`` models (a refactor; the weekly run
-      measures them): server-speed at the gate concurrencies only;
+      measures them): server-speed;
     * only its tests changed: neither, which would measure the same kernels as
       the base branch.
 
@@ -93,7 +93,7 @@ def models_for(files):
     shared = sorted({f for f in changed if f.startswith(SHARED_PATHS)})
     if shared:
         why = f"shared code changed ({', '.join(shared[:3])})"
-        models = {k: (f"{why}; {GATE_ONLY}", "gate", False) for k in PR_MODELS}
+        models = {k: (f"{why}; {SPEED_ONLY}", True, False) for k in PR_MODELS}
         models["common"] = (why, False, False)
     touched = {key: m for key, m in PR_MODELS.items() if set(m["packages"]) & code}
     if len(touched) > MAX_MODELS_MEASURED:
@@ -102,8 +102,8 @@ def models_for(files):
         models.update(
             {
                 key: (
-                    f"{why}; {GATE_ONLY} (the weekly run measures them)",
-                    "gate",
+                    f"{why}; {SPEED_ONLY} (the weekly run measures it)",
+                    True,
                     False,
                 )
                 for key in touched

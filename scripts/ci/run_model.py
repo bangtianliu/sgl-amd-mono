@@ -18,7 +18,8 @@ every server takes the PR's recipe (``test/e2e``), so the sides of a comparison
 differ only in the package or in ``--enable-amd-monokernel``. Sides:
 
 * ``base``: the PR's merge-base with its base branch, monokernels on (PR mode):
-  kernel-speed and server-speed;
+  kernel-speed and server-speed (at the model's gate concurrencies; only the
+  weekly run sweeps them all);
 * ``on``: the PR (main in the nightly and weekly), monokernels on: server-speed
   and server-accuracy;
 * ``off``: the same build, monokernels off (SGLang's own path): server-accuracy,
@@ -54,7 +55,6 @@ from models import (  # noqa: E402
     CHECKS,
     COMMON_KERNEL_TESTS,
     EVALS,
-    GATE_SPEED,
     GPU,
     ISL,
     MODELS,
@@ -63,6 +63,7 @@ from models import (  # noqa: E402
     PROMPTS_PER_SLOT,
     RANGE_RATIO,
     evals_for,
+    speed_levels,
 )
 from report import (  # noqa: E402
     FAIL,
@@ -80,9 +81,9 @@ LAUNCH_TIMEOUT = 3600
 SGL_EVAL = "sgl-eval==0.1.3"
 # Trial runs of the CI itself: fewer examples a benchmark, other concurrencies.
 NUM_EXAMPLES = os.environ.get("MONO_CI_NUM_EXAMPLES")
-# The sgl-amd-mono SGLang's ROCm image installs (docker/rocm.Dockerfile: the
-# commit SGLang pins).
-PINNED_SRC = "/sgl-workspace/sgl-amd-mono"
+# The sgl-amd-mono SGLang's ROCm image installs (docker/rocm.Dockerfile names
+# the commit).
+IMAGE_MONO_SRC = "/sgl-workspace/sgl-amd-mono"
 # The requests server-startup sends.
 STARTUP_REQUESTS = 8
 CONCURRENCY = os.environ.get("MONO_CI_CONCURRENCY")
@@ -127,10 +128,8 @@ class Run:
         self.logs.mkdir(parents=True, exist_ok=True)
         self.key = args.model
         self.m = MODELS.get(args.model, {})
-        wanted = [c for c in args.checks.split(",") if c]
-        names = {"server-speed" if c == GATE_SPEED else c for c in wanted}
         # in the order of models.CHECKS, whatever the order they were given in
-        self.checks = [c for c in CHECKS if c in names]
+        self.checks = [c for c in CHECKS if c in args.checks.split(",")]
         self.result = {
             "model": args.model,
             "mode": args.mode,
@@ -138,8 +137,6 @@ class Run:
                 c: {"state": NOT_RUN, "detail": "the job ended before it"}
                 for c in self.checks
             },
-            # server-speed at the model's gate concurrencies only
-            "gate_speed": GATE_SPEED in wanted,
             "name": self.m.get("name", "common"),
             "image": os.environ.get("CI_IMAGE", ""),
             "node": os.uname().nodename,
@@ -376,8 +373,7 @@ class Run:
 
     def perf(self, side, model):
         res = self.result["perf"].setdefault(side, {})
-        gate = self.result["gate_speed"]
-        levels = self.m["gate_concurrency" if gate else "concurrency"]
+        levels = speed_levels(self.m, self.args.mode)
         if CONCURRENCY:
             levels = [int(c) for c in CONCURRENCY.split(",")]
         for c in levels:
@@ -668,15 +664,15 @@ class Run:
 
     # -- the checks (models.CHECKS): each returns (state, detail) ---------------
 
-    def pinned(self):
-        """The image's own sgl-amd-mono, the commit this SGLang pins, before main
-        replaces it: (its checkout, its commit), or (None, why it is not there).
-        SGLang can add a field to an op that the pinned commit does not set; the
-        two pinned checks catch it the day the image changes."""
-        src = Path(PINNED_SRC)
+    def image_mono(self):
+        """The sgl-amd-mono inside the SGLang image, the commit the image installs,
+        before main replaces it: (its checkout, its commit), or (None, why it is
+        not there). SGLang can add a field to an op that this commit does not set;
+        the two image-mono checks catch it the day the image changes."""
+        src = Path(IMAGE_MONO_SRC)
         if not (src / "sgl_amd_mono").is_dir():
             return None, f"no sgl-amd-mono in the image ({src})"
-        os.environ["SGLANG_AMD_MONO_CACHE_DIR"] = "/tmp/sgl-amd-mono-cache-pinned"
+        os.environ["SGLANG_AMD_MONO_CACHE_DIR"] = "/tmp/sgl-amd-mono-cache-image-mono"
         commit = subprocess.run(
             ["git", "-C", str(src), "log", "-1", "--format=%h %cs %s"],
             capture_output=True,
@@ -684,15 +680,15 @@ class Run:
         ).stdout.strip()
         return src, commit or "?"
 
-    def pinned_contract_test(self, why):
-        """The pinned commit's contract test: every SGLang name the package reads."""
-        src, commit = self.pinned()
+    def image_mono_contract_test(self, why):
+        """The image's sgl-amd-mono: its contract test, every SGLang name it reads."""
+        src, commit = self.image_mono()
         if src is None:
             return WARN, commit
-        xml = self.logs / "pinned-contract-test.xml"
+        xml = self.logs / "image-mono-contract-test.xml"
         rc = self.sh(
             f"python3 -m pytest -v -rA --junitxml={xml} test/unit/test_contract.py",
-            "pinned-contract-test",
+            "image-mono-contract-test",
             cwd=str(src),
             timeout=1800,
         )
@@ -700,16 +696,16 @@ class Run:
             return FAIL, f"`{commit}`: test/unit/test_contract.py failed (exit {rc})"
         return PASS, f"`{commit}`: test/unit/test_contract.py passed"
 
-    def pinned_server_startup(self, why):
-        """The model's server on the pinned commit, monokernels on."""
-        src, commit = self.pinned()
+    def image_mono_server_startup(self, why):
+        """The model's server on the image's sgl-amd-mono, monokernels on."""
+        src, commit = self.image_mono()
         if src is None:
             return WARN, commit
         if why:
             return WARN, f"not run: {why}"
         if not all((src / "sgl_amd_mono" / p).is_dir() for p in self.m["packages"]):
             return SKIP, f"`{commit}` predates this model"
-        state, text = self.startup("pinned-server-startup")
+        state, text = self.startup("image-mono-server-startup")
         return state, f"`{commit}`: {text}"
 
     def unit_tests(self, why):
@@ -914,14 +910,13 @@ def main():
     ap.add_argument(
         "--checks",
         default="",
-        help=f"the job's checks, comma-separated: {', '.join(CHECKS)}; "
-        f"{GATE_SPEED} for server-speed at the gate concurrencies only",
+        help=f"the job's checks, comma-separated: {', '.join(CHECKS)}",
     )
     ap.add_argument("--mode", choices=("pr", "nightly", "weekly"), default="pr")
     args = ap.parse_args()
     if args.model != "common" and args.model not in MODELS:
         sys.exit(f"unknown model {args.model}")
-    unknown = set(args.checks.split(",")) - {*CHECKS, GATE_SPEED, ""}
+    unknown = set(args.checks.split(",")) - {*CHECKS, ""}
     if unknown:
         sys.exit(f"unknown checks {sorted(unknown)}; known: {', '.join(CHECKS)}")
     run = Run(args)

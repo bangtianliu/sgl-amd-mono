@@ -77,52 +77,56 @@ PR_COMMON_KERNEL_DESELECT = "not test_fault_stops_every_rank_tp4"
 # that names them: run_model.py runs the method of the same name (- as _), and the
 # report's rows, ``result.json["checks"]`` and the log files carry these names.
 CHECKS = {
-    "pinned-contract-test": "the contract test of the sgl-amd-mono the SGLang image pins",
-    "pinned-server-startup": "the model's server on the sgl-amd-mono the SGLang image pins",
+    "image-mono-contract-test": "the contract test of the sgl-amd-mono the SGLang image installs",
+    "image-mono-server-startup": "the model's server on the sgl-amd-mono the SGLang image installs",
     "unit-tests": "pytest test/unit: the Python logic (contract, specs, forward drift, digests)",
     "server-startup": "the server with the monokernels on: it starts, logs its routing lines, answers 8 requests",
     "server-tests": "the model's test/e2e/test_*_server.py",
     "kernel-tests": "the job's kernel test files (`kernel_tests`; `COMMON_KERNEL_TESTS` in `common`)",
     "kernel-speed": "the kernel timing scripts (`microbench`); shown, not judged",
-    "server-speed": "median TPOT of the fixed-length load (InferenceX 8k/1k): the PR against its base, main against the monokernel-off reference",
+    "server-speed": "median TPOT of the fixed-length load (InferenceX 8k/1k) at the model's gate concurrencies, in the weekly run at all of them: the PR against its base, main against the monokernel-off reference",
     "server-accuracy": "sgl-eval benchmarks, monokernels on against off",
 }
-# server-speed at the model's ``gate_concurrency`` only. A name for a check list
-# (``--checks``) alone: the check it runs and reports is server-speed.
-GATE_SPEED = "server-speed:gate"
 
 
 def checks_for(model: str, run: str = "pr", speed=False, accuracy: bool = False):
-    """The checks a job runs, in order. ``run``: pr, nightly or weekly. ``speed``:
-    True, or "gate" for the gate concurrencies only. The weekly run measures speed
-    and accuracy; the nightly and weekly start with the image's pinned sgl-amd-mono."""
+    """The checks a job runs, in order. ``run``: pr, nightly or weekly. ``speed``
+    and ``accuracy`` add server-speed and server-accuracy; the weekly run has both.
+    The nightly and weekly start with the sgl-amd-mono inside the SGLang image."""
     main = run != "pr"
     if model == "common":
         # a PR's unit-tests run on the CPU job (cpu-tests.yml), once
-        on_main = ["pinned-contract-test", "unit-tests"] if main else []
+        on_main = ["image-mono-contract-test", "unit-tests"] if main else []
         return [*on_main, "kernel-tests"]
     checks = [
-        *(["pinned-server-startup"] if main else []),
+        *(["image-mono-server-startup"] if main else []),
         "server-startup",
         "server-tests",
         "kernel-tests",
         "kernel-speed",
     ]
     if speed or run == "weekly":
-        checks.append(GATE_SPEED if speed == "gate" else "server-speed")
+        checks.append("server-speed")
     if accuracy or run == "weekly":
         checks.append("server-accuracy")
     return checks
+
+
+def speed_levels(model: dict, run: str):
+    """The client concurrencies server-speed measures: the ones the model's
+    launches cover (``gate_concurrency``, the only ones that gate); the weekly run
+    sweeps them all (``concurrency``)."""
+    return model["concurrency" if run == "weekly" else "gate_concurrency"]
 
 
 # Paths whose change runs every model.
 SHARED_PATHS = ("sgl_amd_mono/common/", "sgl_amd_mono/__init__.py", "pyproject.toml")
 
 # A PR whose own package code changes in more models than this (a refactor or an
-# API move across packages) runs them as a shared-code change does: server-speed
-# at the gate concurrencies, no server-accuracy. 14 jobs with both hold the two GPU
-# runners for most of a day. The weekly run measures them all; a maintainer can
-# dispatch the PR test with `models` to measure a PR.
+# API move across packages) runs them as a shared-code change does: server-speed,
+# no server-accuracy. 14 jobs with both hold the two GPU runners for most of a day.
+# The weekly run measures them all; a maintainer can dispatch the PR test with
+# `models` to run server-accuracy on a PR.
 MAX_MODELS_MEASURED = 3
 
 # The fixed-length speed test (InferenceX's): random prompts of 8k +/- 20% tokens
@@ -186,8 +190,8 @@ def evals_for(model: dict, run: str, extra: bool = False):
 ALPHA = 0.05
 
 # The speed gate, base side (the PR's merge-base) to PR. Every PR fails on a
-# median-TPOT loss of more than PERF_LOSS at a gate (covered) concurrency; at the
-# other measured concurrencies such a loss warns. A [Perf] or [Feat] PR's gain is
+# median-TPOT loss of more than PERF_LOSS at a gate (covered) concurrency, the
+# only ones a PR measures (``speed_levels``). A [Perf] or [Feat] PR's gain is
 # shown, not judged: its author gives the speedup, measured where it applies.
 # PERF_LOSS is above the single-run noise: the same commit timed twice in one job
 # differs by up to ~3.5% in median TPOT (DeepSeek-V4.1, c2-c8: the acceptance

@@ -17,7 +17,7 @@ import report
 import run_model
 import scope
 import yaml
-from models import CHECKS, COMMON_KERNEL_TESTS, GATE_SPEED, MODELS, checks_for
+from models import CHECKS, COMMON_KERNEL_TESTS, MODELS, checks_for, speed_levels
 
 REPO = Path(__file__).resolve().parents[2]
 MODEL = "deepseek_v41"
@@ -25,7 +25,7 @@ MODEL = "deepseek_v41"
 # The rule table: what every model job runs, and what each situation adds.
 # a PR's unit-tests run on the CPU job; the nightly's and weekly's in `common`
 COMMON = ["kernel-tests"]
-COMMON_ON_MAIN = ["pinned-contract-test", "unit-tests", "kernel-tests"]
+COMMON_ON_MAIN = ["image-mono-contract-test", "unit-tests", "kernel-tests"]
 TESTS = ["server-startup", "server-tests", "kernel-tests", "kernel-speed"]
 MEASURED = ["server-speed", "server-accuracy"]
 
@@ -49,7 +49,7 @@ TABLE = [
         "pr",
         changed("sgl_amd_mono/common/guard.py"),
         MODEL,
-        [*TESTS, GATE_SPEED],
+        [*TESTS, "server-speed"],
     ),
     (
         "code changed in more than 3 models",
@@ -61,7 +61,7 @@ TABLE = [
             )
         ),
         MODEL,
-        [*TESTS, GATE_SPEED],
+        [*TESTS, "server-speed"],
     ),
     (
         "the model's own code changed",
@@ -70,10 +70,10 @@ TABLE = [
         MODEL,
         [*TESTS, *MEASURED],
     ),
-    ("nightly", "nightly", None, MODEL, ["pinned-server-startup", *TESTS]),
+    ("nightly", "nightly", None, MODEL, ["image-mono-server-startup", *TESTS]),
     ("nightly", "nightly", None, "common", COMMON_ON_MAIN),
     ("weekly", "weekly", None, "common", COMMON_ON_MAIN),
-    ("weekly", "weekly", None, MODEL, ["pinned-server-startup", *TESTS, *MEASURED]),
+    ("weekly", "weekly", None, MODEL, ["image-mono-server-startup", *TESTS, *MEASURED]),
 ]
 
 
@@ -101,7 +101,7 @@ class Mocked:
             "SGLANG_AMD_MONO_CACHE_DIR",
         ):
             monkeypatch.setenv(k, os.environ.get(k, ""))
-        pr, pinned = tmp_path / "pr", tmp_path / "pinned"
+        pr, image = tmp_path / "pr", tmp_path / "image"
         kernels = (
             COMMON_KERNEL_TESTS if model == "common" else m.get("kernel_tests", [])
         )
@@ -110,8 +110,8 @@ class Mocked:
             (pr / f).touch()
         for pkg in m.get("packages", ["common"]):
             (pr / "sgl_amd_mono" / pkg).mkdir(parents=True)
-            (pinned / "sgl_amd_mono" / pkg).mkdir(parents=True)
-        monkeypatch.setattr(run_model, "PINNED_SRC", str(pinned))
+            (image / "sgl_amd_mono" / pkg).mkdir(parents=True)
+        monkeypatch.setattr(run_model, "IMAGE_MONO_SRC", str(image))
         args = types.SimpleNamespace(
             model=model,
             pr=str(pr),
@@ -160,7 +160,7 @@ class Mocked:
                 tpot = 20.0 if check in fail and side == "on" else 10.0
                 r.result["perf"][side] = {
                     str(c): {"median_tpot_ms": tpot, "output_throughput": 100.0}
-                    for c in m["concurrency"]
+                    for c in speed_levels(m, run)
                 }
             for name in evals:
                 r.result["accuracy"].setdefault(side, {})[name] = {
@@ -186,10 +186,8 @@ class Mocked:
 def test_rule_table(tmp_path, monkeypatch, name, run, files, model, checks):
     assert planned(run, files, model) == checks
     m = Mocked(tmp_path, monkeypatch, model, run, checks)
-    names = [c.split(":")[0] for c in checks]
-    assert m.ran == names
-    assert list(m.states()) == names
-    assert m.run.result["gate_speed"] == (GATE_SPEED in checks)
+    assert m.ran == checks
+    assert list(m.states()) == checks
     assert set(m.states().values()) <= {report.PASS, report.WARN}, m.run.result
 
 
@@ -197,10 +195,16 @@ def test_every_pr_runs_common_and_a_dispatch_runs_every_check():
     assert planned("pr", changed("sgl_amd_mono/common/guard.py"), "common") == COMMON
     assert checks_for(MODEL, "pr", True, True) == [*TESTS, *MEASURED]
     assert checks_for(MODEL, "nightly", True, False) == [
-        "pinned-server-startup",
+        "image-mono-server-startup",
         *TESTS,
         "server-speed",
     ]
+
+
+def test_only_the_weekly_run_sweeps_every_concurrency():
+    m = MODELS[MODEL]
+    assert speed_levels(m, "pr") == speed_levels(m, "nightly") == m["gate_concurrency"]
+    assert speed_levels(m, "weekly") == m["concurrency"] != m["gate_concurrency"]
 
 
 def test_checks_run_in_the_registry_order_whatever_the_list(tmp_path, monkeypatch):
@@ -274,7 +278,7 @@ def test_a_test_run_that_only_skips_is_not_a_failure():
 # (tier and smoke as words, CI_TIER and nightly_tier included, not "prettier")
 OLD_NAMES = re.compile(
     "static-checks|common-runtime|server-check|serving-tests|e2e-tests|e2e-gate"
-    "|accuracy-and-perf|microbenchmark|(?<![a-z])(tiers?|smoke)(?![a-z])",
+    "|accuracy-and-perf|microbenchmark|pinned-|(?<![a-z])(tiers?|smoke)(?![a-z])",
     re.I,
 )
 # the CPU job's name on a PR head pushed before the rename: pr-test-amd.yml still

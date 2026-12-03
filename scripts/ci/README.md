@@ -82,9 +82,6 @@ artifacts (`result.json` keys, `logs/<name>.log` and `.xml`):
 | Nightly or weekly step | `pinned`, `kernel-tests`, `e2e-tests`, `on`, `off` (the same functions as the PR stages, run to the end) |
 | Job | PR test: `static-checks`, `test (common, full)`, `test (<model>, <tier>)`; nightly and weekly: `nightly (<model>, <tier>)`, `weekly (<model>, full)` |
 
-`scripts/ci/test_ci.py` (run by `cpu-tests.yml`) checks with mocks which test runs
-each mode and stage starts, and how the report names them.
-
 ### Stages
 
 A PR test runs in stages (`PR_STAGES` in `models.py`); each starts only once the
@@ -94,7 +91,7 @@ stopped as not run (⏭️).
 
 | Stage | Where | Runs |
 | --- | --- | --- |
-| `static-checks` | `cpu-tests.yml`, a GitHub-hosted CPU runner | `scripts/ci/test_ci.py`, then every test under `test/unit` (the SGLang contract, each model's spec logic, the copied-code digests) against the SGLang commit inside the newest ROCm image, the one the GPU stages run on (`image_sglang.py`; `SGLANG_FALLBACK_REF` if Docker Hub cannot be read); a test that also fails on the PR's merge-base, the same way, is the base branch's (`cpu_tests.py`). A test that fails only for want of AITER or a GPU is left to `common-runtime`, which runs it on a GPU node |
+| `static-checks` | `cpu-tests.yml`, a GitHub-hosted CPU runner | every test under `test/unit` (the SGLang contract, each model's spec logic, the copied-code digests) against the SGLang commit inside the newest ROCm image, the one the GPU stages run on (`image_sglang.py`; `SGLANG_FALLBACK_REF` if Docker Hub cannot be read); a test that also fails on the PR's merge-base, the same way, is the base branch's (`cpu_tests.py`). A test that fails only for want of AITER or a GPU is left to `common-runtime`, which runs it on a GPU node |
 | `common-runtime` | the `test (common, full)` job, a CI node | the unit tests again on a GPU node (the base branch's failures excused the same way) and the common kernel tests |
 | `server-check` | each model's job | the PR's server with the monokernels on: startup, its routing lines, 8 requests |
 | `e2e-tests` | same | `e2e`: the model's serving tests (`test/e2e`: routing, KL against prefill, MTP verify, per-layer numerics, passkey, GSM8K 200, the fault stop last), in one pytest run that stops at the first failure (`-x`); the nightly runs them all |

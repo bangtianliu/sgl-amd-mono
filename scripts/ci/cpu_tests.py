@@ -1,4 +1,4 @@
-"""The AMD PR test's first stage: every test under ``test/unit`` on a CPU runner.
+"""unit-tests on a CPU runner: every test under ``test/unit``, on every push.
 
     python scripts/ci/cpu_tests.py --pr pr --base base --out cpu-tests
 
@@ -102,7 +102,7 @@ def main():
     sglang = os.environ.get("SGLANG_SHA", "?")
 
     lines = [
-        "## static-checks (unit + sglang contract)",
+        "## unit-tests (CPU)",
         "",
         f"`test/unit` on CPU against SGLang `{sglang}`: "
         f"{pr['passed']} passed, {pr['failed']} failed, {pr['skipped']} skipped "

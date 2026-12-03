@@ -1,15 +1,17 @@
-"""Judge the AMD PR test or nightly and write its report: the PR review guideline's
-checks (rules, scope, accuracy, kernel microbenchmark, E2E performance, tests, doc).
+"""Judge the checks of an AMD PR test or nightly job, and write the run's report:
+one table a job, one row a check (``models.CHECKS``).
 
     python scripts/ci/report.py --scope scope.json --results results/ --out report.md
-    python scripts/ci/report.py --results results/ --model deepseek_v41   # one model
+    python scripts/ci/report.py --results results/ --model deepseek_v41   # one job
     python scripts/ci/report.py --nightly --results results/ --out report.md
 
-Exits 1 when a check fails. A check that could not run here (no checkpoint on the
-CI nodes, a gated dataset) is a warning: its numbers come from the author, as the
+run_model.py calls the ``*_result`` functions as each check ends and keeps their
+verdict in ``result.json["checks"]``; the report prints those rows. Exits 1 when a
+check fails. A check that could not run here (no checkpoint on the CI nodes, a
+gated dataset) is a warning: its numbers come from the author, as the PR review
 guideline asks until the CI covers them.
 
-Accuracy compares the monokernels on and off, on the same build and server
+server-accuracy compares the monokernels on and off, on the same build and server
 recipe. GSM8K gates: an exact one-sided McNemar test on the questions the two runs
 answer differently fails a significant loss with the monokernels on. The other
 benchmarks only warn.
@@ -25,36 +27,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from models import (  # noqa: E402
     ALPHA,
     BASELINE_MARGIN,
+    CHECKS,
     EVALS,
     EXTRA_EVALS,
-    GAIN_TYPES,
     MODELS,
     PERF_LOSS,
-    PR_EVALS,
-    PR_STAGES,
-    weekly_eval,
+    evals_for,
 )
 
 PASS, WARN, FAIL = "pass", "warn", "fail"
-# a check or stage an earlier stage's failure stopped: no verdict of its own
+# a check an earlier check's failure stopped (the PR test), or a job that never
+# started: no verdict of its own
 NOT_RUN = "not_run"
 # shown for the reviewer, no verdict: the measured speed gain of a [Perf] PR
 INFO = "info"
-# a stage with nothing to run for this model (no serving tests, no checkpoint here)
+# a check with nothing to run for this model (no server tests, no kernel tests)
 SKIP = "skip"
-
-
-def tests_tier(r):
-    """Why a tests-tier job measures no accuracy or speed."""
-    if r.get("mode") == "nightly":
-        return (
-            "nightly tests tier: the PR test measures this model on every change "
-            "to it, the weekly run on main"
-        )
-    return (
-        "tests tier (only its tests changed): the served kernels are the base branch's"
-    )
-
 
 ICON = {
     PASS: "✅ pass",
@@ -71,13 +59,6 @@ def worst(*states):
     return FAIL if FAIL in states else WARN if WARN in states else PASS
 
 
-def stopped(r, stage):
-    """Why ``stage`` of a PR test's model job did not run (an earlier stage
-    failed), or None."""
-    st = r.get("stages", {}).get(stage, {})
-    return st.get("why") if st.get("state") == NOT_RUN else None
-
-
 def mcnemar(off, on):
     """(lost, gained, p): questions right off and wrong on, the reverse, and the
     exact one-sided p-value of losing at least ``lost`` of the ``lost + gained``
@@ -90,70 +71,25 @@ def mcnemar(off, on):
     return lost, gained, p
 
 
-def scope_check(key, r):
+def accuracy_result(key, r):
+    """server-accuracy: each benchmark's on score against the off score (or, in
+    the nightly, the model's fixed ``baseline``)."""
     m = MODELS.get(key, {})
-    if r.get("skipped", {}).get("serving"):
-        return WARN, f"serving not run: {r['skipped']['serving']}"
-    if str(r.get("server_check", "")).startswith("fail"):
-        return FAIL, f"monokernel server: {r['server_check'][len('fail: ') :]}"
-    if r.get("stages", {}).get("server-check", {}).get("state") == FAIL:
-        if not r.get("routing", {}).get("on"):
-            return FAIL, f"server-check: {r['stages']['server-check']['why']}"
-    if r.get("perf", {}).get("on", {}).get("error"):
-        return FAIL, f"monokernel server: {r['perf']['on']['error']}"
-    if r.get("tier") == "tests":
-        # no speed-test server; the serving tests check which steps run the kernels
-        return PASS, f"TP{m.get('tp')} on {r.get('node', '?')}; {tests_tier(r)}"
-    routes = r.get("routing", {}).get("on", [])
-    if not routes:
-        return (
-            FAIL,
-            "the monokernel server logged no routing: every step ran SGLang's own path",
-        )
-    return PASS, f"TP{m.get('tp')} on {r.get('node', '?')}; " + "; ".join(
-        f"`{x}`" for x in routes
-    )
-
-
-def accuracy_check(key, r):
-    if why := stopped(r, "accuracy-and-perf"):
-        return NOT_RUN, f"not run: {why}"
-    m = MODELS.get(key, {})
-    names = m.get("evals", [])
-    if r.get("mode", "pr") == "pr":
-        wanted = PR_EVALS + (EXTRA_EVALS if r.get("extra") else [])
-        names = [e for e in wanted if e in names]
-    elif r.get("mode") == "nightly":
-        names = [e for e in names if not weekly_eval(m, e)]
-    if not names:
-        return WARN, "no accuracy benchmarks for this model in CI yet"
-    if r.get("skipped", {}).get("serving"):
-        return WARN, "not run (no server here): author-provided results needed"
-    if r.get("tier") == "tests":
-        return PASS, "%s, so no accuracy benchmark" % tests_tier(r)
-    if r.get("tier") == "smoke":
-        if not m.get("e2e_tests"):
-            return (
-                WARN,
-                "smoke tier (shared code, or code in many models, changed): no accuracy check for this model",
-            )
-        return (
-            PASS,
-            "smoke tier (shared code, or code in many models, changed): the serving tests' GSM8K and KL bounds (Tests)",
-        )
+    pr = r.get("mode", "pr") == "pr"
     acc = r.get("accuracy", {})
     states, parts = [], []
-    for name in names:
+    for name in evals_for(m, r.get("mode", "pr"), r.get("extra")):
         on = acc.get("on", {}).get(name, {})
         off = acc.get("off", {}).get(name, {})
         spec = EVALS[name]
+        # in a PR run, the run-ci-extra benchmarks gate like GSM8K
+        gate = spec.get("gate") or (pr and name in EXTRA_EVALS)
         if "skipped" in on:
             states.append(WARN)
             parts.append(f"{name}: not run ({on['skipped']})")
             continue
         if "score" not in on:
-            pr_gate = r.get("mode", "pr") == "pr" and name in EXTRA_EVALS
-            states.append(FAIL if spec.get("gate") or pr_gate else WARN)
+            states.append(FAIL if gate else WARN)
             parts.append(f"{name}: monokernels on: {on.get('error', 'no result')}")
             continue
         # the nightly runs no off side: the model's fixed baseline, if it has one
@@ -181,8 +117,6 @@ def accuracy_check(key, r):
                 f" (off: the monokernel-off reference of"
                 f" {off.get('measured', 'an earlier weekly run')})"
             )
-        # in a PR run, the run-ci-extra benchmarks gate like GSM8K
-        gate = spec.get("gate") or (r.get("mode", "pr") == "pr" and name in EXTRA_EVALS)
         if gate:
             lost, gained, p = mcnemar(
                 off.get("per_question", {}), on.get("per_question", {})
@@ -203,36 +137,23 @@ def accuracy_check(key, r):
     return worst(*states), " · ".join(parts)
 
 
-def perf_check(key, r, needs_gain):
-    """PR mode: base side (the PR's merge-base) → PR, both monokernels on, with
-    the loss gate.
-    Nightly: monokernels off → on, for the record. Only median TPOT gates: a loss
+def speed_result(key, r):
+    """server-speed: (state, text, the table's rows). The PR test: base side (the
+    PR's merge-base) → PR, both monokernels on, with the loss gate. Nightly and
+    weekly: monokernels off → on, for the record. Only median TPOT gates: a loss
     over PERF_LOSS at a covered concurrency (``gate_concurrency``) fails a PR, at
-    the others it warns. The [Perf]/[Feat] gain is judged across all the PR's
-    models (``best_gain``), not per model. Output throughput is shown, and a loss
-    over PERF_LOSS at a covered concurrency warns. The other serving metrics
-    swing too much with the monokernels to judge on."""
-    if why := stopped(r, "accuracy-and-perf"):
-        return NOT_RUN, f"not run: {why}", []
+    the others it warns. Output throughput is shown, and a loss over PERF_LOSS at
+    a covered concurrency warns. The other serving metrics swing too much with
+    the monokernels to judge on."""
     m = MODELS.get(key, {})
     nightly = r.get("mode") in ("nightly", "weekly")
-    if not m.get("concurrency"):
-        return WARN, "no speed test for this model in CI yet", []
-    if r.get("skipped", {}).get("serving"):
-        return (
-            WARN,
-            "not run (no server here): author-provided InferenceX results needed",
-            [],
-        )
-    if r.get("tier") == "tests":
-        return PASS, "%s, so no speed test" % tests_tier(r), []
     perf = r.get("perf", {})
     base, new = perf.get("off" if nightly else "base", {}), perf.get("on", {})
     if "error" in new:
         return FAIL, f"monokernels on: {new['error']}", []
     # rows: (conc, base TPOT, new TPOT, TPOT gain, base tok/s, new tok/s, note)
-    rows, states, gate_gains = [], [], []
-    for c in m["gate_concurrency" if r.get("tier") == "smoke" else "concurrency"]:
+    rows, states = [], []
+    for c in m["gate_concurrency" if r.get("gate_speed") else "concurrency"]:
         p, b = new.get(str(c), {}), base.get(str(c), {})
         bt, pt = b.get("output_throughput"), p.get("output_throughput")
         if not p.get("median_tpot_ms"):
@@ -262,14 +183,12 @@ def perf_check(key, r, needs_gain):
                 "" if covered and not nightly else " (warning)"
             )
         if c in m["gate_concurrency"]:
-            gate_gains.append(gain)
             if bt and pt and pt / bt - 1 < -PERF_LOSS:
                 states.append(WARN)
                 note = "; ".join(
                     x for x in (note, f"throughput {pt / bt - 1:+.1%} (warning)") if x
                 )
         rows.append((c, b["median_tpot_ms"], p["median_tpot_ms"], gain, bt, pt, note))
-    best = max(gate_gains, default=None)
     summary = ", ".join(
         f"conc {c}: {b:.2f} → {p:.2f} ms ({1 + g:.2f}×)"
         for c, b, p, g, *_ in rows
@@ -280,8 +199,6 @@ def perf_check(key, r, needs_gain):
         sides = "off → on"
     else:
         rule = f"no loss over {PERF_LOSS:.0%} at conc {m['gate_concurrency']}"
-        if needs_gain and best is not None:
-            rule += f"; best gain {best:+.1%} (for reference)"
         sides = "base → PR"
     return (
         worst(PASS, *states),
@@ -374,128 +291,6 @@ def _names(ids, n=3):
     return ", ".join(short) + (f" and {len(ids) - n} more" if len(ids) > n else "")
 
 
-# a PR test's model job: which stage runs each of its test runs (no unit tests:
-# `common` and the CPU stage run them)
-PR_TEST_RUNS = {
-    "e2e": "e2e-tests",
-    "kernels": "kernel-tests",
-}
-# what each test run is, in the report: its name (the directory it runs) and what
-# it checks; the same three names in the PR test, the nightly and the weekly run
-RUN_LABEL = {
-    "unit": "`unit` (test/unit: logic, no GPU kernels)",
-    "kernels": "`kernels` (test/kernels: each launch against SGLang's ops)",
-    "e2e": "`e2e` (test/e2e: serving tests on the model's server)",
-}
-
-
-def tests_check(key, r):
-    m = MODELS.get(key, {})
-    t = r.get("tests", {})
-    serving = m.get("e2e_tests") and not r.get("skipped", {}).get("e2e")
-    if "stages" in r:
-        expected = (["e2e"] if serving else []) + (
-            ["kernels"] if m.get("kernel_tests") else []
-        )
-    else:
-        # the unit tests run once, in `common`
-        expected = (["unit", "kernels"] if key == "common" else []) + (
-            ["kernels"] if key != "common" and m.get("kernel_tests") else []
-        )
-        if serving:
-            expected.append("e2e")
-    states, parts = [], []
-    for name in expected:
-        c = t.get(name)
-        if c is None and (why := stopped(r, PR_TEST_RUNS.get(name, ""))):
-            states.append(NOT_RUN)
-            parts.append(f"{RUN_LABEL.get(name, name)}: not run ({why})")
-            continue
-        if c is None:
-            states.append(FAIL)
-            parts.append(f"{name}: did not run")
-            continue
-        s = f"{RUN_LABEL.get(name, name)}: {c['passed']} passed"
-        new, why = compare_base(r, name, c) if c["failed"] else (None, None)
-        if new == []:
-            # every failure also fails on the base branch, with the same message: the
-            # PR's tests pass
-            states.append(WARN)
-            s += (
-                f", {c['failed']} failed, all also on the base branch"
-                f" (not this PR's): {_names(c['failed_ids'])}"
-            )
-        elif c["failed"]:
-            states.append(FAIL)
-            s += f", **{c['failed']} failed**" + (
-                " (timed out)" if c.get("timeout") else ""
-            )
-            if new is not None:
-                s += f" ({len(new)} new: {_names(new)})"
-            elif why:
-                s += f" (not compared with the base branch: {why})"
-        else:
-            states.append(PASS)
-        if c["skipped"]:
-            s += f", {c['skipped']} skipped"
-        parts.append(s)
-    if r.get("skipped", {}).get("e2e"):
-        states.append(WARN)
-        parts.append(f"e2e not run: {r['skipped']['e2e']}")
-    if states and all(s == NOT_RUN for s in states):
-        # an earlier stage (server-check) stopped every run: no verdict here
-        return NOT_RUN, " · ".join(parts)
-    return worst(*states), " · ".join(parts)
-
-
-def micro_check(key, r):
-    m = MODELS.get(key, {})
-    if not m.get("microbench"):
-        return WARN, "no kernel-only timing script for this model in CI yet"
-    if why := stopped(r, "kernel-tests"):
-        return NOT_RUN, f"not run: {why}"
-    mb = r.get("microbench", {})
-    pr = mb.get("pr", [])
-    if not pr:
-        return FAIL, "did not run"
-    bad = [x["cmd"] for x in pr if x["rc"]]
-    if bad:
-        return FAIL, f"failed: `{bad[0]}`"
-    if r.get("mode") in ("nightly", "weekly"):
-        sides = "main"
-    else:
-        sides = (
-            "base and PR"
-            if mb.get("base")
-            else "PR (tests tier)"
-            if r.get("tier") == "tests"
-            else "PR (no base package)"
-        )
-    return PASS, f"{len(pr)} script(s) on {sides}; output below"
-
-
-def pinned_check(r):
-    """Nightly and weekly: the sgl-amd-mono the SGLang image pins, on that image."""
-    p = r.get("pinned", {})
-    if "skipped" in p:
-        return WARN, p["skipped"]
-    if not p:
-        return FAIL, "did not run"
-    parts = [
-        f"`{p.get('commit') or '?'}`",
-        # the contract test runs in `common`, the served steps in each model's job
-        f"contract test {p['contract']}"
-        if "contract" in p
-        else "contract test in `common`",
-    ]
-    if "serve" in p:
-        parts.append(f"served steps {p['serve']}")
-    bad = str(p.get("contract", "")).startswith("fail") or str(
-        p.get("serve", "")
-    ).startswith("fail")
-    return (FAIL if bad else PASS), " · ".join(parts)
-
-
 def _test_file(test_id):
     """test.e2e.test_x_server.TestY::test_z -> test_x_server.py"""
     parts = test_id.split("::")[0].split(".")
@@ -504,124 +299,82 @@ def _test_file(test_id):
     return parts[-1] + ".py"
 
 
-def stage_tests(r, stage):
-    """What a stage of a model's job ran, for its row: the test files and how many
-    of their tests passed, the timing scripts, the benchmarks."""
-    t, out = r.get("tests", {}), []
-    for name, st in PR_TEST_RUNS.items():
-        c = t.get(name)
-        if st == stage and c:
-            files = sorted({_test_file(i) for i in c.get("ran", [])})
-            out.append(
-                f"{RUN_LABEL.get(name, name)}: {c['passed']}/{c['passed'] + c['failed']} passed"
-                + (f" ({', '.join(files)})" if files else "")
-            )
-    if stage == "server-check" and r.get("server_check"):
-        out.insert(0, f"server: {r['server_check']}")
-    if stage == "kernel-tests" and r.get("microbench", {}).get("pr"):
-        out.append(f"{len(r['microbench']['pr'])} timing script(s)")
-    if stage == "accuracy-and-perf":
-        acc = r.get("accuracy", {}).get("on", {})
-        perf = r.get("perf", {}).get("on", {})
-        if acc:
-            out.append("on: " + ", ".join(sorted(acc)))
-        if perf:
-            done = sorted((c for c in perf if c.isdigit()), key=int)
-            if done:
-                out.append("speed at conc " + ", ".join(done))
-    return "; ".join(out) or "–"
-
-
-def stage_table(r, checks):
-    """A PR test model job's stages: state, what ran, time. accuracy-and-perf runs
-    to the end and has no state of its own: its checks' worst."""
-    by_name = {n: s for n, s, _ in checks}
-    rows, states = [], []
-    for stage, _ in PR_STAGES[2:]:
-        st = r["stages"].get(stage)
-        if st is None:  # the tests tier stops before accuracy-and-perf
-            continue
-        state = st["state"]
-        if state == "done":
-            state = worst(
-                *(by_name.get(n, PASS) for n in ("Accuracy", "E2E performance"))
-            )
-        # (a skipped stage is no verdict; its check rows warn when it matters)
-        states.append(state)
-        why = st.get("why", "")
-        secs = st.get("seconds")
-        ran = stage_tests(r, stage)
-        rows.append(
-            f"| {ICON[state]} | `{stage}` | {ran}"
-            + (
-                f" — {why}"
-                if state in (FAIL, WARN, NOT_RUN, SKIP) and why and why not in ran
-                else ""
-            )
-            + f" | {f'{secs // 60} min' if secs is not None else '–'} |"
+def tests_result(r, name):
+    """The verdict of a check that is one pytest run (unit-tests, kernel-tests,
+    server-tests): ``result["tests"][name]``, its failures held against the base
+    branch's where the job ran them (unit-tests in a PR's `common`)."""
+    c = r.get("tests", {}).get(name)
+    if c is None:
+        return FAIL, "did not run: none of its test files is in the checkout"
+    s = f"{c['passed']} passed"
+    new, why = compare_base(r, name, c) if c["failed"] else (None, None)
+    if new == []:
+        # every failure also fails on the base branch, with the same message: the
+        # PR's tests pass
+        state = WARN
+        s += (
+            f", {c['failed']} failed, all also on the base branch"
+            f" (not this PR's): {_names(c['failed_ids'])}"
         )
-    return rows, states
-
-
-def fast_fail(r):
-    """The line that says which stage stopped a model's job, on which error, and
-    what it kept from running; None when no stage failed."""
-    stages = r.get("stages", {})
-    failed = [n for n, st in stages.items() if st.get("state") == FAIL]
-    if not failed:
-        return None
-    skipped = [n for n, st in stages.items() if st.get("state") == NOT_RUN]
-    head = f"❌ **FAST FAIL at `{failed[0]}`**: {stages[failed[0]].get('why', '?')}"
-    if not skipped:
-        return head
-    return (
-        head
-        + "\n\nNot run because of it: "
-        + ", ".join(f"`{n}`" for n in skipped)
-        + "."
-    )
-
-
-def model_section(key, r, needs_gain):
-    if r.get("not_run"):
-        # an earlier stage (static-checks, common-runtime) failed: no job started
-        return NOT_RUN, "\n".join(
-            [
-                f"### {MODELS.get(key, {}).get('name', key)} (`{key}`)",
-                "",
-                f"⏭️ Not run: {r['not_run']}.",
-            ]
+    elif c["failed"]:
+        state = FAIL
+        s += f", **{c['failed']} failed**" + (
+            " (timed out)" if c.get("timeout") else ""
         )
-    checks = [("Scope", *scope_check(key, r))] if key != "common" else []
-    if key != "common":
-        checks += [
-            ("Accuracy", *accuracy_check(key, r)),
-            ("Kernel microbenchmark", *micro_check(key, r)),
-        ]
-        state, text, rows = perf_check(key, r, needs_gain)
-        checks.append(("E2E performance", state, text))
+        if new is not None:
+            s += f" ({len(new)} new: {_names(new)})"
+        elif why:
+            s += f" (not compared with the base branch: {why})"
+        for i in (new or c.get("failed_ids") or [])[:1]:
+            s += f"; first: `{i}`: {(c.get('failed_msgs') or {}).get(i, '')[:300]}"
+    elif not c["passed"] and c.get("rc") == 5:
+        # every file was there, and the selection ran nothing: a renamed test
+        state, s = FAIL, "no test selected"
     else:
-        rows = []
-    checks.append(("Tests", *tests_check(key, r)))
-    if r.get("mode") in ("nightly", "weekly"):
-        checks.append(("Pinned sgl-amd-mono on this SGLang", *pinned_check(r)))
+        state = PASS
+    if c["skipped"]:
+        s += f", {c['skipped']} skipped"
+    files = sorted({_test_file(i) for i in c.get("ran", [])})
+    return state, s + (f" ({', '.join(files)})" if files else "")
+
+
+def job_section(key, r, why=""):
+    """A job's part of the report: (state, text). One table, one row for each check
+    the job was given (``result.json["checks"]``), in the order they ran. ``why``:
+    why the PR runs the model, and what its check list leaves out (scope.py)."""
+    title = f"### {r.get('name') or MODELS.get(key, {}).get('name', key)} (`{key}`)"
+    if r.get("not_run"):
+        # an earlier job (the CPU unit-tests, `common`) failed: this one never started
+        return NOT_RUN, f"{title}\n\n⏭️ Not run: {r['not_run']}."
+    checks = r.get("checks", {})
+    about = [f"Node `{r.get('node', '?')}`", f"SGLang `{r.get('sglang', '?')}`"]
+    if r.get("baseline"):
+        about.insert(1, f"speed baseline: {r['baseline']}")
+    lines = [title, ""]
+    if why:
+        lines += [f"Runs because {why}.", ""]
+    elif r.get("mode") == "nightly" and "server-startup" in checks:
+        left_out = [c for c in ("server-speed", "server-accuracy") if c not in checks]
+        if left_out:
+            lines += [
+                f"No {' or '.join(left_out)}: the PR test measures every change to "
+                "the model, and the weekly run measures main.",
+                "",
+            ]
+    if "node" in r:
+        lines += [" · ".join(about), ""]
+    states = [c["state"] for c in checks.values()]
     if r.get("error"):
-        checks.append(("Run", FAIL, f"`{r['error']}`"))
-    for name, err in r.get("step_errors", {}).items():
-        checks.append((f"Step `{name}`", FAIL, f"`{err}`"))
-    lines = [
-        f"### {r.get('name', key)} (`{key}`)",
-        "",
-        f"Node `{r.get('node', '?')}` · baseline: {r.get('baseline', 'n/a')} · SGLang `{r.get('sglang', '?')}`",
-        "",
-    ]
-    stage_rows, stage_states = stage_table(r, checks) if r.get("stages") else ([], [])
-    if ff := fast_fail(r):
-        lines += [ff, ""]
-    if stage_rows:
-        lines += ["| | Stage | Ran | Time |", "|---|---|---|---|", *stage_rows, ""]
-    lines += ["| | Check | Result |", "|---|---|---|"]
-    lines += [f"| {ICON[s]} | {n} | {t} |" for n, s, t in checks]
+        states.append(FAIL)
+        lines += [f"❌ {r['error']}", ""]
+    if checks:
+        lines += ["| | Check | Result | Time |", "|---|---|---|---|"]
+    for name, c in checks.items():
+        secs = c.get("seconds")
+        lines.append(
+            f"| {ICON[c['state']]} | `{name}` | {_cell(c.get('detail', ''))} "
+            f"| {f'{max(1, round(secs / 60))} min' if secs is not None else '–'} |"
+        )
     if r.get("mode") == "weekly":
         off = r.get("accuracy", {}).get("off", {})
         floors = {
@@ -635,13 +388,14 @@ def model_section(key, r, needs_gain):
                 f"Suggested `baseline` for `{key}` in `models.py` (off score less the margin): "
                 f"`{json.dumps(floors)}`",
             ]
+    rows = speed_result(key, r)[2] if r.get("perf", {}).get("on") else []
     if rows:
         left, right = (
             ("off", "on") if r.get("mode") in ("nightly", "weekly") else ("base", "PR")
         )
         lines += [
             "",
-            "<details><summary>E2E performance (InferenceX fixed length: 8k/1k, range ratio 0.8)</summary>",
+            "<details><summary>server-speed (InferenceX fixed length: 8k/1k, range ratio 0.8)</summary>",
             "",
             f"| conc | {left} TPOT p50 (ms) | {right} TPOT p50 (ms) | speedup | {left} tok/s | {right} tok/s | |",
             "|---|---|---|---|---|---|---|",
@@ -653,19 +407,25 @@ def model_section(key, r, needs_gain):
                 f"| {c} | {fmt(b)} | {fmt(p)} | {sp} | {fmt(bt)} | {fmt(pt)} | {note} |"
             )
         lines.append("\n</details>")
-    for side in ("base", "pr"):
-        for x in r.get("microbench", {}).get(side, []):
+    main = r.get("mode") in ("nightly", "weekly")
+    for side, label in (("base", "base"), ("pr", "main" if main else "PR")):
+        for x in r.get("kernel_speed", {}).get(side, []):
             tail = "\n".join(x["tail"].splitlines()[-25:])
             lines += [
                 "",
-                f"<details><summary>Kernel microbenchmark, {side}: <code>{x['cmd']}</code> (exit {x['rc']})</summary>",
+                f"<details><summary>kernel-speed, {label}: <code>{x['cmd']}</code> (exit {x['rc']})</summary>",
                 "",
                 "```",
                 tail,
                 "```",
                 "</details>",
             ]
-    return worst(*(s for _, s, _ in checks), *stage_states), "\n".join(lines)
+    return worst(*states), "\n".join(lines)
+
+
+def _cell(text):
+    """``text`` as one cell of a markdown table."""
+    return " ".join(str(text).split()).replace("|", "\\|")
 
 
 def best_gain(key, r):
@@ -683,18 +443,25 @@ def best_gain(key, r):
     return max(gains, default=None)
 
 
-# Set by --not-run: why the jobs without a result never started (an earlier stage
-# of the PR test failed)
+# Set by --not-run: why the jobs without a result never started (an earlier job of
+# the PR test failed)
 NOT_RUN_WHY = ""
 
 
 def load(results: Path, key):
     p = results / key / "result.json"
-    if p.exists():
-        return json.loads(p.read_text())
-    if NOT_RUN_WHY:
-        return {"model": key, "not_run": NOT_RUN_WHY}
-    return {"model": key, "error": "no result.json: the job did not finish"}
+    if not p.exists():
+        if NOT_RUN_WHY:
+            return {"model": key, "not_run": NOT_RUN_WHY}
+        return {"model": key, "error": "no result.json: the job did not finish"}
+    r = json.loads(p.read_text())
+    if not (r.get("finished") or r.get("error")):
+        r["error"] = (
+            "the job ended before its checks finished (its time limit, or the cluster)"
+        )
+    # a row for every check of the job, and no other
+    assert set(r.get("checks", {})) <= set(CHECKS), sorted(r["checks"])
+    return r
 
 
 def main():
@@ -713,18 +480,17 @@ def main():
         help="nightly: the models the run started, comma-separated (one without a result fails)",
     )
     ap.add_argument("--model", help="judge one model only (its job's status)")
-    ap.add_argument("--title-type", default="")
     ap.add_argument("--run-url", default="")
     ap.add_argument("--out")
     ap.add_argument(
         "--not-run",
         default="",
-        help="PR test: why the jobs without a result never started (an earlier stage failed)",
+        help="PR test: why the jobs without a result never started (an earlier job failed)",
     )
     ap.add_argument(
-        "--static-checks",
+        "--cpu",
         default="",
-        help="PR test: the static-checks job's result (success, failure, ...)",
+        help="PR test: the result of the `wait for unit-tests (CPU)` job (success, failure, ...)",
     )
     args = ap.parse_args()
     global NOT_RUN_WHY
@@ -732,9 +498,7 @@ def main():
     results = Path(args.results)
 
     if args.model:
-        state, text = model_section(
-            args.model, load(results, args.model), args.title_type in GAIN_TYPES
-        )
+        state, text = job_section(args.model, load(results, args.model))
         print(text)
         sys.exit(1 if state == FAIL else 0)
 
@@ -748,7 +512,7 @@ def main():
         keys = sorted(found | {k for k in args.expect.split(",") if k})
         states, sections = [], []
         for key in keys:
-            s, text = model_section(key, load(results, key), False)
+            s, text = job_section(key, load(results, key))
             states.append(s)
             sections.append(text)
         overall = worst(*states)
@@ -756,40 +520,34 @@ def main():
             MARKER,
             f"## {args.title}: {ICON[overall]}",
             "",
-            f"Models: {', '.join(f'`{k}`' for k in keys)} · monokernels on vs off{run}",
+            f"Models: {', '.join(f'`{k}`' for k in keys)}{run}",
         ]
     else:
         scope = json.loads(Path(args.scope).read_text())
         needs_gain = scope["needs_gain"]
         rules = scope["rules"]
-        states, sections, fast_fails = [], [], []
+        states, sections, rule_rows = [], [], []
         for key in sorted(scope["models"]):
             r = load(results, key)
-            s, text = model_section(key, r, needs_gain)
+            s, text = job_section(key, r, scope["models"][key]["why"])
             states.append(s)
-            stages = r.get("stages", {})
-            failed = [n for n, st in stages.items() if st.get("state") == FAIL]
-            if failed:
-                fast_fails.append((key, failed[0], stages[failed[0]].get("why", "?")))
-            why = scope["models"][key]
-            sections.append(
-                text.replace(
-                    "\n\n", f"\n\nRuns because {why['why']} ({why['tier']} tier). ", 1
-                )
-            )
-        rule_rows = [
-            (f"FAST FAIL: `{k}` at `{stage}`", FAIL, why[:300])
-            for k, stage, why in fast_fails
-        ]
-        if args.static_checks:
-            ok = args.static_checks == "success"
+            sections.append(text)
+            # the check that stopped the job, up here too
+            for name, c in r.get("checks", {}).items():
+                if c["state"] == FAIL:
+                    rule_rows.append(
+                        (f"`test ({key})`: `{name}`", FAIL, c.get("detail", "")[:300])
+                    )
+                    break
+        if args.cpu:
+            ok = args.cpu == "success"
             rule_rows.append(
                 (
-                    "static-checks (CPU: test/unit, the SGLang contract)",
+                    "`unit-tests (CPU)`",
                     PASS if ok else FAIL,
                     "passed"
                     if ok
-                    else f"{args.static_checks}: see the `static-checks` job's summary in the run",
+                    else f"{args.cpu}: see the `unit-tests (CPU)` job's summary",
                 )
             )
         rule_rows += [
@@ -831,23 +589,13 @@ def main():
             "",
             f"Models: {', '.join(f'`{k}`' for k in sorted(scope['models']))} · {gain_note}{run}",
             "",
-            "| | Check | Result |",
+            "| | | Result |",
             "|---|---|---|",
         ]
-        head += [f"| {ICON[s]} | {n} | {t} |" for n, s, t in rule_rows]
-        head += [
-            "",
-            "<details><summary>Stages: each starts only once the one before it passed</summary>",
-            "",
-            "| Stage | Runs |",
-            "|---|---|",
-            *(f"| `{n}` | {what} |" for n, what in PR_STAGES),
-            "",
-            "</details>",
-        ]
+        head += [f"| {ICON[s]} | {n} | {_cell(t)} |" for n, s, t in rule_rows]
     report = "\n".join(head) + "\n\n" + "\n\n".join(sections) + "\n"
     if args.out:
-        Path(args.out).write_text(report)
+        Path(args.out).write_text(report, encoding="utf-8")
     print(report)
     sys.exit(1 if overall == FAIL else 0)
 

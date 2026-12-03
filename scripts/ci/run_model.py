@@ -1,52 +1,36 @@
-"""One model's AMD PR test or nightly, inside the SGLang ROCm container on a whole
-CI node.
+"""One job of the AMD PR test, nightly or weekly run: one model's checks, inside
+the SGLang ROCm container on a whole CI node.
 
     python3 scripts/ci/run_model.py --mode pr --model deepseek_v41 \\
+        --checks server-startup,server-tests,kernel-tests,kernel-speed \\
         --pr /ci/pr --base /ci/base --out /ci/out --cache /cache
+
+``--checks`` lists the job's checks (``models.CHECKS``; scope.py or
+``models.py nightly|weekly`` writes the list, scripts/ci/README.md has the table).
+They run in the order of ``models.CHECKS``, each the method of its name here. The
+PR test stops at its first failed check (the ones after it are not run); the
+nightly and weekly run them all. ``result.json`` (rewritten after each check) has
+``checks``: {check: {state, detail, seconds}}, which report.py prints, and
+``logs/`` each check's logs under its name.
 
 Each checkout is installed in turn over the image's sgl-amd-mono (editable), and
 every server takes the PR's recipe (``test/e2e``), so the sides of a comparison
 differ only in the package or in ``--enable-amd-monokernel``. Sides:
 
 * ``base``: the PR's merge-base with its base branch, monokernels on (PR mode):
-  the timing scripts and the speed test;
-* ``on``: the PR, monokernels on: the speed test and the accuracy benchmarks;
-* ``off``: the PR, monokernels off (SGLang's own path): the accuracy benchmarks.
-  It does not depend on the package, so the weekly run's result for the recipe
-  is kept as the monokernel-off reference (``monokernel_off_ref``) and reused
-  until the next weekly run.
+  kernel-speed and server-speed;
+* ``on``: the PR (main in the nightly and weekly), monokernels on: server-speed
+  and server-accuracy;
+* ``off``: the same build, monokernels off (SGLang's own path): server-accuracy,
+  and server-speed in the weekly run. It does not depend on the package, so the
+  weekly run's result for the recipe is kept as the monokernel-off reference
+  (``monokernel_off_ref``) and reused until the next weekly run.
 
-PR mode runs a model's stages in order (``models.PR_STAGES``; the unit tests run
-once, in ``common`` and on CPU, not here): server-check (the PR's server with the
-monokernels on, its routing lines and a few requests), e2e-tests (the model's
-serving tests, stopping at the first failure), kernel-tests (its kernel tests and
-timing scripts), then
-accuracy-and-perf (the base side's timing scripts and speed test, then on and
-off, GSM8K only; each speed test after an untimed pass of the same load). The first stage that fails stops the rest. A model whose
-``models.py`` entry merged before its package has no base package; its off side
-runs the speed test as its base. (A model new in the PR is not run at all:
-``models.py`` comes from the base branch.) The smoke tier (a model that runs only
-because shared code, or code in many models, changed) runs no accuracy benchmark,
-whose bound its serving tests hold, and times only the gate concurrencies. The
-tests tier (only the model's tests changed) stops after kernel-tests. A PR's kernel
-tests run with MONO_CI_QUICK_KERNELS=1, at the widths each test picks as
-representative; the nightly and weekly run every width. ``common`` runs the base
-branch's unit tests (kept per merge-base and image, so run once), then the PR's
-unit tests and the common kernel tests.
-
-Nightly mode (``--pr`` and ``--base`` both main): the model's kernel tests and
-timing scripts and its serving tests (the unit tests and the pinned commit's
-contract test run once, in ``common``), then the on side with the model's
-benchmarks but the weekly ones, and the speed test. It runs no off
-side: the report holds the on scores to the model's fixed ``baseline`` and shows
-the monokernel-off reference. A model the PR test runs is in the nightly at the
-tests tier (``models.nightly_tier``): its tests at the PR test's kernel widths
-and its serving tests, no benchmark or speed test. Weekly mode: on and off, every benchmark and the
-speed test on both sides; its off results become the monokernel-off reference
-until the next weekly run.
-
-Outside the PR stages, every step runs whatever an earlier one did; ``result.json``
-(rewritten after each step) and ``logs/`` hold the outcome. ``report.py`` judges it.
+A model whose ``models.py`` entry merged before its package has no base package;
+its off side is its server-speed base. (A model new in the PR is not run at all:
+``models.py`` comes from the base branch.) Kernel tests run with
+MONO_CI_QUICK_KERNELS=1, at the widths each test picks as representative, except
+in the weekly run, which sweeps every width.
 """
 
 import argparse
@@ -67,19 +51,28 @@ import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from models import (  # noqa: E402
+    CHECKS,
     COMMON_KERNEL_TESTS,
     EVALS,
-    EXTRA_EVALS,
+    GATE_SPEED,
     GPU,
     ISL,
     MODELS,
     OSL,
     PR_COMMON_KERNEL_DESELECT,
-    PR_EVALS,
-    PR_STAGES,
     PROMPTS_PER_SLOT,
     RANGE_RATIO,
-    weekly_eval,
+    evals_for,
+)
+from report import (  # noqa: E402
+    FAIL,
+    NOT_RUN,
+    PASS,
+    SKIP,
+    WARN,
+    accuracy_result,
+    speed_result,
+    tests_result,
 )
 
 PORT = 31000
@@ -88,9 +81,10 @@ SGL_EVAL = "sgl-eval==0.1.3"
 # Trial runs of the CI itself: fewer examples a benchmark, other concurrencies.
 NUM_EXAMPLES = os.environ.get("MONO_CI_NUM_EXAMPLES")
 # The sgl-amd-mono SGLang's ROCm image installs (docker/rocm.Dockerfile: the
-# commit SGLang pins), and the requests the nightly sends a server on it.
+# commit SGLang pins).
 PINNED_SRC = "/sgl-workspace/sgl-amd-mono"
-PINNED_REQUESTS = 8
+# The requests server-startup sends.
+STARTUP_REQUESTS = 8
 CONCURRENCY = os.environ.get("MONO_CI_CONCURRENCY")
 
 
@@ -133,18 +127,26 @@ class Run:
         self.logs.mkdir(parents=True, exist_ok=True)
         self.key = args.model
         self.m = MODELS.get(args.model, {})
+        wanted = [c for c in args.checks.split(",") if c]
+        names = {"server-speed" if c == GATE_SPEED else c for c in wanted}
+        # in the order of models.CHECKS, whatever the order they were given in
+        self.checks = [c for c in CHECKS if c in names]
         self.result = {
             "model": args.model,
             "mode": args.mode,
-            "tier": args.tier,
+            "checks": {
+                c: {"state": NOT_RUN, "detail": "the job ended before it"}
+                for c in self.checks
+            },
+            # server-speed at the model's gate concurrencies only
+            "gate_speed": GATE_SPEED in wanted,
             "name": self.m.get("name", "common"),
             "image": os.environ.get("CI_IMAGE", ""),
             "node": os.uname().nodename,
             "pr_sha": os.environ.get("CI_PR_SHA", ""),
             "base_sha": os.environ.get("CI_BASE_SHA", ""),
-            "skipped": {},
             "tests": {},
-            "microbench": {},
+            "kernel_speed": {},
             "perf": {},
             "accuracy": {},
             "routing": {},
@@ -229,12 +231,13 @@ class Run:
         """Run ``files`` of the checkout ``src`` (default: the PR), only the tests
         ``select`` (pytest -k) picks if given, stopping at the first failure if
         ``first_failure`` (pytest -x), and record the counts, which tests ran and
-        which failed, as ``result[into][name]``."""
+        which failed, as ``result[into][name]``. ``name`` is the check's."""
         src = src or self.args.pr
         files = [f for f in files if (Path(src) / f).exists()]
         if not files:
             return
-        log = name if into == "tests" else f"{into.split('_')[0]}-{name}"  # base-unit
+        # base-unit-tests for the base branch's run
+        log = name if into == "tests" else f"{into.split('_')[0]}-{name}"
         xml = self.logs / f"{log}.xml"
         k = f"-k {shlex.quote(select)} " if select else ""
         x = "-x " if first_failure else ""
@@ -305,11 +308,14 @@ class Run:
         return None
 
     def serve(self, side, mono=True):
+        """Start the model's server, its output in logs/<side>.log (``side``: the
+        check, and for a check with several servers its side: server-speed-on).
+        (process, model path, args); the process is None when it did not start."""
         model, env, args = self.recipe()
         args = [*args, "--host", "127.0.0.1", "--port", str(PORT)]
         if mono:
             args.append("--enable-amd-monokernel")
-        log = open(self.logs / f"server-{side}.log", "w")
+        log = open(self.logs / f"{side}.log", "w")
         cmd = [
             sys.executable,
             "-m",
@@ -364,15 +370,15 @@ class Run:
 
     def routing(self, side):
         """The startup lines that say which steps the launches serve."""
-        text = (self.logs / f"server-{side}.log").read_text(errors="replace")
+        text = (self.logs / f"{side}.log").read_text(errors="replace")
         lines = sorted(set(re.findall(r"monokernel \S+ on \S+ runs [^\n]*", text)))
         self.result["routing"][side] = lines
         self.save()
 
     def perf(self, side, model):
         res = self.result["perf"].setdefault(side, {})
-        smoke = self.args.tier == "smoke"
-        levels = self.m["gate_concurrency" if smoke else "concurrency"]
+        gate = self.result["gate_speed"]
+        levels = self.m["gate_concurrency" if gate else "concurrency"]
         if CONCURRENCY:
             levels = [int(c) for c in CONCURRENCY.split(",")]
         for c in levels:
@@ -488,12 +494,13 @@ class Run:
             self.log(f"{side} {name}: {res[name]}")
             self.save()
 
-    def microbench(self, side, src):
+    def timing(self, side, src):
+        """The model's kernel timing scripts on the checkout ``src``."""
         for i, cmd in enumerate(self.m.get("microbench", [])):
-            name = f"microbench-{side}-{i}"
+            name = f"kernel-speed-{side}-{i}"
             rc = self.sh(cmd, name, cwd=src, timeout=3600)
             tail = (self.logs / f"{name}.log").read_text(errors="replace")[-4000:]
-            self.result["microbench"].setdefault(side, []).append(
+            self.result["kernel_speed"].setdefault(side, []).append(
                 {"cmd": cmd, "rc": rc, "tail": tail}
             )
             self.save()
@@ -559,17 +566,19 @@ class Run:
             for p in [rel, *rel.parents][:-1]:  # the file and its new dirs, not "."
                 os.chown(top / p, owner.st_uid, owner.st_gid)
 
-    def side(self, side, mono, perf=True, evals=(), fresh=False):
-        """One server: its routing lines, the speed test and the benchmarks. The
-        off side reuses the monokernel-off reference unless ``fresh``, and (in the
-        weekly run) makes what it measures the new reference."""
+    def side(self, check, side, mono, perf=False, evals=(), fresh=False):
+        """One server of ``check``: its routing lines, then the speed test
+        (``perf``: server-speed) or the benchmarks (``evals``: server-accuracy).
+        The off side reuses the monokernel-off reference unless ``fresh``, and (in
+        the weekly run) makes what it measures the new reference."""
         if side == "off" and not fresh:
             found = self.read_monokernel_off_ref(evals)
             evals = [e for e in evals if e not in found]
         if not (perf or evals):
             self.save()
             return
-        p, model, args = self.serve(side, mono)
+        tag = f"{check}-{side}"
+        p, model, args = self.serve(tag, mono)
         if p is None:
             if perf:
                 self.result["perf"][side] = {"error": "server did not start"}
@@ -580,7 +589,7 @@ class Run:
             self.save()
             return
         try:
-            self.routing(side)
+            self.routing(tag)
             if perf:
                 self.perf(side, model)
             if evals:
@@ -623,239 +632,218 @@ class Run:
             capture_output=True,
             text=True,
         ).stdout.strip()
+        # why the model's server cannot run here, or None
         why = self.model_ready() if self.key != "common" else None
-        if a.mode in ("nightly", "weekly"):
-            # first the sgl-amd-mono the image pins: what a user of this SGLang runs;
-            # its contract test once, in `common`, its server in each model's job
-            self.step(
-                "pinned",
-                self.pinned,
-                contract=self.key == "common",
-                serve=self.key != "common" and not why,
-            )
-        if a.mode == "pr":
+        if a.mode != "weekly":
+            # the weekly run sweeps every width
             os.environ["MONO_CI_QUICK_KERNELS"] = "1"
-        if self.key == "common":
-            if a.mode == "pr":
-                self.step("base-tests", self.base_tests)
-            self.install(a.pr)
-            self.pytest("unit", ["test/unit"], 1800)
-            self.pytest(
-                "kernels",
-                COMMON_KERNEL_TESTS,
-                3600,
-                # a PR leaves the TP4 fault sweep to the nightly
-                select=PR_COMMON_KERNEL_DESELECT if a.mode == "pr" else "",
-            )
-            return
-        if why:
-            self.result["skipped"]["serving"] = why
-            self.skip_e2e(why)
-        if a.mode in ("nightly", "weekly"):
-            if a.tier == "tests":
-                # the weekly run sweeps every width
-                os.environ["MONO_CI_QUICK_KERNELS"] = "1"
-            self.install(a.pr)
-            # the PR test's stage functions, run to the end: no stage stops another
-            self.step("kernel-tests", self.kernel_tests, why)
-            if not why and a.tier == "tests":
-                self.step("e2e-tests", self.e2e_tests, why)
-            elif not why:
-                evals = [
-                    e
-                    for e in self.m.get("evals", [])
-                    if a.mode == "weekly" or not weekly_eval(self.m, e)
-                ]
-                self.step("on", self.side, "on", True, evals=evals)
-                if a.mode == "weekly":
-                    # the reference the nightly and the PR test read until next week
-                    self.step("off", self.side, "off", False, evals=evals, fresh=True)
-                else:
-                    self.step("off", self.read_monokernel_off_ref, evals, perf=True)
-                self.step("e2e-tests", self.e2e_tests, why)
-            return
-        self.pr_stages(why)
-
-    # -- the PR test's stages (models.PR_STAGES) -----------------------------
-
-    def pr_stages(self, why):
-        """A model's stages of the PR test, in order. The first that fails stops
-        the rest (the report lists them as not run): a PR whose server does not
-        start fails in minutes, before its kernel tests and the base side run. The
-        tests tier (only the model's tests changed) has no accuracy-and-perf stage.
-        ``why``: why the model's server cannot run here, or None."""
-        stages = [
-            ("server-check", self.server_check),
-            ("e2e-tests", self.e2e_tests),
-            ("kernel-tests", self.kernel_tests),
-        ]
-        if self.args.tier != "tests":
-            stages.append(("accuracy-and-perf", self.accuracy_and_perf))
-        assert [n for n, _ in stages] == [n for n, _ in PR_STAGES[2 : 2 + len(stages)]]
-        res = self.result["stages"] = {}
+        res = self.result["checks"]
         failed = None
-        for name, fn in stages:
+        for name in self.checks:
             if failed:
-                res[name] = {"state": "not_run", "why": f"{failed} failed"}
+                res[name] = {"state": NOT_RUN, "detail": f"`{failed}` failed"}
                 continue
             t0 = time.time()
             try:
-                state, detail = fn(why)
+                state, detail = getattr(self, name.replace("-", "_"))(why)
             except Exception as e:  # an install that failed, a step that raised
-                state, detail = "fail", f"{type(e).__name__}: {e}"
-                self.result.setdefault("step_errors", {})[name] = detail
+                state, detail = FAIL, f"`{type(e).__name__}: {e}`"
             res[name] = {
                 "state": state,
-                "why": detail,
+                "detail": detail,
                 "seconds": round(time.time() - t0),
             }
-            self.log(f"stage {name}: {state}: {detail}")
+            self.log(f"check {name}: {state}: {detail}")
             self.save()
-            if state == "fail":
+            # A PR test stops at its first failed check: a PR whose server does not
+            # start fails in minutes, not after its kernel tests and the base side.
+            # The nightly and weekly run every check.
+            if state == FAIL and a.mode == "pr":
                 failed = name
         self.save()
 
-    def _tests_state(self, *names):
-        """("fail", why) when one of the ``names`` test runs failed, else ("pass", counts)."""
-        runs = [
-            (n, self.result["tests"][n]) for n in names if n in self.result["tests"]
-        ]
-        bad = [
-            f"{n}: {c['failed']} failed"
-            + (" (timed out)" if c.get("timeout") else "")
-            + "".join(
-                f"; first: `{i}`: {(c.get('failed_msgs') or {}).get(i, '')[:300]}"
-                for i in (c.get("failed_ids") or [])[:1]
-            )
-            for n, c in runs
-            if c["failed"]
-        ]
-        if bad:
-            return "fail", "; ".join(bad)
-        # every file was there, and the selection ran nothing: a renamed test
-        empty = [n for n, c in runs if not c["passed"] and c.get("rc") == 5]
-        if empty:
-            return "fail", f"{', '.join(empty)}: no test selected"
-        return "pass", "; ".join(
-            f"{n}: {c['passed']} passed" for n, c in runs
-        ) or "no tests"
+    # -- the checks (models.CHECKS): each returns (state, detail) ---------------
 
-    def server_check(self, why):
-        """The PR's server with the monokernels on: its routing lines, a few requests."""
-        self.install(self.args.pr)
-        if why:
-            return "skip", f"no server here: {why}"
-        verdict = self.result["server_check"] = self.smoke("on")
-        self.save()
-        return ("fail" if verdict.startswith("fail") else "pass"), f"server {verdict}"
-
-    def e2e_tests(self, why):
-        """The model's serving tests in one run. The PR test's stops at the first
-        failure: a PR that breaks one is red without the GSM8K and fault tests after
-        it, which take up to two hours. The nightly and weekly run them all."""
-        if why:
-            return "skip", f"no server here: {why}"
-        if not self.m.get("e2e_tests"):
-            return "skip", "no serving tests for this model"
-        self.pytest(
-            "e2e",
-            self.m["e2e_tests"],
-            6 * 3600,
-            first_failure=self.args.mode == "pr",
-        )
-        return self._tests_state("e2e")
-
-    def kernel_tests(self, why):
-        self.install(self.args.pr)
-        self.pytest("kernels", self.m.get("kernel_tests", []), 2 * 3600)
-        self.microbench("pr", self.args.pr)
-        bad = [x["cmd"] for x in self.result["microbench"].get("pr", []) if x["rc"]]
-        state, detail = self._tests_state("kernels")
-        if bad:
-            detail = f"timing script failed: {bad[0]}" + (
-                f"; {detail}" if state == "fail" else ""
-            )
-            return "fail", detail
-        if "kernels" not in self.result["tests"] and not self.m.get("microbench"):
-            return "skip", "no kernel tests or timing scripts for this model"
-        return state, detail
-
-    def accuracy_and_perf(self, why):
-        """The base branch's timing scripts and speed test, then the PR's on side
-        (speed test, GSM8K; GPQA with run-ci-extra) and its off side (the
-        monokernel-off reference, or run here). The report judges them."""
-        a = self.args
-        base_has_pkg = all(
-            (Path(a.base) / "sgl_amd_mono" / p).is_dir() for p in self.m["packages"]
-        )
-        self.result["baseline"] = (
-            "base branch, monokernels on"
-            if base_has_pkg
-            else "monokernels off (new model)"
-        )
-        # CI_EXTRA: the run-ci-extra label
-        self.result["extra"] = bool(os.environ.get("CI_EXTRA"))
-        wanted = PR_EVALS + (EXTRA_EVALS if self.result["extra"] else [])
-        evals = [e for e in wanted if e in self.m.get("evals", [])]
-        if a.tier != "full":
-            evals = []
-        if base_has_pkg:
-            self.step("base", self.base_side, serve=not why)
-        if not why:
-            self.install(a.pr)
-            self.step("on", self.side, "on", True, evals=evals)
-            # a new model's speed baseline is SGLang's own path
-            self.step(
-                "off", self.side, "off", False, perf=not base_has_pkg, evals=evals
-            )
-            if not base_has_pkg and "off" in self.result["perf"]:
-                self.result["perf"]["base"] = self.result["perf"].pop("off")
-        if why:
-            return "skip", f"no server here: {why}"
-        return "done", "judged by the report"
-
-    def pinned(self, contract, serve):
-        """The nightly's first step: the image's own sgl-amd-mono, the commit this
-        SGLang pins, before main replaces it. SGLang can add a field to an op that
-        the pinned commit does not set; the contract test (every SGLang name the
-        package reads; with ``contract``, in `common`) and a served step with the
-        monokernels on (with ``serve``, in a model's job) catch it the day the image
-        changes."""
+    def pinned(self):
+        """The image's own sgl-amd-mono, the commit this SGLang pins, before main
+        replaces it: (its checkout, its commit), or (None, why it is not there).
+        SGLang can add a field to an op that the pinned commit does not set; the
+        two pinned checks catch it the day the image changes."""
         src = Path(PINNED_SRC)
-        res = self.result["pinned"] = {}
         if not (src / "sgl_amd_mono").is_dir():
-            res["skipped"] = f"no sgl-amd-mono in the image ({src})"
-            self.save()
-            return
-        res["commit"] = subprocess.run(
+            return None, f"no sgl-amd-mono in the image ({src})"
+        os.environ["SGLANG_AMD_MONO_CACHE_DIR"] = "/tmp/sgl-amd-mono-cache-pinned"
+        commit = subprocess.run(
             ["git", "-C", str(src), "log", "-1", "--format=%h %cs %s"],
             capture_output=True,
             text=True,
         ).stdout.strip()
-        os.environ["SGLANG_AMD_MONO_CACHE_DIR"] = "/tmp/sgl-amd-mono-cache-pinned"
-        if contract:
-            xml = self.logs / "pinned-contract.xml"
-            rc = self.sh(
-                f"python3 -m pytest -v -rA --junitxml={xml} test/unit/test_contract.py",
-                "pinned-contract",
-                cwd=str(src),
-                timeout=1800,
+        return src, commit or "?"
+
+    def pinned_contract_test(self, why):
+        """The pinned commit's contract test: every SGLang name the package reads."""
+        src, commit = self.pinned()
+        if src is None:
+            return WARN, commit
+        xml = self.logs / "pinned-contract-test.xml"
+        rc = self.sh(
+            f"python3 -m pytest -v -rA --junitxml={xml} test/unit/test_contract.py",
+            "pinned-contract-test",
+            cwd=str(src),
+            timeout=1800,
+        )
+        if rc:
+            return FAIL, f"`{commit}`: test/unit/test_contract.py failed (exit {rc})"
+        return PASS, f"`{commit}`: test/unit/test_contract.py passed"
+
+    def pinned_server_startup(self, why):
+        """The model's server on the pinned commit, monokernels on."""
+        src, commit = self.pinned()
+        if src is None:
+            return WARN, commit
+        if why:
+            return WARN, f"not run: {why}"
+        if not all((src / "sgl_amd_mono" / p).is_dir() for p in self.m["packages"]):
+            return SKIP, f"`{commit}` predates this model"
+        state, text = self.startup("pinned-server-startup")
+        return state, f"`{commit}`: {text}"
+
+    def unit_tests(self, why):
+        """Every test under test/unit (`common`). A PR test runs the base branch's
+        first, and a failure the base has too, the same way, is not the PR's."""
+        if self.args.mode == "pr":
+            self.base_tests()
+        self.install(self.args.pr)
+        self.pytest("unit-tests", ["test/unit"], 1800)
+        return tests_result(self.result, "unit-tests")
+
+    def server_startup(self, why):
+        """The PR's (or main's) server with the monokernels on."""
+        self.install(self.args.pr)
+        if why:
+            return WARN, f"not run: {why}"
+        state, text = self.startup("server-startup")
+        return state, f"TP{self.m.get('tp')} on {self.result['node']}: {text}"
+
+    def server_tests(self, why):
+        """The model's server tests in one run. The PR test's stops at the first
+        failure: a PR that breaks one is red without the GSM8K and fault tests after
+        it, which take up to two hours. The nightly and weekly run them all."""
+        if not self.m.get("e2e_tests"):
+            return SKIP, "no server tests for this model"
+        if why:
+            return WARN, f"not run: {why}"
+        self.install(self.args.pr)
+        self.pytest(
+            "server-tests",
+            self.m["e2e_tests"],
+            6 * 3600,
+            first_failure=self.args.mode == "pr",
+        )
+        return tests_result(self.result, "server-tests")
+
+    def kernel_tests(self, why):
+        """The model's kernel tests; in `common`, the common ones."""
+        self.install(self.args.pr)
+        if self.key == "common":
+            # a PR leaves the TP4 fault sweep to the nightly
+            select = PR_COMMON_KERNEL_DESELECT if self.args.mode == "pr" else ""
+            self.pytest("kernel-tests", COMMON_KERNEL_TESTS, 3600, select=select)
+        elif not self.m.get("kernel_tests"):
+            return SKIP, "no kernel tests for this model"
+        else:
+            self.pytest("kernel-tests", self.m["kernel_tests"], 2 * 3600)
+        return tests_result(self.result, "kernel-tests")
+
+    def base_has_package(self):
+        """Whether the base branch has the model's packages (not a new model)."""
+        return all(
+            (Path(self.args.base) / "sgl_amd_mono" / p).is_dir()
+            for p in self.m["packages"]
+        )
+
+    def kernel_speed(self, why):
+        """The model's kernel timing scripts: shown in the report, not judged. A PR
+        whose job also measures server-speed (its code changed) times the base
+        branch too."""
+        a = self.args
+        if not self.m.get("microbench"):
+            return WARN, "no kernel timing script for this model in CI yet"
+        self.install(a.pr)
+        self.timing("pr", a.pr)
+        sides = "the PR" if a.mode == "pr" else "main"
+        if a.mode == "pr" and "server-speed" in self.checks and self.base_has_package():
+            self.install(a.base)
+            self.timing("base", a.base)
+            sides = "the base branch and the PR"
+        bad = [x["cmd"] for x in self.result["kernel_speed"]["pr"] if x["rc"]]
+        if bad:
+            return FAIL, f"failed: `{bad[0]}`"
+        return PASS, f"{len(self.m['microbench'])} script(s) on {sides}; output below"
+
+    def server_speed(self, why):
+        """The speed test (each after an untimed pass of the same load). A PR: the
+        base branch, then the PR, monokernels on. The nightly: main against the
+        monokernel-off reference; the weekly run measures that reference."""
+        a = self.args
+        if not self.m.get("concurrency"):
+            return WARN, "no speed test for this model in CI yet"
+        if why:
+            return WARN, f"not run ({why}): author-provided InferenceX results needed"
+        if a.mode == "pr":
+            base = self.base_has_package()
+            self.result["baseline"] = (
+                "base branch, monokernels on" if base else "monokernels off (new model)"
             )
-            res["contract"] = "pass" if rc == 0 else f"fail (exit {rc})"
-        if serve and not all(
-            (src / "sgl_amd_mono" / p).is_dir() for p in self.m["packages"]
-        ):
-            res["serve"] = "skipped: the pinned commit predates this model"
-            serve = False
-        if serve:
-            res["serve"] = self.smoke("pinned")
-        self.save()
+            if base:
+                self.install(a.base)
+                self.side("server-speed", "base", True, perf=True)
+            self.install(a.pr)
+            if not base:
+                # a new model's speed baseline is SGLang's own path
+                self.side("server-speed", "off", False, perf=True)
+                self.result["perf"]["base"] = self.result["perf"].pop("off")
+            self.side("server-speed", "on", True, perf=True)
+        else:
+            self.install(a.pr)
+            self.side("server-speed", "on", True, perf=True)
+            if a.mode == "weekly":
+                # the reference the nightly and the PR test read until next week
+                self.side("server-speed", "off", False, perf=True, fresh=True)
+            else:
+                self.read_monokernel_off_ref([], perf=True)
+        state, text, _ = speed_result(self.key, self.result)
+        return state, text
+
+    def server_accuracy(self, why):
+        """The model's benchmarks (``models.evals_for``) with the monokernels on,
+        against off: the monokernel-off reference, which the weekly run measures and
+        a PR test runs itself for a benchmark the reference lacks."""
+        a = self.args
+        # CI_EXTRA: the run-ci-extra label
+        self.result["extra"] = bool(os.environ.get("CI_EXTRA"))
+        evals = evals_for(self.m, a.mode, self.result["extra"])
+        if not evals:
+            return WARN, "no accuracy benchmarks for this model in CI yet"
+        if why:
+            return WARN, f"not run ({why}): author-provided results needed"
+        self.install(a.pr)
+        self.side("server-accuracy", "on", True, evals=evals)
+        if a.mode == "nightly":
+            self.read_monokernel_off_ref(evals)
+        else:
+            self.side(
+                "server-accuracy", "off", False, evals=evals, fresh=a.mode == "weekly"
+            )
+        return accuracy_result(self.key, self.result)
+
+    # -- what the checks share ------------------------------------------------
 
     def startup_error(self, side):
         """The line of the server's log that says why it stopped: the last
         exception or error line, else its last line."""
         try:
-            lines = (self.logs / f"server-{side}.log").read_text(errors="replace")
+            lines = (self.logs / f"{side}.log").read_text(errors="replace")
         except OSError:
             return "no server log"
         lines = [x.strip() for x in lines.splitlines() if x.strip()]
@@ -864,19 +852,20 @@ class Run:
                 return x[-300:]
         return lines[-1][-300:] if lines else "empty server log"
 
-    def smoke(self, side):
-        """A server with the monokernels on (the installed package): its routing
-        lines and ``PINNED_REQUESTS`` short requests. "pass (...)" or "fail: why"."""
+    def startup(self, side):
+        """A server with the monokernels on (the installed package): it starts, logs
+        its routing lines and answers ``STARTUP_REQUESTS`` short requests.
+        (PASS or FAIL, what it found)."""
         p, model, _ = self.serve(side, mono=True)
         if p is None:
             why = getattr(self, "start_failure", "")
-            if why.startswith("not ready"):
-                return f"fail: the server did not start: {why}"
-            return f"fail: the server did not start: {self.startup_error(side)}"
+            if not why.startswith("not ready"):
+                why = self.startup_error(side)
+            return FAIL, f"the server did not start: {why}"
         try:
             self.routing(side)
             bad = []
-            for i in range(PINNED_REQUESTS):
+            for i in range(STARTUP_REQUESTS):
                 try:
                     r = requests.post(
                         f"http://127.0.0.1:{PORT}/generate",
@@ -894,19 +883,18 @@ class Run:
                 except requests.RequestException as e:
                     bad.append(f"request {i}: {type(e).__name__}")
             if bad:
-                return "fail: " + "; ".join(bad[:3])
-            if not self.result["routing"].get(side):
-                return "fail: no monokernel routing logged"
-            return f"pass ({PINNED_REQUESTS} requests)"
+                return FAIL, "; ".join(bad[:3])
+            routes = self.result["routing"].get(side)
+            if not routes:
+                return (
+                    FAIL,
+                    "no monokernel routing logged: every step ran SGLang's own path",
+                )
+            return PASS, f"{STARTUP_REQUESTS} requests answered; " + "; ".join(
+                f"`{x}`" for x in routes
+            )
         finally:
             self.stop(p)
-
-    def base_side(self, serve):
-        """The base branch: its timing scripts and, with ``serve``, its speed test."""
-        self.install(self.args.base)
-        self.microbench("base", self.args.base)
-        if serve:
-            self.side("base", True)
 
     def base_tests_key(self):
         """The base unit run's name in the cache: its merge-base and image. Every
@@ -938,44 +926,33 @@ class Run:
                     kept = json.loads((d / key).read_text())
                 except (OSError, ValueError):
                     continue
-                self.result.setdefault("base_tests", {})["unit"] = {**kept, "kept": key}
+                self.result.setdefault("base_tests", {})["unit-tests"] = {
+                    **kept,
+                    "kept": key,
+                }
                 self.log(f"the base branch's unit tests: kept in {d / key}")
                 self.save()
                 return
         try:
             self.install(self.args.base)
             self.pytest(
-                "unit", ["test/unit"], 1800, src=self.args.base, into="base_tests"
+                "unit-tests", ["test/unit"], 1800, src=self.args.base, into="base_tests"
             )
         except (RuntimeError, ET.ParseError) as e:
             why = str(e)
             if isinstance(e, ET.ParseError):
                 why = f"the base branch's junit XML does not parse ({e})"
-            self.result.setdefault("base_tests", {})["unit"] = {"error": why}
+            self.result.setdefault("base_tests", {})["unit-tests"] = {"error": why}
             self.log(f"{why}: the unit tests are not compared with the base branch")
             self.save()
             return
-        c = self.result.get("base_tests", {}).get("unit")
+        c = self.result.get("base_tests", {}).get("unit-tests")
         if key and c and c.get("rc") in (0, 1) and "failed_ids" in c:
             stage = self.out / "base_tests"
             stage.mkdir(exist_ok=True)
             tmp = stage / f".{key}.tmp"
             tmp.write_text(json.dumps(c, indent=2))
             tmp.replace(stage / key)
-
-    def step(self, name, fn, *args, **kwargs):
-        """Run one step; an exception is recorded (the report fails on it) and the
-        steps after it still run."""
-        try:
-            fn(*args, **kwargs)
-        except Exception as e:
-            self.result.setdefault("step_errors", {})[name] = f"{type(e).__name__}: {e}"
-            self.log(f"step {name} failed: {self.result['step_errors'][name]}")
-            self.save()
-
-    def skip_e2e(self, why):
-        if self.m.get("e2e_tests"):
-            self.result["skipped"]["e2e"] = why
 
 
 def main():
@@ -989,7 +966,12 @@ def main():
         required=True,
         help="persistent: pip, datasets, the monokernel-off reference",
     )
-    ap.add_argument("--tier", choices=("full", "smoke", "tests"), default="full")
+    ap.add_argument(
+        "--checks",
+        default="",
+        help=f"the job's checks, comma-separated: {', '.join(CHECKS)}; "
+        f"{GATE_SPEED} for server-speed at the gate concurrencies only",
+    )
     ap.add_argument("--mode", choices=("pr", "nightly", "weekly"), default="pr")
     ap.add_argument(
         "--base-tests-only",
@@ -999,6 +981,11 @@ def main():
     args = ap.parse_args()
     if args.model != "common" and args.model not in MODELS:
         sys.exit(f"unknown model {args.model}")
+    unknown = set(args.checks.split(",")) - {*CHECKS, GATE_SPEED, ""}
+    if unknown:
+        sys.exit(f"unknown checks {sorted(unknown)}; known: {', '.join(CHECKS)}")
+    if not (args.checks or args.base_tests_only):
+        sys.exit("--checks: the job's checks (see scripts/ci/README.md)")
     run = Run(args)
     if args.base_tests_only:
         run.trust_checkouts()

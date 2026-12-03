@@ -115,9 +115,9 @@ def gpu_jobs(repo, run_id):
 
 
 def model_of(job):
-    """``test (qwen38_flash_next, full)`` -> ``qwen38_flash_next``; the name otherwise."""
+    """``test (qwen38_flash_next)`` -> ``qwen38_flash_next``; the name otherwise."""
     name = job["name"]
-    return name[name.find("(") + 1 :].split(",")[0].strip() if "(" in name else name
+    return name[name.find("(") + 1 :].rstrip(")").strip() if "(" in name else name
 
 
 def describe(jobs, ahead, models=""):

@@ -1,8 +1,8 @@
 name: CPU Tests
 
-# The first stage of the AMD PR test: every test under test/unit (the SGLang
-# contract, each model's spec logic, the copied-code digests, layouts) on a
-# GitHub-hosted CPU runner. It runs on every push to a PR, with no label, and
+# unit-tests on a GitHub-hosted CPU runner: every test under test/unit (the SGLang
+# contract, each model's spec logic, the copied-code digests, layouts), and the
+# tests of the CI's own scripts. It runs on every push to a PR, with no label, and
 # pr-test-amd.yml waits for its verdict on the PR's head before any GPU job starts.
 # A test that fails on the PR's merge-base too, the same way, is the base branch's
 # and does not fail it (scripts/ci/cpu_tests.py). See scripts/ci/README.md.
@@ -20,8 +20,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  static-checks:
-    name: static-checks (unit + sglang contract)
+  unit-tests:
+    name: unit-tests (CPU)
     runs-on: ubuntu-latest
     # two runs of test/unit (cpu_tests.py gives each 30 min) after the install
     timeout-minutes: 90
@@ -37,7 +37,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: harness
-          sparse-checkout: scripts/ci
+          sparse-checkout: |
+            scripts/ci
+            .github/workflows
           persist-credentials: false
 
       - uses: actions/checkout@v4
@@ -57,7 +59,7 @@ jobs:
           git -C pr worktree add -q --detach ../base "$base"
           echo "base: $(git -C base log -1 --format='%h %s')"
 
-      # The SGLang the GPU stages test against: the commit inside the newest ROCm
+      # The SGLang the GPU jobs test against: the commit inside the newest ROCm
       # image, the one the PR test's plan picks (scripts/ci/image_sglang.py)
       - name: The SGLang commit of the newest ROCm image
         id: sglang
@@ -95,11 +97,15 @@ jobs:
         run: |
           python -m pip install -q uv
           uv pip install --system -q torch --index-url https://download.pytorch.org/whl/cpu
-          uv pip install --system -q pytest requests msgspec setuptools setuptools-rust setuptools-scm wheel "flydsl==0.4.2"
+          uv pip install --system -q pytest pyyaml requests msgspec setuptools setuptools-rust setuptools-scm wheel "flydsl==0.4.2"
           uv pip install --system -q --no-build-isolation --prerelease allow ./sglang/python
           uv pip uninstall --system flashinfer-python flashinfer-cubin flashinfer-jit-cache nvidia-cutlass-dsl || true
           uv pip list --system 2>/dev/null | grep -iE "^(torch|flydsl|sglang|sgl-kernel|triton|transformers) " || true
           echo "SGLANG_SHA=$(git -C sglang rev-parse --short=10 HEAD)" >> "$GITHUB_ENV"
+
+      # The CI's own logic, the GPU work mocked: which checks each job runs
+      - name: Test the CI scripts
+        run: python3 -m pytest -q -p no:cacheprovider harness/scripts/ci/test_ci.py
 
       - name: Run test/unit
         shell: bash

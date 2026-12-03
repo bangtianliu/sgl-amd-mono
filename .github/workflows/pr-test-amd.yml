@@ -4,9 +4,9 @@ name: PR Test (AMD)
 # finds a PR's runs by this title.
 run-name: "PR Test (AMD) #${{ github.event.pull_request.number || inputs.pr }}"
 
-# The PR test of the review guideline: per model the PR touches, its unit, kernel and
-# serving tests, accuracy (sgl-eval) and InferenceX fixed-length speed against the
-# base branch, and the kernel-only timing scripts, on dedicated MI355X nodes. A run
+# The PR test of the review guideline: one job a model the PR touches, each a list of
+# checks (scripts/ci/README.md has the table: which checks run when), on dedicated
+# MI355X nodes. A run
 # takes hours, so a maintainer starts it: add the `run-ci` label, or run this workflow
 # with a PR number. The label stays: every later push to the PR runs the test again,
 # until a maintainer removes it. `run-ci-extra` runs the same and adds GPQA, which
@@ -25,7 +25,7 @@ on:
         description: PR number
         required: true
       models:
-        description: "Models to run instead of the PR's scope, comma-separated (see scripts/ci/models.py; 'common' for the unit and common kernel tests)"
+        description: "Models to run instead of the PR's scope, with every check, comma-separated (see scripts/ci/models.py; 'common' for unit-tests and the common kernel-tests)"
         default: ""
       image:
         description: "SGLang ROCm image (default: the newest rocm/sgl-dev v*-rocm10-mi35x-YYYYMMDD)"
@@ -110,8 +110,9 @@ jobs:
       statuses: write
       actions: read
     outputs:
-      # the model jobs; `common` (common-runtime) is a job of its own, before them
+      # the model jobs: [{model, checks}]; `common` is a job of its own, before them
       matrix: ${{ steps.scope.outputs.matrix }}
+      common_checks: ${{ steps.scope.outputs.common_checks }}
       has_models: ${{ steps.scope.outputs.has_models }}
       title_type: ${{ steps.scope.outputs.title_type }}
       pr: ${{ steps.pr.outputs.pr }}
@@ -206,15 +207,14 @@ jobs:
             -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
             -f description="$(cut -c1-140 <<< "Running: $models")" > /dev/null
 
-  # The stages (scripts/ci/models.py, PR_STAGES): each starts only once the one before
-  # it passed, so a PR that breaks something fails in minutes instead of holding the
-  # two GPU runners for hours.
-  # 1. static-checks: every test under test/unit on a CPU runner. cpu-tests.yml runs
-  #    it on every push to the PR, with no label (a pull_request run: no secret, a
-  #    read-only token); this job waits for that run's verdict on the PR's head. The
-  #    PR's code does not run in this pull_request_target run, whose artifacts the
-  #    report trusts.
-  static-checks:
+  # Three steps, each starting only once the one before it passed, so a PR that
+  # breaks something fails in minutes instead of holding the two GPU runners for hours.
+  # 1. unit-tests on a CPU runner. cpu-tests.yml runs them on every push to the PR,
+  #    with no label (a pull_request run: no secret, a read-only token); this job
+  #    waits for that run's verdict on the PR's head. The PR's code does not run in
+  #    this pull_request_target run, whose artifacts the report trusts.
+  cpu:
+    name: wait for unit-tests (CPU)
     needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest
@@ -227,20 +227,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ needs.plan.outputs.pr_sha }}
-          CHECK: static-checks (unit + sglang contract)
+          CHECK: unit-tests (CPU)
+          # the job's name on a head pushed before the rename
+          OLD_CHECK: static-checks (unit + sglang contract)
         run: |
           # the newest run of the check on the head; none yet for 20 minutes means
           # GitHub holds it (a first-time contributor's run waits for approval) or
           # the head predates cpu-tests.yml
           for i in $(seq 1 105); do
             got="$(gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" \
-              --jq '[.check_runs[] | select(.name == env.CHECK)] | sort_by(.started_at) | last
+              --jq '[.check_runs[] | select(.name == env.CHECK or .name == env.OLD_CHECK)] | sort_by(.started_at) | last
                     | if . == null then "none -" else "\(.status) \(.conclusion // "-") \(.html_url)" end' \
               || echo "error -")"
             read -r status conclusion url <<< "$got"
             if [[ "$status" == completed ]]; then
               echo "CPU Tests on ${SHA:0:12}: $conclusion ($url)"
-              echo "static-checks: $conclusion, [CPU Tests run]($url)" >> "$GITHUB_STEP_SUMMARY"
+              echo "unit-tests (CPU): $conclusion, [CPU Tests run]($url)" >> "$GITHUB_STEP_SUMMARY"
               [[ "$conclusion" == success ]] && exit 0
               exit 1
             fi
@@ -253,15 +255,14 @@ jobs:
           echo "::error::CPU Tests on ${SHA:0:12} did not finish in time"
           exit 1
 
-  # 2. common-runtime: `common` (the unit tests on a GPU node, the common kernel
-  #    tests). A cluster job that never ran (Slurm, the node) is no verdict on the PR:
-  #    the job fails, and the model jobs still run.
+  # 2. `common`: unit-tests on a GPU node and the common kernel-tests. A cluster job
+  #    that never ran (Slurm, the node) is no verdict on the PR: the job fails, and
+  #    the model jobs still run.
   common:
-    needs: [plan, static-checks]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.static-checks.result == 'success' }}
-    # The name a model's job has: the mono dashboard and the CI monitor read
-    # `test (<model>, <tier>)`.
-    name: test (common, full)
+    needs: [plan, cpu]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.cpu.result == 'success' }}
+    # The name a model's job has: `test (<model>)`.
+    name: test (common)
     runs-on: [self-hosted, sgl-amd-mono-mi355x]
     timeout-minutes: 1200
     outputs:
@@ -288,7 +289,7 @@ jobs:
         continue-on-error: true
         env:
           CI_RESULTS: ${{ env.RESULTS }}/common
-        run: bash harness/scripts/ci/slurm_launch.sh common full
+        run: bash harness/scripts/ci/slurm_launch.sh common "${{ needs.plan.outputs.common_checks }}"
 
       - name: Tell a cluster failure from a test failure
         id: infra
@@ -319,7 +320,7 @@ jobs:
         run: |
           [[ "${{ steps.infra.outputs.infra }}" == true ]] && exit 1
           python3 harness/scripts/ci/report.py --results "$RESULTS" --model common \
-            --title-type "${{ needs.plan.outputs.title_type }}" | tee -a "$GITHUB_STEP_SUMMARY"
+            | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Cancel the cluster job
         if: cancelled()
@@ -329,8 +330,8 @@ jobs:
         if: always()
         run: rm -rf "$RESULTS/common"
 
-  # 3-6. Each model's job: server-check, e2e-tests, kernel-tests,
-  #    accuracy-and-perf, in order (run_model.py); the first that fails stops it.
+  # 3. Each model's job: its checks in order (run_model.py); the first that fails
+  #    stops it.
   test:
     needs: [plan, common]
     # Only once common passed (or never ran: a cluster failure), and only when the
@@ -339,7 +340,7 @@ jobs:
       !cancelled() && needs.plan.result == 'success'
       && (needs.common.result == 'success' || needs.common.outputs.infra == 'true')
       && needs.plan.outputs.has_models == 'true'
-    name: test (${{ matrix.model }}, ${{ matrix.tier }})
+    name: test (${{ matrix.model }})
     # Two runners on a cluster host that submits Slurm jobs (scripts/ci/runner.sh);
     # each job takes one of the two CI nodes.
     runs-on: [self-hosted, sgl-amd-mono-mi355x]
@@ -368,7 +369,7 @@ jobs:
       - name: Run on the CI node
         env:
           CI_RESULTS: ${{ env.RESULTS }}/${{ matrix.model }}
-        run: bash harness/scripts/ci/slurm_launch.sh "${{ matrix.model }}" "${{ matrix.tier }}"
+        run: bash harness/scripts/ci/slurm_launch.sh "${{ matrix.model }}" "${{ matrix.checks }}"
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -384,7 +385,7 @@ jobs:
         shell: bash
         run: |
           python3 harness/scripts/ci/report.py --results "$RESULTS" --model "${{ matrix.model }}" \
-            --title-type "${{ needs.plan.outputs.title_type }}" | tee -a "$GITHUB_STEP_SUMMARY"
+            | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Cancel the cluster job
         if: cancelled()
@@ -395,7 +396,7 @@ jobs:
         run: rm -rf "$RESULTS/${{ matrix.model }}"
 
   report:
-    needs: [plan, static-checks, common, test]
+    needs: [plan, cpu, common, test]
     # Not on a cancelled run: a newer run (a new label or push) has taken over the status.
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest
@@ -421,22 +422,22 @@ jobs:
           PR: ${{ needs.plan.outputs.pr }}
           SHA: ${{ needs.plan.outputs.pr_sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          STATIC: ${{ needs.static-checks.result }}
+          CPU: ${{ needs.cpu.result }}
           COMMON: ${{ needs.common.result }}
           COMMON_INFRA: ${{ needs.common.outputs.infra }}
         run: |
           mkdir -p results
           for d in artifacts/mono-ci-*; do [[ -d "$d" ]] && mv "$d" "results/${d#artifacts/mono-ci-}"; done
           rc=0
-          # the jobs an earlier stage's failure kept from starting
+          # the jobs an earlier job's failure kept from starting
           not_run=""
-          if [[ "$STATIC" != success ]]; then
-            not_run="static-checks did not pass"
+          if [[ "$CPU" != success ]]; then
+            not_run="unit-tests (CPU) did not pass"
           elif [[ "$COMMON" != success && "$COMMON_INFRA" != true ]]; then
-            not_run="common-runtime (common) did not pass"
+            not_run="test (common) did not pass"
           fi
           python3 harness/scripts/ci/report.py --scope artifacts/scope/scope.json --results results \
-            --run-url "$RUN_URL" --out report.md --static-checks "$STATIC" --not-run "$not_run" \
+            --run-url "$RUN_URL" --out report.md --cpu "$CPU" --not-run "$not_run" \
             > report.log 2>&1 || rc=$?
           # A crash of report.py itself must still end the pending status.
           if [[ ! -s report.md ]]; then

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Body of one slurm_launch.sh job: one model's PR test on a whole MI355X node.
+# Body of one slurm_launch.sh job: one model's checks on a whole MI355X node.
 #
 # Fetches the PR and base commits onto node-local scratch (the shared home is too
 # slow to hold checkouts), copies in the CI scripts the runner checked out from
@@ -7,7 +7,7 @@
 # the SGLang ROCm container and runs scripts/ci/run_model.py in it. The run's
 # out/ (result.json, logs) goes back to $CI_RUN_DIR/out.tgz on shared storage.
 #
-# Environment (exported by slurm_launch.sh): CI_MODEL CI_TIER CI_MODE CI_HARNESS CI_REPO
+# Environment (exported by slurm_launch.sh): CI_MODEL CI_CHECKS CI_MODE CI_HARNESS CI_REPO
 # CI_PR CI_PR_SHA CI_BASE_SHA CI_IMAGE CI_NODE_SCRATCH CI_MODEL_ROOT CI_RUN_DIR
 # CI_EXIT_FILE
 
@@ -38,7 +38,7 @@ MONOKERNEL_OFF_REF_MOUNT=ro
 # --base-tests-only step staged before any of the PR's code ran.
 BASE_TESTS_SHARED="${CI_SHARED_DIR:-$HOME/.sgl_amd_mono_ci}/base_tests"
 
-echo "[mono-ci-job] start on $(hostname) job=$JOB_ID model=$CI_MODEL tier=${CI_TIER:-full} image=$CI_IMAGE $(date -u +%FT%TZ)"
+echo "[mono-ci-job] start on $(hostname) job=$JOB_ID model=$CI_MODEL checks=${CI_CHECKS:-} image=$CI_IMAGE $(date -u +%FT%TZ)"
 
 finish() {
     local rc=$?
@@ -147,7 +147,7 @@ if [[ -s "$HF_TOKEN_FILE" ]]; then
 fi
 
 RUN_MODEL=(python3 /ci/harness/scripts/ci/run_model.py
-    --model "$CI_MODEL" --tier "${CI_TIER:-full}" --mode "${CI_MODE:-pr}" --pr /ci/pr --base /ci/base --out /ci/out --cache /cache)
+    --model "$CI_MODEL" --checks "${CI_CHECKS:?}" --mode "${CI_MODE:-pr}" --pr /ci/pr --base /ci/base --out /ci/out --cache /cache)
 
 if [[ "${CI_MODE:-pr}" == pr && "$CI_MODEL" == common ]]; then
     # The base branch's unit tests first, on their own, before any of the PR's

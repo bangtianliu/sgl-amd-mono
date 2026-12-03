@@ -1,16 +1,13 @@
 name: Nightly (AMD)
 
-# main on the newest SGLang ROCm image, each nightly model (`nightly` in
-# scripts/ci/models.py; the weekly run adds the `weekly` models): its tests,
-# accuracy benchmarks and speed test.
-# Sunday to Friday, a nightly model the PR test runs (every change to it is
-# measured there; all of them today) runs at the tests tier: its tests and serving
-# tests on the new image, no benchmark or speed test (models.py, nightly_tier). One
-# it does not run would run in full: monokernels on only, no `weekly` benchmarks
-# (AIME26 x4), the scores held to its fixed `baseline`.
-# Saturday's weekly run has every benchmark with the monokernels on and off; its
-# off results become the monokernel-off reference (monokernel_off_ref) the nightly
-# and the PR test read until the next one. See scripts/ci/README.md.
+# main on the newest SGLang ROCm image: `common` and one job a nightly model
+# (`nightly` in scripts/ci/models.py; the weekly run adds the `weekly` models), each
+# a list of checks (scripts/ci/README.md has the table: which checks run when).
+# Sunday to Friday the nightly runs no server-speed or server-accuracy: the PR test
+# measures every change to a model, so between PRs only the image changes, and the
+# tests catch that. Saturday's weekly run measures both, monokernels on and off, at
+# every kernel width; its off results become the monokernel-off reference
+# (monokernel_off_ref) the nightly and the PR test read until the next one.
 
 on:
   schedule:
@@ -20,17 +17,20 @@ on:
   workflow_dispatch:
     inputs:
       weekly:
-        description: "Weekly run: every benchmark, on and off; also rewrites the shared monokernel-off reference, so tick it on main only"
+        description: "Weekly run: server-speed and server-accuracy (every benchmark), on and off; also rewrites the shared monokernel-off reference, so tick it on main only"
         type: boolean
         default: false
       models:
-        description: "Models to run instead of the nightly set, comma-separated (see scripts/ci/models.py); list common for the unit tests and the pinned contract test"
+        description: "Models to run instead of the nightly set, comma-separated (see scripts/ci/models.py); list common for unit-tests and pinned-contract-test"
         default: ""
-      tier:
-        description: "Tier for the models in `models`: full (benchmarks too) or tests (tests only, as the nightly runs its models)"
-        type: choice
-        options: [full, tests]
-        default: full
+      speed:
+        description: "Add server-speed (main against the monokernel-off reference)"
+        type: boolean
+        default: false
+      accuracy:
+        description: "Add server-accuracy (the benchmarks but the weekly ones, monokernels on)"
+        type: boolean
+        default: false
       image:
         description: "SGLang ROCm image (default: the newest rocm/sgl-dev v*-rocm10-mi35x-YYYYMMDD)"
         default: ""
@@ -65,16 +65,14 @@ jobs:
         id: matrix
         env:
           MODELS: ${{ inputs.models }}
-          TIER: ${{ inputs.tier || 'full' }}
+          SPEED: ${{ inputs.speed && '--speed' || '' }}
+          ACCURACY: ${{ inputs.accuracy && '--accuracy' || '' }}
           WEEKLY: ${{ github.event.schedule == '17 5 * * 6' || inputs.weekly }}
         run: |
           mode=nightly; [[ "$WEEKLY" == true ]] && mode=weekly
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          if [[ -n "$MODELS" ]]; then
-            matrix="$(jq -cn --arg m "$MODELS" --arg t "$TIER" '$m | split(",") | map(gsub(" "; "")) | map(select(length > 0)) | map({model: ., tier: $t})')"
-          else
-            matrix="$(python3 scripts/ci/models.py "$mode")"
-          fi
+          # [{model, checks}]: the nightly's checks, or the weekly run's
+          matrix="$(python3 scripts/ci/models.py "$mode" --models "$MODELS" $SPEED $ACCURACY)"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "matrix: $matrix"
@@ -96,9 +94,9 @@ jobs:
 
   test:
     needs: plan
-    # `<mode> (<model>, <tier>)`, as the PR test's `test (<model>, <tier>)`;
+    # `nightly (<model>)` or `weekly (<model>)`, as the PR test's `test (<model>)`;
     # queue_status.py finds the scheduled nightly's jobs by the `nightly (` prefix.
-    name: ${{ needs.plan.outputs.mode }} (${{ matrix.model }}, ${{ matrix.tier }})
+    name: ${{ needs.plan.outputs.mode }} (${{ matrix.model }})
     runs-on: [self-hosted, sgl-amd-mono-mi355x]
     timeout-minutes: 1440
     strategy:
@@ -124,7 +122,7 @@ jobs:
       - name: Run on the CI node
         env:
           CI_RESULTS: ${{ env.RESULTS }}/${{ matrix.model }}
-        run: bash harness/scripts/ci/slurm_launch.sh "${{ matrix.model }}" "${{ matrix.tier }}"
+        run: bash harness/scripts/ci/slurm_launch.sh "${{ matrix.model }}" "${{ matrix.checks }}"
 
       - uses: actions/upload-artifact@v4
         if: always()

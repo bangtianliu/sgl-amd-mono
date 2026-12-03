@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run one model's PR test as a whole-node Slurm job on one of the CI's two nodes.
+# Run one model's checks as a whole-node Slurm job on one of the CI's two nodes.
 #
 # The GitHub runner lives on a cluster host that can submit Slurm jobs (a login node
 # or a runner VM) and does no GPU work. This
@@ -9,7 +9,8 @@
 # result.json, which report.py judges). The job fetches the commits under test
 # itself; from here it takes only this directory, the base branch's CI scripts.
 #
-# Usage: slurm_launch.sh MODEL [TIER]   (TIER: full, the default, smoke or tests)
+# Usage: slurm_launch.sh MODEL CHECKS   (CHECKS: the job's checks, comma-separated;
+#        see run_model.py --checks. Not needed with CI_STAGE_ONLY)
 #
 # Runner environment (its .env):
 #   SLURM_PARTITION, SLURM_ACCOUNT, SLURM_QOS
@@ -29,8 +30,12 @@
 
 set -euo pipefail
 
-MODEL="${1:?usage: slurm_launch.sh MODEL [TIER]}"
-TIER="${2:-full}"
+MODEL="${1:?usage: slurm_launch.sh MODEL CHECKS}"
+CHECKS="${2:-}"
+if [[ -z "$CHECKS" && -z "${CI_STAGE_ONLY:-}" ]]; then
+    echo "usage: slurm_launch.sh MODEL CHECKS" >&2
+    exit 2
+fi
 : "${SLURM_PARTITION:?set in the runner environment}"
 : "${SLURM_ACCOUNT:?set in the runner environment}"
 : "${SLURM_QOS:?set in the runner environment}"
@@ -60,7 +65,7 @@ mkdir -p "$RUN_DIR"
 cp -r "$SCRIPT_DIR" "$RUN_DIR/ci"
 
 # Read by slurm_job.sh; sbatch exports the submitting environment.
-export CI_MODE="${CI_MODE:-pr}" CI_MODEL="$MODEL" CI_TIER="$TIER" CI_HARNESS="$RUN_DIR/ci" CI_RUN_DIR="$RUN_DIR"
+export CI_MODE="${CI_MODE:-pr}" CI_MODEL="$MODEL" CI_CHECKS="$CHECKS" CI_HARNESS="$RUN_DIR/ci" CI_RUN_DIR="$RUN_DIR"
 export CI_REPO="${CI_REPO:-${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-sgl-project/sgl-amd-mono}}"
 export CI_EXIT_FILE="$RUN_DIR/exit_code" CI_NODE_SCRATCH CI_PR="${CI_PR:-}"
 
@@ -122,7 +127,7 @@ for attempt in $(seq 1 "$SUBMIT_ATTEMPTS"); do
         -N1 --exclusive --gres=gpu:8 --exclude="$SLURM_EXCLUDE" -t "$TIME_LIMIT" \
         -J "$JOB_NAME" --output "$LOG" "$CI_HARNESS/slurm_job.sh")"
     JOB_ID="${JOB_ID%%;*}"
-    echo "Submitted job $JOB_ID (attempt $attempt/$SUBMIT_ATTEMPTS): model=$MODEL tier=$TIER image=$CI_IMAGE"
+    echo "Submitted job $JOB_ID (attempt $attempt/$SUBMIT_ATTEMPTS): model=$MODEL checks=$CHECKS image=$CI_IMAGE"
 
     LOG_OFFSET=0
     misses=0

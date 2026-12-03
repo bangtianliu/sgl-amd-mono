@@ -6,8 +6,9 @@
 ``files.json`` is the PR's file list as the GitHub API returns it (``pulls/N/files``:
 ``filename``, ``status``, ``patch``). Reads the PR's tree (``--pr-dir``) for its model
 READMEs only; nothing from the PR runs here. Writes ``scope.json`` (``common`` and the
-models) and, under GitHub Actions, the ``matrix`` (the models: a JSON list of {model,
-tier}), ``has_models`` and ``title_type`` step outputs.
+models, each with its checks) and, under GitHub Actions, the ``matrix`` (the models:
+a JSON list of {model, checks}, the checks comma-separated), ``common_checks``,
+``has_models`` and ``title_type`` step outputs.
 """
 
 import argparse
@@ -19,10 +20,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from models import (  # noqa: E402
-    FULL_TIER_MAX_MODELS,
     GAIN_TYPES,
+    MAX_MODELS_MEASURED,
     MODELS,
     SHARED_PATHS,
+    checks_for,
 )
 
 TITLE = re.compile(r"^\[(\w+)\] ")
@@ -52,17 +54,28 @@ def package_of(path: str):
     return None
 
 
+# Why a model's job has no server-speed or server-accuracy, or the gate
+# concurrencies only: the sentence the report prints under the job's title.
+TESTS_ONLY = (
+    "no server-speed or server-accuracy: the served kernels are the base branch's"
+)
+GATE_ONLY = "server-speed at the gate concurrencies only, no server-accuracy"
+
+
 def models_for(files):
-    """The models a file list runs: {model: (why, tier)}. A model whose own package
-    code (``sgl_amd_mono/<pkg>/``) changed runs the full tier; shared code runs
-    every other model's smoke tier (its tests and the speed test at its gate
-    concurrencies; the serving tests hold a GSM8K bound) and ``common`` (the unit
-    and common kernel tests), which also runs when no model changed. A model whose
-    tests changed but not its code runs the tests tier: its unit, kernel and
-    serving tests, no speed test or accuracy benchmark, which would measure the
-    same kernels as the base branch. A PR whose code changes in more than
-    ``FULL_TIER_MAX_MODELS`` models runs them at the smoke tier, and ``common`` in
-    full: a change that broad is a refactor, and the weekly run runs them in full."""
+    """The models a file list runs: {model: (why, speed, accuracy)}, the last two
+    as ``models.checks_for`` takes them. Every model job runs server-startup,
+    server-tests, kernel-tests and kernel-speed, and on top of them:
+
+    * its own package code (``sgl_amd_mono/<pkg>/``) changed: server-speed and
+      server-accuracy;
+    * shared code changed (every model runs, and ``common``), or code changed in
+      more than ``MAX_MODELS_MEASURED`` models (a refactor; the weekly run
+      measures them): server-speed at the gate concurrencies only;
+    * only its tests changed: neither, which would measure the same kernels as
+      the base branch.
+
+    ``common`` (unit-tests, kernel-tests) also runs when no model changed."""
     changed = [f["filename"] for f in files]
     code = {
         p for f in changed if f.startswith("sgl_amd_mono/") and (p := package_of(f))
@@ -73,26 +86,33 @@ def models_for(files):
         return ", ".join(sorted(set(m["packages"]) & pkgs))
 
     models = {
-        key: (f"{changed_in(m, tests)} tests changed", "tests")
+        key: (f"{changed_in(m, tests)} tests changed; {TESTS_ONLY}", False, False)
         for key, m in PR_MODELS.items()
         if set(m["packages"]) & tests
     }
     shared = sorted({f for f in changed if f.startswith(SHARED_PATHS)})
     if shared:
         why = f"shared code changed ({', '.join(shared[:3])})"
-        models = {"common": (why, "full"), **{k: (why, "smoke") for k in PR_MODELS}}
+        models = {k: (f"{why}; {GATE_ONLY}", "gate", False) for k in PR_MODELS}
+        models["common"] = (why, False, False)
     touched = {key: m for key, m in PR_MODELS.items() if set(m["packages"]) & code}
-    if len(touched) > FULL_TIER_MAX_MODELS:
-        why = (
-            f"code changed in {len(touched)} models, more than "
-            f"{FULL_TIER_MAX_MODELS}; the weekly run runs them in full"
+    if len(touched) > MAX_MODELS_MEASURED:
+        why = f"code changed in {len(touched)} models, more than {MAX_MODELS_MEASURED}"
+        models.setdefault("common", (why, False, False))
+        models.update(
+            {
+                key: (
+                    f"{why}; {GATE_ONLY} (the weekly run measures them)",
+                    "gate",
+                    False,
+                )
+                for key in touched
+            }
         )
-        models.setdefault("common", (why, "full"))
-        models.update({key: (why, "smoke") for key in touched})
     else:
         models.update(
             {
-                key: (f"{changed_in(m, code)} changed", "full")
+                key: (f"{changed_in(m, code)} changed", True, True)
                 for key, m in touched.items()
             }
         )
@@ -107,8 +127,8 @@ def models_for(files):
         why = (
             f"{', '.join(left_out)} not in the PR test (a dispatch with models runs it)"
         )
-        return {"common": (why, "full")}
-    return {"common": ("no model package changed", "full")}
+        return {"common": (why, False, False)}
+    return {"common": ("no model package changed", False, False)}
 
 
 def codeowners_rule(files):
@@ -189,14 +209,15 @@ def main():
         unknown = [k for k in keys if k not in MODELS and k != "common"]
         if unknown:
             sys.exit(f"unknown models {unknown}; known: common, {sorted(MODELS)}")
-        models = {k: ("requested", "full") for k in keys}
+        models = {k: ("requested", True, True) for k in keys}
     else:
         models = models_for(files)
-    # every run tests `common` first, as a job of its own (the common-runtime stage)
-    models.setdefault(
-        "common", ("every PR runs it before its models (common-runtime)", "full")
-    )
-    models = {k: {"why": why, "tier": tier} for k, (why, tier) in models.items()}
+    # every run tests `common` first, as a job of its own
+    models.setdefault("common", ("every PR runs it before its models", False, False))
+    models = {
+        k: {"why": why, "checks": checks_for(k, "pr", speed, accuracy)}
+        for k, (why, speed, accuracy) in models.items()
+    }
     m = TITLE.match(args.title)
     title_type = m.group(1) if m else ""
     scope = {
@@ -216,11 +237,12 @@ def main():
         with open(out, "a") as f:
             # the model jobs; `common` is a job of its own, before them
             matrix = [
-                {"model": k, "tier": v["tier"]}
+                {"model": k, "checks": ",".join(v["checks"])}
                 for k, v in sorted(models.items())
                 if k != "common"
             ]
             f.write(f"matrix={json.dumps(matrix)}\n")
+            f.write(f"common_checks={','.join(models['common']['checks'])}\n")
             f.write(f"has_models={str(bool(matrix)).lower()}\n")
             f.write(f"title_type={title_type}\n")
 

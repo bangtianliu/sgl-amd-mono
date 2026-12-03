@@ -70,8 +70,7 @@ def models_for(files):
     * its own package code (``sgl_amd_mono/<pkg>/``) changed: server-speed and
       server-accuracy;
     * shared code changed (every model runs, and ``common``), or code changed in
-      more than ``MAX_MODELS_MEASURED`` models (a refactor; the weekly run
-      measures them): server-speed;
+      more than ``MAX_MODELS_MEASURED`` models (a refactor): server-speed;
     * only its tests changed: neither, which would measure the same kernels as
       the base branch.
 

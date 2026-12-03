@@ -142,8 +142,10 @@ def speed_result(key, r):
     PR's merge-base) → PR, both monokernels on, with the loss gate. Nightly and
     weekly: monokernels off → on, for the record. Only median TPOT gates: a loss
     over PERF_LOSS at a covered concurrency (``gate_concurrency``) fails a PR, at
-    the others it warns. Output throughput is shown, and a loss over PERF_LOSS at
-    a covered concurrency warns. The other serving metrics swing too much with
+    the others it warns. A speed test that failed fails the check at any
+    concurrency; one that was not measured fails it at a covered concurrency.
+    Output throughput is shown, and a loss over PERF_LOSS at a covered concurrency
+    warns. The other serving metrics swing too much with
     the monokernels to judge on."""
     m = MODELS.get(key, {})
     nightly = r.get("mode") in ("nightly", "weekly")
@@ -159,7 +161,8 @@ def speed_result(key, r):
         bt, pt = b.get("output_throughput"), p.get("output_throughput")
         covered = c in m["gate_concurrency"]
         if not p.get("median_tpot_ms"):
-            states.append(FAIL if covered else WARN)
+            # the PR's server or its speed test failed there, or it never ran
+            states.append(FAIL if covered or "error" in p else WARN)
             rows.append(
                 (
                     c,
@@ -200,6 +203,8 @@ def speed_result(key, r):
         sides = "off → on"
     else:
         rule = f"no loss over {PERF_LOSS:.0%} at conc {m['gate_concurrency']}"
+        if r.get("concurrency"):
+            rule += f"; a trial run of conc {r['concurrency']} alone"
         sides = "base → PR"
     return (
         worst(PASS, *states),
@@ -424,24 +429,21 @@ def job_section(key, r, why=""):
 
 
 def versions_block(r):
-    """What the job ran on (``result.json["versions"]``): the SGLang and sgl-amd-mono
-    commits in sight, the rest folded."""
+    """What the job ran on (``result.json["versions"]``): the node and the SGLang
+    and sgl-amd-mono commits in sight, the rest folded. A job that ended before
+    it read them still shows its node."""
     v = {k: str(x).replace("`", "'") for k, x in r.get("versions", {}).items()}
-    if not v:
-        return []
-    about = [f"{k} `{v.get(k, '?')}`" for k in ("SGLang", "sgl-amd-mono")]
+    about = [f"Node `{v.get('node') or r.get('node', '?')}`"]
+    about += [f"{k} `{v[k]}`" for k in ("SGLang", "sgl-amd-mono") if k in v]
     if r.get("baseline"):
         about.append(f"speed baseline: {r['baseline']}")
-    return [
-        " · ".join(about),
-        "",
-        "<details><summary>Versions</summary>",
-        "",
-        *(f"- {k}: `{x}`" for k, x in v.items()),
-        "",
-        "</details>",
-        "",
-    ]
+    if not (v or "node" in r):
+        return []
+    lines = [" · ".join(about), ""]
+    if v:
+        folded = " · ".join(f"{k} `{x}`" for k, x in v.items())
+        lines += [f"<details><summary>Versions</summary>\n\n{folded}\n\n</details>", ""]
+    return lines
 
 
 def _cell(text):
@@ -457,7 +459,7 @@ def best_gain(key, r):
     base, new = perf.get("base", {}), perf.get("on", {})
     gains = [
         (base[str(c)]["median_tpot_ms"] / new[str(c)]["median_tpot_ms"] - 1, c)
-        for c in m.get("concurrency", [])
+        for c in r.get("concurrency") or m.get("concurrency", [])
         if isinstance(base.get(str(c)), dict)
         and isinstance(new.get(str(c)), dict)
         and base[str(c)].get("median_tpot_ms")
@@ -545,8 +547,10 @@ def main():
         needs_gain = scope["needs_gain"]
         rules = scope["rules"]
         states, sections, rule_rows = [], [], []
+        not_run = []
         for key in sorted(scope["models"]):
             r = load(results, key)
+            not_run += [key] if r.get("not_run") else []
             s, text = job_section(key, r, scope["models"][key]["why"])
             states.append(s)
             sections.append(text)
@@ -557,8 +561,10 @@ def main():
                         (f"`test ({key})`: `{name}`", FAIL, c.get("detail", "")[:300])
                     )
                     break
-        if NOT_RUN_WHY:
-            rule_rows.append(("Jobs not run", FAIL, NOT_RUN_WHY))
+        if not_run:
+            # they are no pass: nothing ran
+            jobs = ", ".join(f"`test ({k})`" for k in not_run)
+            rule_rows.append((f"Not run: {jobs}", FAIL, NOT_RUN_WHY))
         rule_rows += [
             ("Rules: CODEOWNERS", *rules["codeowners"]),
             ("Doc", *rules["doc"]),

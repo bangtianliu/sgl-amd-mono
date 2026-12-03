@@ -97,10 +97,10 @@ comment up to date with the report. Each job's logs are in the run's
 `result.json`, whose `checks`
 has each check's state, detail and seconds, and `versions` what the job ran on:
 the image, the node, the commits of SGLang, sgl-amd-mono (the PR's or main's, its
-base, the one baked into the image) and AITER, and the versions of FlyDSL, torch,
-triton, transformers, Python and ROCm. The job log prints them first and the
-report shows them under each job's title, so a red run can be compared with a
-green one. The nightly writes its report to the
+base, the one baked into the image) and AITER, and the versions of AITER, FlyDSL,
+torch, triton, transformers, Python and ROCm (`?` for one it cannot read). The job
+log prints them before its checks and the report shows them above each job's
+table, so a red run can be compared with a green one. The nightly writes its report to the
 run's summary.
 
 The PR test's GPU jobs share the two runners with the nightly and with each
@@ -214,8 +214,9 @@ The PR test's status fails when a check fails:
 - `kernel-speed`: a timing script of the PR exits non-zero;
 - `server-speed`: median TPOT is more than 5% worse than the base side at a covered
   concurrency (`gate_concurrency`; `PERF_LOSS`: a single run of the same code moves
-  ~3.5%), or a covered concurrency has no result; at the model's other
-  concurrencies either is a warning. Every run of `server-speed` measures the
+  ~3.5%), the PR's speed test fails at any concurrency, or it has no result at a
+  covered one; a loss at the model's other concurrencies is a warning, and so is
+  a base side without a result. Every run of `server-speed` measures the
   model's whole `concurrency` list, so the report shows a [Perf] PR's gain where
   it is, often outside the gate list;
 - `server-accuracy`: GSM8K (and GPQA, with `run-ci-extra`) loses significantly with

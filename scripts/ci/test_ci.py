@@ -284,6 +284,7 @@ def test_a_speed_loss_fails_a_pr_at_a_gate_concurrency_alone():
 
     assert state(m["gate_concurrency"][0]) == report.FAIL
     assert state(outside) == state(outside, on={}) == report.WARN
+    assert state(outside, on={"error": "exit 1"}) == report.FAIL
     assert report.best_gain(
         MODEL, {"perf": {"base": {str(outside): slow}, "on": {str(outside): fast}}}
     ) == (1.0, outside)
@@ -297,7 +298,13 @@ def test_a_job_reports_the_versions_it_ran_on(tmp_path, monkeypatch):
     _, text = report.job_section("common", report.load(tmp_path / "out", "common"))
     head, _, folded = text.partition("<details><summary>Versions</summary>")
     assert all(f"{k} `{v}`" in head for k, v in list(VERSIONS.items())[:2])
-    assert all(f"- {k}: `{v}`" in folded for k, v in VERSIONS.items())
+    assert all(f"{k} `{v}`" in folded for k, v in VERSIONS.items())
+    # the real one, where nothing can be read: every entry a string, no error
+    monkeypatch.undo()
+    real = run_model.versions(tmp_path / "none", tmp_path / "none", "pr")
+    assert {"SGLang", "sgl-amd-mono", "sgl-amd-mono base", "torch"} <= set(real)
+    assert real["SGLang"] == real["sgl-amd-mono base"] == "?"
+    assert "sgl-amd-mono base" not in run_model.versions(tmp_path, tmp_path, "nightly")
 
 
 def test_a_job_that_never_finished_or_ran_no_check_fails(tmp_path):
@@ -322,8 +329,8 @@ def test_a_test_run_that_only_skips_is_not_a_failure():
 # (tier and smoke as words, CI_TIER and nightly_tier included, not "prettier")
 OLD_NAMES = re.compile(
     "static-checks|common-runtime|server-check|serving-tests|e2e-tests|e2e-gate"
-    "|accuracy-and-perf|microbenchmark|pinned-|image-mono-|server-speed:gate"
-    "|gate_speed|cpu-tests|cpu_tests|image_sglang"
+    "|accuracy-and-perf|microbenchmark|pinned-|image[-_]mono|server-speed:gate"
+    r"|cpu-tests|cpu_tests|\b(gate_speed|image_sglang)\b"
     "|(?<![a-z])(tiers?|smoke)(?![a-z])",
     re.I,
 )
@@ -336,7 +343,7 @@ def test_no_old_name_is_left():
         REPO / "scripts/ci/README.md",
         *(REPO / ".github/workflows").glob("*.yml"),
     ]
-    assert len(files) > 15
+    assert len(files) > 15, "the globs miss the CI's scripts or workflows"
     for f in files:
         if f == Path(__file__).resolve():
             continue

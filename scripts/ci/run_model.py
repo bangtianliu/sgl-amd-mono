@@ -37,6 +37,7 @@ in the weekly run, which sweeps every width.
 
 import argparse
 import hashlib
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -132,6 +133,7 @@ def versions(pr, base, mode):
                 ["git", "-C", str(path), "log", "-1", "--format=%h %cs %s"],
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=60,
             )
         except (OSError, subprocess.SubprocessError):
@@ -171,7 +173,10 @@ def versions(pr, base, mode):
         ("triton", installed("triton", "pytorch-triton-rocm")),
         ("transformers", installed("transformers")),
         ("Python", platform.python_version()),
-        ("ROCm", first_line("/opt/rocm/.info/version")),
+        (
+            "ROCm",
+            first_line("/opt/rocm/.info/version") or installed("rocm-sdk-core", "rocm"),
+        ),
     ]
     # the kernel driver, where the container shows it
     driver = first_line("/sys/module/amdgpu/version")
@@ -690,12 +695,17 @@ class Run:
     def run(self):
         a = self.args
         self.trust_checkouts()
-        self.result["versions"] = versions(a.pr, a.base, a.mode)
+        # (its dependencies may move a package the versions below name)
+        self.sh(f"pip install -q {SGL_EVAL}", "setup")
+        try:
+            self.result["versions"] = versions(a.pr, a.base, a.mode)
+        except Exception as e:  # never the job's failure
+            self.result["versions"] = {}
+            self.log(f"versions not read: {type(e).__name__}: {e}")
         self.log("versions:")
         for name, value in self.result["versions"].items():
             self.log(f"  {name}: {value}")
         self.save()
-        self.sh(f"pip install -q {SGL_EVAL}", "setup")
         # why the model's server cannot run here, or None
         why = self.model_ready() if self.key != "common" else None
         if a.mode != "weekly":
@@ -739,12 +749,8 @@ class Run:
         os.environ["SGLANG_AMD_MONO_CACHE_DIR"] = (
             "/tmp/sgl-amd-mono-cache-image-baked-mono"
         )
-        commit = subprocess.run(
-            ["git", "-C", str(src), "log", "-1", "--format=%h %cs %s"],
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-        return src, commit or "?"
+        versions = self.result.get("versions", {})
+        return src, versions.get("sgl-amd-mono baked into the image", "?")
 
     def image_baked_mono_contract_test(self, why):
         """The image's sgl-amd-mono: its contract test, every SGLang name it reads."""

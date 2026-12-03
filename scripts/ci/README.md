@@ -6,8 +6,7 @@ Three rules name everything the AMD CI runs.
 
 | Workflow | Jobs |
 | --- | --- |
-| CPU Tests (`cpu-tests.yml`, every push) | `unit-tests (CPU)` |
-| PR Test (AMD) (`pr-test-amd.yml`, the `run-ci` label) | `gate`, `plan`, `wait for unit-tests (CPU)`, `test (common)`, `test (<model>)`, `report` |
+| PR Test (AMD) (`pr-test-amd.yml`, the `run-ci` label) | `gate`, `plan`, `test (common)`, `test (<model>)`, `report` |
 | Nightly (AMD) (`nightly-amd.yml`) | `plan`, `nightly (common)`, `nightly (<model>)`, `report`; on Saturdays `weekly (...)` |
 
 **2. A job runs checks, and there are seven.** A check has the same name in the job
@@ -20,7 +19,7 @@ log, the report, `result.json` and the log files (`CHECKS` in `models.py`).
 | `kernel-speed` | the kernel timing scripts (`microbench`); shown, not judged |
 | `server-startup` | the server with the monokernels on: it starts, logs its routing lines and answers 8 requests |
 | `server-tests` | the model's `test/e2e/test_*_server.py` (`e2e_tests`) |
-| `server-speed` | median TPOT of a fixed-length load (InferenceX 8k/1k) at the model's `gate_concurrency` (the weekly run: every `concurrency`): a PR against its base, main against monokernels off |
+| `server-speed` | median TPOT of a fixed-length load (InferenceX 8k/1k) at every `concurrency` of the model (a loss gates at its `gate_concurrency`): a PR against its base, main against monokernels off |
 | `server-accuracy` | sgl-eval (GSM8K; GPQA too with `run-ci-extra`; every benchmark weekly), monokernels on against off |
 
 The nightly and weekly run two more, on the sgl-amd-mono inside the SGLang image
@@ -32,7 +31,6 @@ a model's job).
 
 | Job | unit-tests | kernel-tests | kernel-speed | server-startup | server-tests | server-speed | server-accuracy |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `unit-tests (CPU)` | ✓ | | | | | | |
 | `common` | ✓ | ✓ | | | | | |
 | PR: only the model's tests changed | | ✓ | ✓ | ✓ | ✓ | | |
 | PR: shared code changed, or code in more than 3 models | | ✓ | ✓ | ✓ | ✓ | ✓ | |
@@ -40,6 +38,9 @@ a model's job).
 | nightly | | ✓ | ✓ | ✓ | ✓ | | |
 | weekly | | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 
+- `unit-tests` runs once in a run, whole, on a GPU node: in `common`. There is no
+  CPU job. The cost: a PR without the `run-ci` label gets no unit tests at all,
+  and a unit failure shows only once a GPU runner picks up `test (common)`.
 - A model's job runs them in this order: `[image-mono-server-startup →] server-startup →
   server-tests → kernel-tests → kernel-speed → [server-speed → server-accuracy]`.
 - A PR test stops at its first failed check: the checks after it are not run (⏭️),
@@ -115,21 +116,14 @@ cancelled this way.
 
 ## The PR test
 
-Its jobs start one after another, so a PR that breaks something fails in minutes
-instead of holding both GPU runners for hours:
+Its jobs start one after another, so a PR that breaks something fails without
+holding both GPU runners for hours:
 
-1. `wait for unit-tests (CPU)` waits for the verdict of `unit-tests (CPU)` on the
-   PR's head. `cpu-tests.yml` runs that job on every push, with no label (a
-   `pull_request` run: no secret, a read-only token), against the SGLang commit
-   inside the newest ROCm image (`image_sglang.py`; `SGLANG_FALLBACK_REF` if Docker
-   Hub cannot be read). A test that fails only for want of AITER or a GPU is left
-   to `common`. A first-time contributor's run waits for a maintainer's approval in
-   the Actions tab, and so does the PR test.
-2. `test (common)` runs `unit-tests` on a GPU node and the common `kernel-tests`,
-   less the TP4 fault sweep (`PR_COMMON_KERNEL_DESELECT`, ~9 minutes), which the
-   nightly runs. A cluster job of `common` that never ran (Slurm, the node) does
-   not stop the models: the job fails, and the model jobs still run.
-3. `test (<model>)`, one job a model. GitHub queues them when `common` ends, so on
+1. `test (common)` runs `unit-tests` and the common `kernel-tests`, less the TP4
+   fault sweep (`PR_COMMON_KERNEL_DESELECT`, ~9 minutes), which the nightly runs.
+   A cluster job of `common` that never ran (Slurm, the node) does not stop the
+   models: the job fails, and the model jobs still run.
+2. `test (<model>)`, one job a model. GitHub queues them when `common` ends, so on
    a busy day they wait behind jobs queued in the meantime.
 
 ### Which models
@@ -215,8 +209,9 @@ The PR test's status fails when a check fails:
 - `kernel-speed`: a timing script of the PR exits non-zero;
 - `server-speed`: median TPOT is more than 5% worse than the base side at a covered
   concurrency (`gate_concurrency`; `PERF_LOSS`: a single run of the same code moves
-  ~3.5%). A PR measures only those concurrencies; the weekly run sweeps the
-  model's whole `concurrency` list, where a loss is a warning;
+  ~3.5%); at the model's other concurrencies it is a warning. Every run of
+  `server-speed` measures the model's whole `concurrency` list, so the report shows
+  a [Perf] PR's gain where it is, often outside the gate list;
 - `server-accuracy`: GSM8K (and GPQA, with `run-ci-extra`) loses significantly with
   the monokernels on: of the questions the on and off runs answer differently, the
   on run gets more wrong, and an exact one-sided McNemar test gives p < 0.05;
@@ -302,6 +297,11 @@ under `test/e2e` and its argument list), the checkpoint paths on the CI nodes, i
 kernel and server tests, timing scripts, accuracy benchmarks and concurrencies
 (`gate_concurrency`: the ones its launches cover). The top of `models.py` says
 which check each field feeds.
+
+## Testing the CI's scripts
+
+`python3 -m pytest scripts/ci/test_ci.py` checks the rule table and the names with
+the GPU work mocked. No workflow runs it: run it before changing these scripts.
 
 ## Trial runs
 

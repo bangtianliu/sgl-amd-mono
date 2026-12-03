@@ -1,7 +1,7 @@
 """Tests of the CI's own logic, with the GPU work mocked: the rule table of
 scripts/ci/README.md (which checks each job runs, from scope.py's list to what
-run_model.py starts), and that every name is a check's (models.CHECKS).
-cpu-tests.yml runs them on every push:
+run_model.py starts), and that every name is a check's (models.CHECKS). No
+workflow runs them; run them before changing the CI's scripts:
 
     python3 -m pytest scripts/ci/test_ci.py
 """
@@ -17,7 +17,7 @@ import report
 import run_model
 import scope
 import yaml
-from models import CHECKS, COMMON_KERNEL_TESTS, MODELS, checks_for, speed_levels
+from models import CHECKS, COMMON_KERNEL_TESTS, MODELS, checks_for
 
 REPO = Path(__file__).resolve().parents[2]
 MODEL = "deepseek_v41"
@@ -158,7 +158,7 @@ class Mocked:
                 tpot = 20.0 if check in fail and side == "on" else 10.0
                 r.result["perf"][side] = {
                     str(c): {"median_tpot_ms": tpot, "output_throughput": 100.0}
-                    for c in speed_levels(m, run)
+                    for c in m["concurrency"]
                 }
             for name in evals:
                 r.result["accuracy"].setdefault(side, {})[name] = {
@@ -197,12 +197,6 @@ def test_every_pr_runs_common_and_a_dispatch_runs_every_check():
         *TESTS,
         "server-speed",
     ]
-
-
-def test_only_the_weekly_run_sweeps_every_concurrency():
-    m = MODELS[MODEL]
-    assert speed_levels(m, "pr") == speed_levels(m, "nightly") == m["gate_concurrency"]
-    assert speed_levels(m, "weekly") == m["concurrency"] != m["gate_concurrency"]
 
 
 def test_checks_run_in_the_registry_order_whatever_the_list(tmp_path, monkeypatch):
@@ -288,9 +282,6 @@ OLD_NAMES = re.compile(
     "|accuracy-and-perf|microbenchmark|pinned-|(?<![a-z])(tiers?|smoke)(?![a-z])",
     re.I,
 )
-# the CPU job's name on a PR head pushed before the rename: pr-test-amd.yml still
-# waits for it
-OLD_CPU_CHECK = "static-checks (unit + sglang contract)"
 
 
 def test_no_old_name_is_left():
@@ -300,11 +291,11 @@ def test_no_old_name_is_left():
         REPO / "scripts/ci/README.md",
         *(REPO / ".github/workflows").glob("*.yml"),
     ]
-    assert len(files) > 15
+    assert len(files) > 10
     for f in files:
         if f == Path(__file__).resolve():
             continue
-        text = f.read_text(encoding="utf-8").replace(OLD_CPU_CHECK, "")
+        text = f.read_text(encoding="utf-8")
         found = [x for x in text.splitlines() if OLD_NAMES.search(x)]
         assert not found, f"{f.name}: {found[:3]}"
 
@@ -316,11 +307,9 @@ def test_a_job_is_named_after_its_model_alone():
         )["jobs"]
         return {j.get("name", key) for key, j in jobs.items()}
 
-    assert names("cpu-tests.yml") == {"unit-tests (CPU)"}
     assert names("pr-test-amd.yml") == {
         "gate",
         "plan",
-        "wait for unit-tests (CPU)",
         "test (common)",
         "test (${{ matrix.model }})",
         "report",

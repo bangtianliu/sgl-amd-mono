@@ -18,8 +18,7 @@ every server takes the PR's recipe (``test/e2e``), so the sides of a comparison
 differ only in the package or in ``--enable-amd-monokernel``. Sides:
 
 * ``base``: the PR's merge-base with its base branch, monokernels on (PR mode):
-  kernel-speed and server-speed (at the model's gate concurrencies; only the
-  weekly run sweeps them all);
+  kernel-speed and server-speed;
 * ``on``: the PR (main in the nightly and weekly), monokernels on: server-speed
   and server-accuracy;
 * ``off``: the same build, monokernels off (SGLang's own path): server-accuracy,
@@ -63,7 +62,6 @@ from models import (  # noqa: E402
     PROMPTS_PER_SLOT,
     RANGE_RATIO,
     evals_for,
-    speed_levels,
 )
 from report import (  # noqa: E402
     FAIL,
@@ -377,7 +375,7 @@ class Run:
 
     def perf(self, side, model):
         res = self.result["perf"].setdefault(side, {})
-        levels = speed_levels(self.m, self.args.mode)
+        levels = self.m["concurrency"]
         if CONCURRENCY:
             levels = [int(c) for c in CONCURRENCY.split(",")]
         for c in levels:

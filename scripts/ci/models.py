@@ -84,7 +84,7 @@ CHECKS = {
     "server-tests": "the model's test/e2e/test_*_server.py",
     "kernel-tests": "the job's kernel test files (`kernel_tests`; `COMMON_KERNEL_TESTS` in `common`)",
     "kernel-speed": "the kernel timing scripts (`microbench`); shown, not judged",
-    "server-speed": "median TPOT of the fixed-length load (InferenceX 8k/1k) at the model's gate concurrencies, in the weekly run at all of them: the PR against its base, main against the monokernel-off reference",
+    "server-speed": "median TPOT of the fixed-length load (InferenceX 8k/1k) at every `concurrency` of the model; a loss gates at its `gate_concurrency`: the PR against its base, main against the monokernel-off reference",
     "server-accuracy": "sgl-eval benchmarks, monokernels on against off",
 }
 
@@ -109,13 +109,6 @@ def checks_for(model: str, run: str = "pr", speed=False, accuracy: bool = False)
     if accuracy or run == "weekly":
         checks.append("server-accuracy")
     return checks
-
-
-def speed_levels(model: dict, run: str):
-    """The client concurrencies server-speed measures: the ones the model's
-    launches cover (``gate_concurrency``, the only ones that gate); the weekly run
-    sweeps them all (``concurrency``)."""
-    return model["concurrency" if run == "weekly" else "gate_concurrency"]
 
 
 # Paths whose change runs every model.
@@ -189,8 +182,8 @@ def evals_for(model: dict, run: str, extra: bool = False):
 ALPHA = 0.05
 
 # The speed gate, base side (the PR's merge-base) to PR. Every PR fails on a
-# median-TPOT loss of more than PERF_LOSS at a gate (covered) concurrency, the
-# only ones a PR measures (``speed_levels``). A [Perf] or [Feat] PR's gain is
+# median-TPOT loss of more than PERF_LOSS at a gate (covered) concurrency; at the
+# other measured concurrencies such a loss warns. A [Perf] or [Feat] PR's gain is
 # shown, not judged: its author gives the speedup, measured where it applies.
 # PERF_LOSS is above the single-run noise: the same commit timed twice in one job
 # differs by up to ~3.5% in median TPOT (DeepSeek-V4.1, c2-c8: the acceptance

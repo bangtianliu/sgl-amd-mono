@@ -75,7 +75,7 @@ def models_for(files):
     * only its tests changed: neither, which would measure the same kernels as
       the base branch.
 
-    ``common`` (the common kernel-tests) also runs when no model changed."""
+    ``common`` (unit-tests, kernel-tests) also runs when no model changed."""
     changed = [f["filename"] for f in files]
     code = {
         p for f in changed if f.startswith("sgl_amd_mono/") and (p := package_of(f))

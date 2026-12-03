@@ -95,9 +95,8 @@ def checks_for(model: str, run: str = "pr", speed=False, accuracy: bool = False)
     The nightly and weekly start with the sgl-amd-mono inside the SGLang image."""
     main = run != "pr"
     if model == "common":
-        # a PR's unit-tests run on the CPU job (cpu-tests.yml), once
-        on_main = ["image-mono-contract-test", "unit-tests"] if main else []
-        return [*on_main, "kernel-tests"]
+        image = ["image-mono-contract-test"] if main else []
+        return [*image, "unit-tests", "kernel-tests"]
     checks = [
         *(["image-mono-server-startup"] if main else []),
         "server-startup",

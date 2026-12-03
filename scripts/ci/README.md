@@ -32,21 +32,14 @@ a model's job).
 
 | Job | unit-tests | kernel-tests | kernel-speed | server-startup | server-tests | server-speed | server-accuracy |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `unit-tests (CPU)`, every push | ✓ | | | | | | |
-| `common` in a PR | | ✓ | | | | | |
-| `common` in the nightly and weekly | ✓ | ✓ | | | | | |
+| `unit-tests (CPU)` | ✓ | | | | | | |
+| `common` | ✓ | ✓ | | | | | |
 | PR: only the model's tests changed | | ✓ | ✓ | ✓ | ✓ | | |
 | PR: shared code changed, or code in more than 3 models | | ✓ | ✓ | ✓ | ✓ | ✓ | |
 | PR: the model's own code changed | | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | nightly | | ✓ | ✓ | ✓ | ✓ | | |
 | weekly | | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 
-- `unit-tests` runs once in each kind of run: on the CPU job for a PR, in
-  `common` for the nightly and weekly (they have no CPU job, and a GPU node is
-  where a new SGLang image shows what it breaks). The cost: the CPU runner cannot
-  run 33 of about 570 unit tests (19 fail for want of AITER or a GPU and are
-  excused, 14 skip), so a PR runs those nowhere, and the nightly's `common` is
-  the first to see them.
 - A model's job runs them in this order: `[image-mono-server-startup →] server-startup →
   server-tests → kernel-tests → kernel-speed → [server-speed → server-accuracy]`.
 - A PR test stops at its first failed check: the checks after it are not run (⏭️),
@@ -129,11 +122,12 @@ instead of holding both GPU runners for hours:
    PR's head. `cpu-tests.yml` runs that job on every push, with no label (a
    `pull_request` run: no secret, a read-only token), against the SGLang commit
    inside the newest ROCm image (`image_sglang.py`; `SGLANG_FALLBACK_REF` if Docker
-   Hub cannot be read). A test that fails only for want of AITER or a GPU is
-   excused and left to the nightly's `common`. A first-time contributor's run waits
-   for a maintainer's approval in the Actions tab, and so does the PR test.
-2. `test (common)` runs the common `kernel-tests`, less the TP4 fault sweep
-   (`PR_COMMON_KERNEL_DESELECT`, ~9 minutes), which the nightly runs. A cluster job of `common` that never ran (Slurm, the node) does
+   Hub cannot be read). A test that fails only for want of AITER or a GPU is left
+   to `common`. A first-time contributor's run waits for a maintainer's approval in
+   the Actions tab, and so does the PR test.
+2. `test (common)` runs `unit-tests` on a GPU node and the common `kernel-tests`,
+   less the TP4 fault sweep (`PR_COMMON_KERNEL_DESELECT`, ~9 minutes), which the
+   nightly runs. A cluster job of `common` that never ran (Slurm, the node) does
    not stop the models: the job fails, and the model jobs still run.
 3. `test (<model>)`, one job a model. GitHub queues them when `common` ends, so on
    a busy day they wait behind jobs queued in the meantime.
@@ -202,13 +196,20 @@ its `server-speed` is compared against the off side.
 
 The PR test's status fails when a check fails:
 
-- `unit-tests (CPU)`: a unit test fails that does not fail the same way on the
-  PR's merge-base. `cpu_tests.py` runs `test/unit` on both: a failure the base has
-  too, with the same message (paths and addresses masked), is the base branch's and
-  is named, not failed; a PR that makes a failing test fail differently (a new
-  hash in a drift test, a worse value) is held to it;
-- `kernel-tests`, `server-tests` (and `unit-tests` in the nightly and weekly): a
-  test fails, or the run does not finish;
+- `unit-tests`, `kernel-tests`, `server-tests`: a test fails, or the run does not
+  finish. A unit test that fails on the base branch too (its merge-base, run the
+  same way) with the same message (paths and addresses masked) is the base
+  branch's: when every unit failure is one, the check warns and names them instead
+  of failing. A PR that makes a failing test fail differently (a new hash in a
+  drift test, a worse value) is held to it. The two sides are compared only when
+  pytest ran every test on both (exit code 0 or 1; a file that does not import
+  stops the run early), the base branch installed and its junit XML parsed;
+  otherwise the check says why and any failure fails, as in the nightly, which has
+  no base. The base run is kept per merge-base and image on shared storage
+  (`$CI_SHARED_DIR/base_tests`), so later PRs on the same merge-base run it once.
+  `common` runs it first, before any of the PR's code
+  (`run_model.py --base-tests-only`), and the container reads the kept runs
+  read-only, so a PR cannot write a result another PR is held to;
 - `server-startup`: the server does not start, a request fails, or it logs no
   routing (every step ran SGLang's own path);
 - `kernel-speed`: a timing script of the PR exits non-zero;

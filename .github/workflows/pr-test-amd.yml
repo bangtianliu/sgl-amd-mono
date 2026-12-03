@@ -25,7 +25,7 @@ on:
         description: PR number
         required: true
       models:
-        description: "Models to run instead of the PR's scope, with every check, comma-separated (see scripts/ci/models.py; 'common' for the common kernel-tests)"
+        description: "Models to run instead of the PR's scope, with every check, comma-separated (see scripts/ci/models.py; 'common' for unit-tests and the common kernel-tests)"
         default: ""
       image:
         description: "SGLang ROCm image (default: the newest rocm/sgl-dev v*-rocm10-mi35x-YYYYMMDD)"
@@ -255,8 +255,9 @@ jobs:
           echo "::error::CPU Tests on ${SHA:0:12} did not finish in time"
           exit 1
 
-  # 2. `common`: the common kernel-tests. A cluster job that never ran (Slurm, the
-  #    node) is no verdict on the PR: the job fails, and the model jobs still run.
+  # 2. `common`: unit-tests on a GPU node and the common kernel-tests. A cluster job
+  #    that never ran (Slurm, the node) is no verdict on the PR: the job fails, and
+  #    the model jobs still run.
   common:
     needs: [plan, cpu]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.cpu.result == 'success' }}
@@ -295,8 +296,9 @@ jobs:
         env:
           LAUNCH: ${{ steps.launch.outcome }}
         run: |
-          # run_model.py stamps result.json "finished" whatever its checks did: no
-          # stamp means the cluster job never got that far
+          # run_model.py's main run stamps result.json "finished" whatever its tests
+          # did (the base tests before it write one without): no stamp means the
+          # cluster job never got that far
           finished="$(python3 -c 'import json,sys; print(bool(json.load(open(sys.argv[1])).get("finished")))'             "$RESULTS/common/result.json" 2>/dev/null || echo False)"
           if [[ "$LAUNCH" != success && "$finished" != True ]]; then
             echo "infra=true" >> "$GITHUB_OUTPUT"

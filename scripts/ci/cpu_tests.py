@@ -5,7 +5,7 @@
 Runs ``pytest test/unit`` in the PR's checkout and, with ``--base``, in its base
 branch's, against the same SGLang source (``PYTHONPATH``), and fails on the PR's
 new failures only: a test that fails on the base branch too, with the same message
-(``_same_failure``), is the base branch's. Without ``--base`` (a push to
+(``report._same_failure``), is the base branch's. Without ``--base`` (a push to
 main) every failure fails. Prints a markdown summary for the job summary.
 """
 
@@ -18,6 +18,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from report import _same_failure  # noqa: E402
 from run_model import failure_signature  # noqa: E402
 
 TIMEOUT = 1800
@@ -26,45 +27,6 @@ NEEDS_GPU = re.compile(
     r"No module named '(aiter|flydsl\._mlir)|No CUDA GPUs are available"
     r"|Torch not compiled with CUDA enabled|Found no NVIDIA driver|no HIP GPUs"
 )
-
-
-CUT_TENSOR = "tensor(?"
-
-
-def _same_failure(a, b):
-    """Whether two signatures are the same failure, a tensor's values aside."""
-    if a is None or b is None:
-        return False
-    a, b = _mask_tensors(a), _mask_tensors(b)
-    if a == b:
-        return True
-    # run_model.py cuts a signature at 1000 characters, inside a tensor whose
-    # values print longer in one run than in the other
-    return any(
-        x.endswith(CUT_TENSOR)
-        and len(x) > len(CUT_TENSOR)
-        and y.startswith(x[: -len(CUT_TENSOR)])
-        for x, y in ((a, b), (b, a))
-    )
-
-
-def _mask_tensors(msg):
-    # A tensor's repr in an assertion message can show torch.empty or random
-    # values, which differ between two runs of the same failure; the cached base
-    # results were signed before this mask, so it applies here, not in run_model.py.
-    out, i = [], 0
-    while (j := msg.find("tensor(", i)) >= 0:
-        depth, k = 0, j + len("tensor")
-        while k < len(msg):
-            depth += {"(": 1, ")": -1}.get(msg[k], 0)
-            if depth == 0:
-                break
-            k += 1
-        if k == len(msg):  # cut inside the tensor
-            return "".join(out) + msg[i:j] + CUT_TENSOR
-        out.append(msg[i:j] + "tensor(?)")
-        i = k + 1
-    return "".join(out) + msg[i:]
 
 
 def run_unit(src: Path, xml: Path) -> dict:
@@ -155,8 +117,8 @@ def main():
         )
         print("\n".join(lines))
         return 1
-    # what this runner cannot run (no AITER, no GPU) is the nightly's to judge, on
-    # a GPU node (`common`): a new test that needs them does not fail here
+    # what this runner cannot run (no AITER, no GPU) is `common`'s to judge, on a
+    # GPU node: a new test that needs them does not fail here
     gpu_only = sorted(pr["gpu_only"])
     failed = sorted(i for i in pr["failed_msgs"] if i not in gpu_only)
     if base is None:
@@ -181,7 +143,7 @@ def main():
         return 1
     if gpu_only:
         lines.append(
-            f"➖ {len(gpu_only)} need AITER or a GPU; the nightly runs them, in `common`: {_names(gpu_only)}"
+            f"➖ {len(gpu_only)} need AITER or a GPU; `common` runs them on a GPU node: {_names(gpu_only)}"
         )
     if known:
         lines.append(

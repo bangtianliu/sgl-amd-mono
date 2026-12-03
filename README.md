@@ -337,7 +337,7 @@ Kernel-only time of the GLM-5.3-Flash launches (no model needed): `torchrun --np
 
 ## Contributing
 
-Format code with [pre-commit](https://pre-commit.com/) (`pre-commit install`). Every module that reads SGLang internals declares them in `SGLANG_READS`. `test/unit/test_contract.py` checks each declared name against the installed SGLang, so an incompatible SGLang change fails on CPU.
+Format code with [pre-commit](https://pre-commit.com/) (`pre-commit install`). Every module that reads SGLang internals declares them in `SGLANG_READS`. `test/unit/test_contract.py` checks each declared name against the installed SGLang, so an incompatible SGLang change fails a test that needs no GPU.
 
 ## License
 

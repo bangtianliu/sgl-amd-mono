@@ -22,9 +22,8 @@ log, the report, `result.json` and the log files (`CHECKS` in `models.py`).
 | `server-speed` | median TPOT of a fixed-length load (InferenceX 8k/1k) at every `concurrency` of the model (a loss gates at its `gate_concurrency`): a PR against its base, main against monokernels off |
 | `server-accuracy` | sgl-eval (GSM8K; GPQA too with `run-ci-extra`; every benchmark weekly), monokernels on against off |
 
-The nightly and weekly run two more, on the sgl-amd-mono inside the SGLang image
-(the sgl-amd-mono commit the image installs, which is what a user of that image
-runs): `image-mono-contract-test` (in `common`) and `image-mono-server-startup` (in
+The nightly and weekly run two more, on the sgl-amd-mono commit baked into the
+SGLang image (what a user of that image runs): `image-baked-mono-contract-test` (in `common`) and `image-baked-mono-server-startup` (in
 a model's job).
 
 **3. One table says which checks a job runs.**
@@ -39,9 +38,11 @@ a model's job).
 | weekly | | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 
 - `unit-tests` runs once in a run, whole, on a GPU node: in `common`. There is no
-  CPU job. The cost: a PR without the `run-ci` label gets no unit tests at all,
-  and a unit failure shows only once a GPU runner picks up `test (common)`.
-- A model's job runs them in this order: `[image-mono-server-startup →] server-startup →
+  CPU job (one ran them on every push to a PR and to main, in about 6 minutes).
+  The cost: a PR without the `run-ci` label gets no unit tests at all, a unit
+  failure shows only once a GPU runner picks up `test (common)`, and main gets
+  them from the nightly alone.
+- A model's job runs them in this order: `[image-baked-mono-server-startup →] server-startup →
   server-tests → kernel-tests → kernel-speed → [server-speed → server-accuracy]`.
 - A PR test stops at its first failed check: the checks after it are not run (⏭️),
   and `server-tests` runs with `pytest -x`. The nightly and weekly run every check,
@@ -76,7 +77,7 @@ a model's job).
   those run on every PR that changes a model, so between PRs only the SGLang image
   changes, and the other checks catch that the day it does. Run by hand, `models` picks the models
   (list `common` for `unit-tests`, the common `kernel-tests` and
-  `image-mono-contract-test`), and `speed` and
+  `image-baked-mono-contract-test`), and `speed` and
   `accuracy` add those two checks. A run from a branch other than `main` has its
   own concurrency group: it waits for the runners, never cancels a scheduled
   nightly waiting to start, nor is cancelled by one.
@@ -94,7 +95,12 @@ comment up to date with the report. Each job's logs are in the run's
 `mono-ci-<model>` artifact, named after the check (`server-tests.log`,
 `kernel-tests.xml`, `server-speed-on.log`, `server-accuracy-on-gsm8k.log`), next to
 `result.json`, whose `checks`
-has each check's state, detail and seconds. The nightly writes its report to the
+has each check's state, detail and seconds, and `versions` what the job ran on:
+the image, the node, the commits of SGLang, sgl-amd-mono (the PR's or main's, its
+base, the one baked into the image) and AITER, and the versions of FlyDSL, torch,
+triton, transformers, Python and ROCm. The job log prints them first and the
+report shows them under each job's title, so a red run can be compared with a
+green one. The nightly writes its report to the
 run's summary.
 
 The PR test's GPU jobs share the two runners with the nightly and with each
@@ -143,9 +149,8 @@ checkpoint is not on the CI nodes. A dispatch with
   `server-accuracy`;
 - so does each model of a PR whose package code changes in more than
   `MAX_MODELS_MEASURED` (3) models, such as a refactor or an API move across
-  packages: fourteen jobs with both would hold both GPU runners for most of a day.
-  The weekly run measures them; to measure a PR anyway, run the workflow by hand
-  with `models`;
+  packages: `server-accuracy` on every model would hold both GPU runners for most
+  of a day. To run it on such a PR anyway, run the workflow by hand with `models`;
 - a model whose tests changed (`test/...`) but not its package code runs neither:
   the served kernels are the base branch's;
 - every PR runs `common`, before any model.
@@ -209,20 +214,21 @@ The PR test's status fails when a check fails:
 - `kernel-speed`: a timing script of the PR exits non-zero;
 - `server-speed`: median TPOT is more than 5% worse than the base side at a covered
   concurrency (`gate_concurrency`; `PERF_LOSS`: a single run of the same code moves
-  ~3.5%); at the model's other concurrencies it is a warning. Every run of
-  `server-speed` measures the model's whole `concurrency` list, so the report shows
-  a [Perf] PR's gain where it is, often outside the gate list;
+  ~3.5%), or a covered concurrency has no result; at the model's other
+  concurrencies either is a warning. Every run of `server-speed` measures the
+  model's whole `concurrency` list, so the report shows a [Perf] PR's gain where
+  it is, often outside the gate list;
 - `server-accuracy`: GSM8K (and GPQA, with `run-ci-extra`) loses significantly with
   the monokernels on: of the questions the on and off runs answer differently, the
   on run gets more wrong, and an exact one-sided McNemar test gives p < 0.05;
-- a check raised an error, or the job ended before its checks finished;
+- a check raised an error, the job ended before its checks finished, or a job
+  never started because `test (common)` failed;
 - the PR changes existing lines of `.github/CODEOWNERS` (a new model's added
   owner line is a warning for the reviewer).
 
-Before the nightly or weekly run installs main, the two image-mono checks test the
-sgl-amd-mono inside the SGLang image (`/sgl-workspace/sgl-amd-mono`, the commit
-SGLang's `rocm.Dockerfile` installs): `image-mono-contract-test` runs its
-`test/unit/test_contract.py`, and `image-mono-server-startup`, when that commit
+Before the nightly or weekly run installs main, the two image-baked-mono checks test the
+image's own copy (`/sgl-workspace/sgl-amd-mono`): `image-baked-mono-contract-test` runs its
+`test/unit/test_contract.py`, and `image-baked-mono-server-startup`, when that commit
 serves the model, its server with the monokernels on. A change in SGLang that the
 image's commit does not follow, such as a field added to an op, fails them the day
 the image picks it up.

@@ -11,7 +11,9 @@ They run in the order of ``models.CHECKS``, each the method of its name here. Th
 PR test stops at its first failed check (the ones after it are not run); the
 nightly and weekly run them all. ``result.json`` (rewritten after each check) has
 ``checks``: {check: {state, detail, seconds}}, which report.py prints, and
-``logs/`` each check's logs under its name.
+``logs/`` each check's logs under its name. The job first prints what it runs on
+(``versions``: the image, SGLang, sgl-amd-mono, AITER, FlyDSL, torch, ROCm ...)
+and keeps it in ``result.json``, so a red run can be compared with a green one.
 
 Each checkout is installed in turn over the image's sgl-amd-mono (editable), and
 every server takes the PR's recipe (``test/e2e``), so the sides of a comparison
@@ -38,6 +40,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import platform
 import re
 import shlex
 import signal
@@ -81,7 +84,7 @@ SGL_EVAL = "sgl-eval==0.1.3"
 NUM_EXAMPLES = os.environ.get("MONO_CI_NUM_EXAMPLES")
 # The sgl-amd-mono SGLang's ROCm image installs (docker/rocm.Dockerfile names
 # the commit).
-IMAGE_MONO_SRC = "/sgl-workspace/sgl-amd-mono"
+IMAGE_BAKED_MONO_SRC = "/sgl-workspace/sgl-amd-mono"
 # The requests server-startup sends.
 STARTUP_REQUESTS = 8
 CONCURRENCY = os.environ.get("MONO_CI_CONCURRENCY")
@@ -116,6 +119,65 @@ def failure_signature(el, src):
     msg = re.sub(r"/tmp/pytest-of-[^/\s]+/pytest-\d+", "<tmp>", msg)
     msg = re.sub(r"\b0x[0-9a-fA-F]+\b", "0x?", msg)
     return " ".join(msg.split())[:1000]
+
+
+def versions(pr, base, mode):
+    """What the job runs on, so a red run can be compared with a green one:
+    {name: "short-sha date subject" of a git checkout, or the installed version}.
+    "?" for what cannot be read: this never fails the job."""
+
+    def commit(path):
+        try:
+            got = subprocess.run(
+                ["git", "-C", str(path), "log", "-1", "--format=%h %cs %s"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return got.stdout.strip()[:120]
+
+    def installed(*names):
+        for name in names:
+            try:
+                return importlib.metadata.version(name)
+            except Exception:  # not installed, or its metadata does not read
+                continue
+        return ""
+
+    def package(names, checkout):
+        """An installed package, with the commit of its checkout in the image."""
+        version, at = installed(*names), commit(checkout)
+        return f"{version} ({at})" if version and at else version or at
+
+    def first_line(path):
+        try:
+            return Path(path).read_text().split("\n")[0].strip()
+        except (OSError, ValueError):
+            return ""
+
+    table = [
+        ("SGLang image", os.environ.get("CI_IMAGE", "")),
+        ("node", platform.node()),
+        ("SGLang", commit("/sgl-workspace/sglang")),
+        ("sgl-amd-mono", commit(pr)),
+        # a PR's merge-base
+        *([("sgl-amd-mono base", commit(base))] if mode == "pr" else []),
+        ("sgl-amd-mono baked into the image", commit(IMAGE_BAKED_MONO_SRC)),
+        ("AITER", package(("amd-aiter", "aiter"), "/sgl-workspace/aiter")),
+        ("FlyDSL", package(("flydsl",), "/sgl-workspace/FlyDSL")),
+        ("torch", installed("torch")),
+        ("triton", installed("triton", "pytorch-triton-rocm")),
+        ("transformers", installed("transformers")),
+        ("Python", platform.python_version()),
+        ("ROCm", first_line("/opt/rocm/.info/version")),
+    ]
+    # the kernel driver, where the container shows it
+    driver = first_line("/sys/module/amdgpu/version")
+    return {k: v or "?" for k, v in table} | (
+        {"amdgpu driver": driver} if driver else {}
+    )
 
 
 class Run:
@@ -378,6 +440,7 @@ class Run:
         levels = self.m["concurrency"]
         if CONCURRENCY:
             levels = [int(c) for c in CONCURRENCY.split(",")]
+            self.result["concurrency"] = levels  # what the report judges
         for c in levels:
             out = self.logs / f"server-speed-{side}-c{c}.jsonl"
             out.unlink(missing_ok=True)
@@ -627,13 +690,12 @@ class Run:
     def run(self):
         a = self.args
         self.trust_checkouts()
+        self.result["versions"] = versions(a.pr, a.base, a.mode)
+        self.log("versions:")
+        for name, value in self.result["versions"].items():
+            self.log(f"  {name}: {value}")
+        self.save()
         self.sh(f"pip install -q {SGL_EVAL}", "setup")
-        self.result["sglang"] = subprocess.run(
-            "git -C /sgl-workspace/sglang log -1 --format='%h %cs %s'",
-            shell=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
         # why the model's server cannot run here, or None
         why = self.model_ready() if self.key != "common" else None
         if a.mode != "weekly":
@@ -666,15 +728,17 @@ class Run:
 
     # -- the checks (models.CHECKS): each returns (state, detail) ---------------
 
-    def image_mono(self):
+    def image_baked_mono(self):
         """The sgl-amd-mono inside the SGLang image, the commit the image installs,
         before main replaces it: (its checkout, its commit), or (None, why it is
         not there). SGLang can add a field to an op that this commit does not set;
-        the two image-mono checks catch it the day the image changes."""
-        src = Path(IMAGE_MONO_SRC)
+        the two image-baked-mono checks catch it the day the image changes."""
+        src = Path(IMAGE_BAKED_MONO_SRC)
         if not (src / "sgl_amd_mono").is_dir():
             return None, f"no sgl-amd-mono in the image ({src})"
-        os.environ["SGLANG_AMD_MONO_CACHE_DIR"] = "/tmp/sgl-amd-mono-cache-image-mono"
+        os.environ["SGLANG_AMD_MONO_CACHE_DIR"] = (
+            "/tmp/sgl-amd-mono-cache-image-baked-mono"
+        )
         commit = subprocess.run(
             ["git", "-C", str(src), "log", "-1", "--format=%h %cs %s"],
             capture_output=True,
@@ -682,15 +746,15 @@ class Run:
         ).stdout.strip()
         return src, commit or "?"
 
-    def image_mono_contract_test(self, why):
+    def image_baked_mono_contract_test(self, why):
         """The image's sgl-amd-mono: its contract test, every SGLang name it reads."""
-        src, commit = self.image_mono()
+        src, commit = self.image_baked_mono()
         if src is None:
             return WARN, commit
-        xml = self.logs / "image-mono-contract-test.xml"
+        xml = self.logs / "image-baked-mono-contract-test.xml"
         rc = self.sh(
             f"python3 -m pytest -v -rA --junitxml={xml} test/unit/test_contract.py",
-            "image-mono-contract-test",
+            "image-baked-mono-contract-test",
             cwd=str(src),
             timeout=1800,
         )
@@ -698,16 +762,16 @@ class Run:
             return FAIL, f"`{commit}`: test/unit/test_contract.py failed (exit {rc})"
         return PASS, f"`{commit}`: test/unit/test_contract.py passed"
 
-    def image_mono_server_startup(self, why):
+    def image_baked_mono_server_startup(self, why):
         """The model's server on the image's sgl-amd-mono, monokernels on."""
-        src, commit = self.image_mono()
+        src, commit = self.image_baked_mono()
         if src is None:
             return WARN, commit
         if why:
             return WARN, f"not run: {why}"
         if not all((src / "sgl_amd_mono" / p).is_dir() for p in self.m["packages"]):
             return SKIP, f"`{commit}` predates this model"
-        state, text = self.startup("image-mono-server-startup")
+        state, text = self.startup("image-baked-mono-server-startup")
         return state, f"`{commit}`: {text}"
 
     def unit_tests(self, why):

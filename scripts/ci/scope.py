@@ -102,7 +102,7 @@ def models_for(files):
         models.update(
             {
                 key: (
-                    f"{why}; {SPEED_ONLY} (the weekly run measures it)",
+                    f"{why}; {SPEED_ONLY}",
                     True,
                     False,
                 )

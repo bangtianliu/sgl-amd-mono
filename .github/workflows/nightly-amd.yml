@@ -21,7 +21,7 @@ on:
         type: boolean
         default: false
       models:
-        description: "Models to run instead of the nightly set, comma-separated (see scripts/ci/models.py); list common for unit-tests, the common kernel-tests and image-mono-contract-test"
+        description: "Models to run instead of the nightly set, comma-separated (see scripts/ci/models.py); list common for unit-tests, the common kernel-tests and image-baked-mono-contract-test"
         default: ""
       speed:
         description: "Add server-speed (main against the monokernel-off reference)"

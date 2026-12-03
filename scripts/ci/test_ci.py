@@ -68,9 +68,15 @@ TABLE = [
         MODEL,
         [*TESTS, *MEASURED],
     ),
-    ("nightly", "nightly", None, MODEL, ["image-mono-server-startup", *TESTS]),
-    ("nightly", "nightly", None, "common", ["image-mono-contract-test", *COMMON]),
-    ("weekly", "weekly", None, MODEL, ["image-mono-server-startup", *TESTS, *MEASURED]),
+    ("nightly", "nightly", None, MODEL, ["image-baked-mono-server-startup", *TESTS]),
+    ("nightly", "nightly", None, "common", ["image-baked-mono-contract-test", *COMMON]),
+    (
+        "weekly",
+        "weekly",
+        None,
+        MODEL,
+        ["image-baked-mono-server-startup", *TESTS, *MEASURED],
+    ),
 ]
 
 
@@ -80,6 +86,14 @@ def planned(run, files, model):
         return checks_for(model, run)
     why, speed, accuracy = scope.models_for(files)[model]
     return checks_for(model, run, speed, accuracy)
+
+
+# what a job ran on (run_model.versions)
+VERSIONS = {
+    "SGLang": "abc1234 2026-12-01 x",
+    "sgl-amd-mono": "def5678 2026-12-02 y",
+    "torch": "2.9",
+}
 
 
 class Mocked:
@@ -108,7 +122,8 @@ class Mocked:
         for pkg in m.get("packages", ["common"]):
             (pr / "sgl_amd_mono" / pkg).mkdir(parents=True)
             (image / "sgl_amd_mono" / pkg).mkdir(parents=True)
-        monkeypatch.setattr(run_model, "IMAGE_MONO_SRC", str(image))
+        monkeypatch.setattr(run_model, "IMAGE_BAKED_MONO_SRC", str(image))
+        monkeypatch.setattr(run_model, "versions", lambda pr, base, mode: VERSIONS)
         args = types.SimpleNamespace(
             model=model,
             pr=str(pr),
@@ -193,7 +208,7 @@ def test_every_pr_runs_common_and_a_dispatch_runs_every_check():
     assert planned("pr", changed("sgl_amd_mono/common/guard.py"), "common") == COMMON
     assert checks_for(MODEL, "pr", True, True) == [*TESTS, *MEASURED]
     assert checks_for(MODEL, "nightly", True, False) == [
-        "image-mono-server-startup",
+        "image-baked-mono-server-startup",
         *TESTS,
         "server-speed",
     ]
@@ -257,6 +272,34 @@ def test_report_is_one_table_a_job_one_row_a_check(tmp_path, monkeypatch, run, f
     assert rows == checks and set(rows) <= set(CHECKS)
 
 
+def test_a_speed_loss_fails_a_pr_at_a_gate_concurrency_alone():
+    m = MODELS[MODEL]
+    fast, slow = {"median_tpot_ms": 10.0}, {"median_tpot_ms": 20.0}
+    outside = next(c for c in m["concurrency"] if c not in m["gate_concurrency"])
+
+    def state(lost, on=slow):
+        base = {str(c): fast for c in m["concurrency"]}
+        perf = {"base": base, "on": {**base, str(lost): on}}
+        return report.speed_result(MODEL, {"mode": "pr", "perf": perf})[0]
+
+    assert state(m["gate_concurrency"][0]) == report.FAIL
+    assert state(outside) == state(outside, on={}) == report.WARN
+    assert report.best_gain(
+        MODEL, {"perf": {"base": {str(outside): slow}, "on": {str(outside): fast}}}
+    ) == (1.0, outside)
+
+
+def test_a_job_reports_the_versions_it_ran_on(tmp_path, monkeypatch):
+    m = Mocked(
+        tmp_path, monkeypatch, "common", "nightly", checks_for("common", "nightly")
+    )
+    assert json.loads((m.run.out / "result.json").read_text())["versions"] == VERSIONS
+    _, text = report.job_section("common", report.load(tmp_path / "out", "common"))
+    head, _, folded = text.partition("<details><summary>Versions</summary>")
+    assert all(f"{k} `{v}`" in head for k, v in list(VERSIONS.items())[:2])
+    assert all(f"- {k}: `{v}`" in folded for k, v in VERSIONS.items())
+
+
 def test_a_job_that_never_finished_or_ran_no_check_fails(tmp_path):
     assert report.job_section(MODEL, report.load(tmp_path, MODEL))[0] == report.FAIL
     (tmp_path / MODEL).mkdir()
@@ -279,7 +322,9 @@ def test_a_test_run_that_only_skips_is_not_a_failure():
 # (tier and smoke as words, CI_TIER and nightly_tier included, not "prettier")
 OLD_NAMES = re.compile(
     "static-checks|common-runtime|server-check|serving-tests|e2e-tests|e2e-gate"
-    "|accuracy-and-perf|microbenchmark|pinned-|(?<![a-z])(tiers?|smoke)(?![a-z])",
+    "|accuracy-and-perf|microbenchmark|pinned-|image-mono-|server-speed:gate"
+    "|gate_speed|cpu-tests|cpu_tests|image_sglang"
+    "|(?<![a-z])(tiers?|smoke)(?![a-z])",
     re.I,
 )
 
@@ -291,7 +336,7 @@ def test_no_old_name_is_left():
         REPO / "scripts/ci/README.md",
         *(REPO / ".github/workflows").glob("*.yml"),
     ]
-    assert len(files) > 10
+    assert len(files) > 15
     for f in files:
         if f == Path(__file__).resolve():
             continue

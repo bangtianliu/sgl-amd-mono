@@ -77,8 +77,8 @@ PR_COMMON_KERNEL_DESELECT = "not test_fault_stops_every_rank_tp4"
 # that names them: run_model.py runs the method of the same name (- as _), and the
 # report's rows, ``result.json["checks"]`` and the log files carry these names.
 CHECKS = {
-    "image-mono-contract-test": "the contract test of the sgl-amd-mono the SGLang image installs",
-    "image-mono-server-startup": "the model's server on the sgl-amd-mono the SGLang image installs",
+    "image-baked-mono-contract-test": "the contract test of the sgl-amd-mono baked into the SGLang image",
+    "image-baked-mono-server-startup": "the model's server on the sgl-amd-mono baked into the SGLang image",
     "unit-tests": "pytest test/unit: the Python logic (contract, specs, forward drift, digests)",
     "server-startup": "the server with the monokernels on: it starts, logs its routing lines, answers 8 requests",
     "server-tests": "the model's test/e2e/test_*_server.py",
@@ -89,16 +89,18 @@ CHECKS = {
 }
 
 
-def checks_for(model: str, run: str = "pr", speed=False, accuracy: bool = False):
+def checks_for(
+    model: str, run: str = "pr", speed: bool = False, accuracy: bool = False
+):
     """The checks a job runs, in order. ``run``: pr, nightly or weekly. ``speed``
     and ``accuracy`` add server-speed and server-accuracy; the weekly run has both.
-    The nightly and weekly start with the sgl-amd-mono inside the SGLang image."""
+    The nightly and weekly start with the sgl-amd-mono baked into the SGLang image."""
     main = run != "pr"
     if model == "common":
-        image = ["image-mono-contract-test"] if main else []
+        image = ["image-baked-mono-contract-test"] if main else []
         return [*image, "unit-tests", "kernel-tests"]
     checks = [
-        *(["image-mono-server-startup"] if main else []),
+        *(["image-baked-mono-server-startup"] if main else []),
         "server-startup",
         "server-tests",
         "kernel-tests",
@@ -116,9 +118,9 @@ SHARED_PATHS = ("sgl_amd_mono/common/", "sgl_amd_mono/__init__.py", "pyproject.t
 
 # A PR whose own package code changes in more models than this (a refactor or an
 # API move across packages) runs them as a shared-code change does: server-speed,
-# no server-accuracy. 14 jobs with both hold the two GPU runners for most of a day.
-# The weekly run measures them all; a maintainer can dispatch the PR test with
-# `models` to run server-accuracy on a PR.
+# no server-accuracy, whose benchmarks on every model would hold the two GPU
+# runners for most of a day. A maintainer can dispatch the PR test with `models`
+# to run server-accuracy on a PR.
 MAX_MODELS_MEASURED = 3
 
 # The fixed-length speed test (InferenceX's): random prompts of 8k +/- 20% tokens

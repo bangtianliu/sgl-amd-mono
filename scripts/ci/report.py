@@ -153,11 +153,13 @@ def speed_result(key, r):
         return FAIL, f"monokernels on: {new['error']}", []
     # rows: (conc, base TPOT, new TPOT, TPOT gain, base tok/s, new tok/s, note)
     rows, states = [], []
-    for c in m["concurrency"]:
+    # (a trial run measures the concurrencies MONO_CI_CONCURRENCY names)
+    for c in r.get("concurrency") or m["concurrency"]:
         p, b = new.get(str(c), {}), base.get(str(c), {})
         bt, pt = b.get("output_throughput"), p.get("output_throughput")
+        covered = c in m["gate_concurrency"]
         if not p.get("median_tpot_ms"):
-            states.append(FAIL)
+            states.append(FAIL if covered else WARN)
             rows.append(
                 (
                     c,
@@ -177,12 +179,11 @@ def speed_result(key, r):
         gain = b["median_tpot_ms"] / p["median_tpot_ms"] - 1
         note = ""
         if gain < -PERF_LOSS:
-            covered = c in m["gate_concurrency"]
             states.append(FAIL if covered and not nightly else WARN)
             note = f"TPOT {-gain:.1%} worse" + (
                 "" if covered and not nightly else " (warning)"
             )
-        if c in m["gate_concurrency"]:
+        if covered:
             if bt and pt and pt / bt - 1 < -PERF_LOSS:
                 states.append(WARN)
                 note = "; ".join(
@@ -195,7 +196,7 @@ def speed_result(key, r):
         if g is not None
     )
     if nightly:
-        rule = "monokernels off → on; a loss at a covered concurrency warns"
+        rule = "monokernels off → on; a loss warns"
         sides = "off → on"
     else:
         rule = f"no loss over {PERF_LOSS:.0%} at conc {m['gate_concurrency']}"
@@ -347,9 +348,6 @@ def job_section(key, r, why=""):
         # an earlier job (`common`) failed: this one never started
         return NOT_RUN, f"{title}\n\n⏭️ Not run: {r['not_run']}."
     checks = r.get("checks", {})
-    about = [f"Node `{r.get('node', '?')}`", f"SGLang `{r.get('sglang', '?')}`"]
-    if r.get("baseline"):
-        about.insert(1, f"speed baseline: {r['baseline']}")
     lines = [title, ""]
     if why:
         lines += [f"Runs because {why}.", ""]
@@ -362,8 +360,7 @@ def job_section(key, r, why=""):
                 "(the weekly run).",
                 "",
             ]
-    if "node" in r:
-        lines += [" · ".join(about), ""]
+    lines += versions_block(r)
     states = [c["state"] for c in checks.values()]
     if not (checks or r.get("error")):
         r = {**r, "error": "the job ran no check"}
@@ -426,18 +423,41 @@ def job_section(key, r, why=""):
     return worst(*states), "\n".join(lines)
 
 
+def versions_block(r):
+    """What the job ran on (``result.json["versions"]``): the SGLang and sgl-amd-mono
+    commits in sight, the rest folded."""
+    v = {k: str(x).replace("`", "'") for k, x in r.get("versions", {}).items()}
+    if not v:
+        return []
+    about = [f"{k} `{v.get(k, '?')}`" for k in ("SGLang", "sgl-amd-mono")]
+    if r.get("baseline"):
+        about.append(f"speed baseline: {r['baseline']}")
+    return [
+        " · ".join(about),
+        "",
+        "<details><summary>Versions</summary>",
+        "",
+        *(f"- {k}: `{x}`" for k, x in v.items()),
+        "",
+        "</details>",
+        "",
+    ]
+
+
 def _cell(text):
     """``text`` as one cell of a markdown table."""
     return " ".join(str(text).split()).replace("|", "\\|")
 
 
 def best_gain(key, r):
-    """The best median-TPOT gain, base → PR, at the model's covered concurrencies."""
+    """The best median-TPOT gain, base → PR, over the concurrencies the job
+    measured, and where: (gain, concurrency), or None. A [Perf] PR's gain is often
+    at a concurrency outside the gate list."""
     m, perf = MODELS.get(key, {}), r.get("perf", {})
     base, new = perf.get("base", {}), perf.get("on", {})
     gains = [
-        base[str(c)]["median_tpot_ms"] / new[str(c)]["median_tpot_ms"] - 1
-        for c in m.get("gate_concurrency", [])
+        (base[str(c)]["median_tpot_ms"] / new[str(c)]["median_tpot_ms"] - 1, c)
+        for c in m.get("concurrency", [])
         if isinstance(base.get(str(c)), dict)
         and isinstance(new.get(str(c)), dict)
         and base[str(c)].get("median_tpot_ms")
@@ -537,6 +557,8 @@ def main():
                         (f"`test ({key})`: `{name}`", FAIL, c.get("detail", "")[:300])
                     )
                     break
+        if NOT_RUN_WHY:
+            rule_rows.append(("Jobs not run", FAIL, NOT_RUN_WHY))
         rule_rows += [
             ("Rules: CODEOWNERS", *rules["codeowners"]),
             ("Doc", *rules["doc"]),
@@ -554,12 +576,12 @@ def main():
                     ("Speed gain (for reference)", INFO, "no model has a speed result")
                 )
             else:
-                k, g = max(gains.items(), key=lambda kv: kv[1])
+                k, (g, c) = max(gains.items(), key=lambda kv: kv[1])
                 rule_rows.append(
                     (
                         "Speed gain (for reference)",
                         INFO,
-                        f"best median-TPOT gain measured here {g:+.1%} (`{k}`, at a covered concurrency); "
+                        f"best median-TPOT gain measured here {g:+.1%} (`{k}`, at conc {c}); "
                         "the author's numbers in the PR are what show the speedup",
                     )
                 )

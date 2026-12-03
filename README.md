@@ -40,7 +40,7 @@ The library implements SGLang's monokernel interface ([RFC #43949](https://githu
 
 ### Requirements
 
-- SGLang with the monokernel interface (`sglang.kernels.plugin_kernels.amd` and `sglang.srt.kernel_plugins.amd`; `sglang.srt.monokernels` before [sgl-project/sglang#45389](https://github.com/sgl-project/sglang/pull/45389)) and its specs by model type (`register(..., model_type=...)`), which tell DeepSeek-V4-Pro and V4.1 apart under their shared architecture
+- SGLang with the monokernel interface (`sglang.kernels.plugin_kernels.amd` and `sglang.srt.kernel_plugins.amd`) and its specs by model type (`register(..., model_type=...)`, [sgl-project/sglang#46036](https://github.com/sgl-project/sglang/pull/46036)), which tell DeepSeek-V4-Pro and V4.1 apart under their shared architecture
 - ROCm with FlyDSL and AITER, as included in SGLang's ROCm images
 - AMD Instinct MI350X or MI355X
 - MiniMax-M3 also needs SGLang's page16 SHUFFLE K / V for AITER sparse attention ([sgl-project/sglang#41998](https://github.com/sgl-project/sglang/pull/41998), on [#41708](https://github.com/sgl-project/sglang/pull/41708)). Until both merge, `--enable-amd-monokernel` refuses MiniMax-M3 and names them.
@@ -128,11 +128,11 @@ Kimi-K3.1, with DFLASH (the launches read and write the ReplaySSM ring):
 ```bash
 SGLANG_USE_AITER=1 SGLANG_AITER_K3_OPT=1 AITER_FLYDSL_FORCE=1 AITER_SITUV2_A8W4=1 \
 python -m sglang.launch_server \
-  --model-path moonshotai/Kimi-K3.1 --trust-remote-code \
+  --model-path moonshotai/Kimi-K3.1-Pro --trust-remote-code \
   --tp 8 \
   --kv-cache-dtype fp8_e4m3 \
   --speculative-algorithm DFLASH \
-  --speculative-draft-model-path <its DFlash2 MLA draft> \
+  --speculative-draft-model-path RadixArk/Kimi-K3.1-Dflash2-Preview \
   --speculative-num-draft-tokens 6 \
   --speculative-draft-attention-backend triton \
   --enable-linear-replayssm-spec \

@@ -31,7 +31,7 @@ jobs:
       BASE: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
       # When the newest image's SGLang commit cannot be read (Docker Hub down), the
       # tests run against this one
-      SGLANG_FALLBACK_REF: a987a5b1947d63549bb50e1bb3d2778f477ab27c
+      SGLANG_FALLBACK_REF: 352956dc34f60d5be06cda7a2a8838034ed5b6de
     steps:
       # The script that judges, from the event's commit (the PR merged into its base)
       - uses: actions/checkout@v4

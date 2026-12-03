@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The pre-attention chain of a wide-row layer launch, one launch (T1 -> T2 -> in_proj).
 
-SGLang's latent-MoE tail (``kimi_k3.KimiK3MoE._column_split_tail``) and the
+SGLang's latent-MoE tail (``kimi_k3_amd.moe.KimiK3MoEHip._column_split_tail``) and the
 attention-side AttnRes seam, on column-sharded state:
 
     latent = RMSNorm_n(AR(latent partials));  y = AR(shared partials + latent @ W_up^T)

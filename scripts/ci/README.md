@@ -26,7 +26,11 @@ nodes:
   deprecated DeepSeek-V4-Pro and Kimi-K3 run only when dispatched with `models`.
   The weekly run's off results are the reference the nightly and the PR test read until the next one.
   A run of the nightly workflow with `weekly` ticked writes that reference too,
-  from whichever branch it runs, so run it by hand on `main` only.
+  from whichever branch it runs, so run it by hand on `main` only. Run by hand
+  with `models`, it runs those models at `tier` (default full; `tests` is what the
+  nightly runs). A run from a branch other than `main`, `weekly` unticked, waits for
+  the runners, not behind the nightly: it has its own concurrency group, so it never
+  cancels a scheduled nightly waiting to start, nor is cancelled by one.
 
 ## Running it
 

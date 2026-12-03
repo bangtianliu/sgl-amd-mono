@@ -69,16 +69,17 @@ The nightly and weekly run two more, on the sgl-amd-mono the SGLang image pins:
   `image` pins the SGLang image.
 - **Nightly**: Sunday to Friday, on main and the newest SGLang ROCm image: `common`
   and the models marked `nightly` in `models.py` (DeepSeek-V4.1-Flash, GLM-5.3,
-  Qwen3.8-Flash-Next). It runs no `server-speed` or `server-accuracy`: the PR test
-  measures every change to a model, so between PRs only the SGLang image changes,
-  and the tests catch that the day it does. Run by hand, `models` picks the models
+  Qwen3.8-Flash-Next). It does not run `server-speed` or `server-accuracy`:
+  those run on every PR that changes a model, so between PRs only the SGLang image
+  changes, and the other checks catch that the day it does. Run by hand, `models` picks the models
   (list `common` for `unit-tests`, the common `kernel-tests` and
   `pinned-contract-test`), and `speed` and
   `accuracy` add those two checks. A run from a branch other than `main` has its
   own concurrency group: it waits for the runners, never cancels a scheduled
   nightly waiting to start, nor is cancelled by one.
 - **Weekly**: Saturdays, the nightly's models and those marked `weekly`
-  (GLM-5.3-Flash, Qwen3.5-397B-A17B, Kimi-K3.1, Muse-Spark, MiniMax-M3.1-Flash),
+  (GLM-5.3-Flash, Qwen3.5-397B-A17B, Qwen3.8-2.4T-A95B, Kimi-K3.1, Muse-Spark,
+  MiniMax-M3.1-Flash),
   with every check and every benchmark, monokernels on and off. Its off results are
   the reference the nightly and the PR test read until the next one. A run of the
   nightly workflow with `weekly` ticked writes that reference too, from whichever
@@ -136,8 +137,9 @@ checks (the table above). The PR test runs only the models InferenceX still
 benchmarks (the "default" models of
 <https://inferencex.semianalysis.com/infx/inference>). An entry with `"pr": False`
 is not in it: a model InferenceX lists as deprecated (DeepSeek-V4-Pro, Kimi-K3,
-MiniMax-M3) or one whose checkpoint is not on the CI nodes. A dispatch with
-`models` still runs it. Of the others:
+MiniMax-M3), one InferenceX does not benchmark (Qwen3.8-2.4T-A95B) or one whose
+checkpoint is not on the CI nodes. A dispatch with
+`models` still runs it, and the weekly run runs those it lists. Of the others:
 
 - a model whose own package code (`sgl_amd_mono/<pkg>/`) changed runs every check;
 - a change to `sgl_amd_mono/common/`, `sgl_amd_mono/__init__.py` or

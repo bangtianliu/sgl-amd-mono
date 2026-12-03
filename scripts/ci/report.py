@@ -357,8 +357,9 @@ def job_section(key, r, why=""):
         left_out = [c for c in ("server-speed", "server-accuracy") if c not in checks]
         if left_out:
             lines += [
-                f"No {' or '.join(left_out)}: the PR test measures every change to "
-                "the model, and the weekly run measures main.",
+                f"The nightly does not run {' or '.join(left_out)}. Those run on "
+                "every PR that changes this model, and on main every Saturday "
+                "(the weekly run).",
                 "",
             ]
     if "node" in r:

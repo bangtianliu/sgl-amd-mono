@@ -23,7 +23,9 @@ REPO = Path(__file__).resolve().parents[2]
 MODEL = "deepseek_v41"
 
 # The rule table: what every model job runs, and what each situation adds.
-COMMON = ["unit-tests", "kernel-tests"]
+# a PR's unit-tests run on the CPU job; the nightly's and weekly's in `common`
+COMMON = ["kernel-tests"]
+COMMON_ON_MAIN = ["pinned-contract-test", "unit-tests", "kernel-tests"]
 TESTS = ["server-startup", "server-tests", "kernel-tests", "kernel-speed"]
 MEASURED = ["server-speed", "server-accuracy"]
 
@@ -69,7 +71,8 @@ TABLE = [
         [*TESTS, *MEASURED],
     ),
     ("nightly", "nightly", None, MODEL, ["pinned-server-startup", *TESTS]),
-    ("nightly", "nightly", None, "common", ["pinned-contract-test", *COMMON]),
+    ("nightly", "nightly", None, "common", COMMON_ON_MAIN),
+    ("weekly", "weekly", None, "common", COMMON_ON_MAIN),
     ("weekly", "weekly", None, MODEL, ["pinned-server-startup", *TESTS, *MEASURED]),
 ]
 
@@ -132,9 +135,8 @@ class Mocked:
             self.cmds[name] = cmd
             if "pytest" not in cmd:
                 return 0
-            check = name.removeprefix("base-")
-            started(check)
-            bad = check in fail
+            started(name)
+            bad = name in fail
             (r.logs / f"{name}.xml").write_text(
                 '<testsuite><testcase classname="test.x.TestA" name="test_a">'
                 + ('<failure message="boom"/>' if bad else "")
@@ -229,15 +231,6 @@ def test_nightly_runs_every_check_after_a_failure(tmp_path, monkeypatch):
     assert m.states()["server-startup"] == report.FAIL
     assert report.NOT_RUN not in m.states().values()
     assert " -x " not in m.cmds["server-tests"]
-
-
-def test_a_unit_failure_the_base_branch_has_too_is_not_the_prs(tmp_path, monkeypatch):
-    m = Mocked(tmp_path, monkeypatch, "common", "pr", COMMON, fail={"unit-tests"})
-    assert m.states() == {"unit-tests": report.WARN, "kernel-tests": report.PASS}
-    m = Mocked(
-        tmp_path / "n", monkeypatch, "common", "nightly", COMMON, fail={"unit-tests"}
-    )
-    assert m.states()["unit-tests"] == report.FAIL
 
 
 # -- the report ---------------------------------------------------------------------

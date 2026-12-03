@@ -226,27 +226,23 @@ class Run:
         name,
         files,
         timeout,
-        src=None,
-        into="tests",
         select="",
         first_failure=False,
     ):
-        """Run ``files`` of the checkout ``src`` (default: the PR), only the tests
-        ``select`` (pytest -k) picks if given, stopping at the first failure if
-        ``first_failure`` (pytest -x), and record the counts, which tests ran and
-        which failed, as ``result[into][name]``. ``name`` is the check's."""
-        src = src or self.args.pr
+        """Run ``files`` of the PR's checkout, only the tests ``select`` (pytest -k)
+        picks if given, stopping at the first failure if ``first_failure`` (pytest
+        -x), and record the counts, which tests ran and which failed, as
+        ``result["tests"][name]``. ``name`` is the check's, and the log's."""
+        src = self.args.pr
         files = [f for f in files if (Path(src) / f).exists()]
         if not files:
             return
-        # base-unit-tests for the base branch's run
-        log = name if into == "tests" else f"{into.split('_')[0]}-{name}"
-        xml = self.logs / f"{log}.xml"
+        xml = self.logs / f"{name}.xml"
         k = f"-k {shlex.quote(select)} " if select else ""
         x = "-x " if first_failure else ""
         rc = self.sh(
             f"python3 -m pytest -v -rA --junitxml={xml} {x}{k}" + " ".join(files),
-            log,
+            name,
             cwd=src,
             timeout=timeout,
         )
@@ -280,7 +276,7 @@ class Run:
         if rc == 124:
             counts["failed"] = max(counts["failed"], 1)
             counts["timeout"] = True
-        self.result.setdefault(into, {})[name] = counts
+        self.result["tests"][name] = counts
         self.save()
 
     # -- servers --------------------------------------------------------------
@@ -717,14 +713,9 @@ class Run:
         return state, f"`{commit}`: {text}"
 
     def unit_tests(self, why):
-        """Every test under test/unit (`common`). A PR test runs the base branch's
-        first, and a failure the base has too, the same way, is not the PR's."""
-        if self.args.mode == "pr":
-            try:
-                self.base_tests()
-            except Exception as e:  # no comparison; the PR's tests still run
-                why = f"{type(e).__name__}: {e}"
-                self.result.setdefault("base_tests", {})["unit-tests"] = {"error": why}
+        """Every test under test/unit, on a GPU node: `common` of the nightly and
+        weekly, which catches what a new SGLang image breaks. A PR's run on the CPU
+        job (cpu_tests.py), not here."""
         self.install(self.args.pr)
         self.pytest("unit-tests", ["test/unit"], 1800)
         return tests_result(self.result, "unit-tests")
@@ -908,64 +899,6 @@ class Run:
         finally:
             self.stop(p)
 
-    def base_tests_key(self):
-        """The base unit run's name in the cache: its merge-base and image. Every
-        PR on that merge-base runs the same base tests in the same image, so one
-        run serves them all. None outside the CI."""
-        sha, image = os.environ.get("CI_BASE_SHA", ""), os.environ.get("CI_IMAGE", "")
-        if not (re.fullmatch(r"[0-9a-f]{40}", sha) and image):
-            return None
-        return f"{sha}-{hashlib.sha256(image.encode()).hexdigest()[:12]}.json"
-
-    def base_tests(self):
-        """The base branch's unit tests, so the PR is held only to the failures it
-        adds: one that fails on the base too, the same way, is the base branch's,
-        not the PR's. Not installing the base, or not reading its results, turns
-        the comparison off rather than failing the PR, which may be the fix for
-        that install.
-
-        A whole run (pytest exit 0 or 1, its junit XML read) is kept under
-        ``base_tests_key()``. slurm_job.sh runs this step alone first
-        (``--base-tests-only``), before any of the PR's code, and copies what it
-        staged in ``out/base_tests`` to shared storage, which the container mounts
-        read-only at ``<cache>/base_tests``: the PR's code cannot write a base
-        result that a later PR would be held to. The staged copy is read too (this
-        job's own first step, before the PR's code), in case the copy failed."""
-        key = self.base_tests_key()
-        if key:
-            for d in (Path(self.args.cache) / "base_tests", self.out / "base_tests"):
-                try:
-                    kept = json.loads((d / key).read_text())
-                except (OSError, ValueError):
-                    continue
-                self.result.setdefault("base_tests", {})["unit-tests"] = {
-                    **kept,
-                    "kept": key,
-                }
-                self.log(f"the base branch's unit tests: kept in {d / key}")
-                self.save()
-                return
-        try:
-            self.install(self.args.base)
-            self.pytest(
-                "unit-tests", ["test/unit"], 1800, src=self.args.base, into="base_tests"
-            )
-        except (RuntimeError, ET.ParseError) as e:
-            why = str(e)
-            if isinstance(e, ET.ParseError):
-                why = f"the base branch's junit XML does not parse ({e})"
-            self.result.setdefault("base_tests", {})["unit-tests"] = {"error": why}
-            self.log(f"{why}: the unit tests are not compared with the base branch")
-            self.save()
-            return
-        c = self.result.get("base_tests", {}).get("unit-tests")
-        if key and c and c.get("rc") in (0, 1) and "failed_ids" in c:
-            stage = self.out / "base_tests"
-            stage.mkdir(exist_ok=True)
-            tmp = stage / f".{key}.tmp"
-            tmp.write_text(json.dumps(c, indent=2))
-            tmp.replace(stage / key)
-
 
 def main():
     ap = argparse.ArgumentParser()
@@ -985,26 +918,15 @@ def main():
         f"{GATE_SPEED} for server-speed at the gate concurrencies only",
     )
     ap.add_argument("--mode", choices=("pr", "nightly", "weekly"), default="pr")
-    ap.add_argument(
-        "--base-tests-only",
-        action="store_true",
-        help="PR mode: run (or find kept) the base branch's unit tests and stop",
-    )
     args = ap.parse_args()
     if args.model != "common" and args.model not in MODELS:
         sys.exit(f"unknown model {args.model}")
     unknown = set(args.checks.split(",")) - {*CHECKS, GATE_SPEED, ""}
     if unknown:
         sys.exit(f"unknown checks {sorted(unknown)}; known: {', '.join(CHECKS)}")
-    if not (args.checks or args.base_tests_only):
-        sys.exit("--checks: the job's checks (see scripts/ci/README.md)")
     run = Run(args)
-    if not (run.checks or args.base_tests_only):
+    if not run.checks:
         sys.exit(f"--checks names no check: {args.checks!r}")
-    if args.base_tests_only:
-        run.trust_checkouts()
-        run.base_tests()
-        return
     try:
         run.run()
     except Exception as e:  # report what ran; the report marks the error

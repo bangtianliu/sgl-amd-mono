@@ -98,8 +98,9 @@ def checks_for(model: str, run: str = "pr", speed=False, accuracy: bool = False)
     and accuracy; the nightly and weekly start with the image's pinned sgl-amd-mono."""
     main = run != "pr"
     if model == "common":
-        pinned = ["pinned-contract-test"] if main else []
-        return [*pinned, "unit-tests", "kernel-tests"]
+        # a PR's unit-tests run on the CPU job (cpu-tests.yml), once
+        on_main = ["pinned-contract-test", "unit-tests"] if main else []
+        return [*on_main, "kernel-tests"]
     checks = [
         *(["pinned-server-startup"] if main else []),
         "server-startup",

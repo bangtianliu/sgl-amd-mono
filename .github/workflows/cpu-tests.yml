@@ -108,6 +108,7 @@ jobs:
         run: python3 -m pytest -q -p no:cacheprovider harness/scripts/ci/test_ci.py
 
       - name: Run test/unit
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           [[ -d base ]] || BASE=""

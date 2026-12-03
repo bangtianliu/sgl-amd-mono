@@ -46,9 +46,9 @@ The nightly and weekly run two more, on the sgl-amd-mono the SGLang image pins:
 - `kernel-tests` sweeps every width in the weekly run only; the others run the
   widths each test picks as representative (`MONO_CI_QUICK_KERNELS=1`).
 - `scope.py` (PR) and `models.py nightly|weekly` write each job's list;
-  `run_model.py --checks` runs it; `report.py` prints one table a job, one row a
-  check. A check that is not in a job's list is not in its table: a sentence under
-  the job's title says why.
+  `run_model.py --checks` runs it; `report.py` prints one check table a job, one
+  row a check. A check that is not in a job's list is not in its table: in the PR
+  comment, a sentence under the job's title says why.
 
 ## Running it
 
@@ -72,7 +72,8 @@ The nightly and weekly run two more, on the sgl-amd-mono the SGLang image pins:
   Qwen3.8-Flash-Next). It runs no `server-speed` or `server-accuracy`: the PR test
   measures every change to a model, so between PRs only the SGLang image changes,
   and the tests catch that the day it does. Run by hand, `models` picks the models
-  (list `common` for `unit-tests` and `pinned-contract-test`), and `speed` and
+  (list `common` for `unit-tests`, the common `kernel-tests` and
+  `pinned-contract-test`), and `speed` and
   `accuracy` add those two checks. A run from a branch other than `main` has its
   own concurrency group: it waits for the runners, never cancels a scheduled
   nightly waiting to start, nor is cancelled by one.
@@ -87,7 +88,8 @@ The nightly and weekly run two more, on the sgl-amd-mono the SGLang image pins:
 The PR test sets the `AMD PR test` status on the PR's head commit and keeps one PR
 comment up to date with the report. Each job's logs are in the run's
 `mono-ci-<model>` artifact, named after the check (`server-tests.log`,
-`kernel-tests.xml`, `server-speed-on.log`), next to `result.json`, whose `checks`
+`kernel-tests.xml`, `server-speed-on.log`, `server-accuracy-on-gsm8k.log`), next to
+`result.json`, whose `checks`
 has each check's state, detail and seconds. The nightly writes its report to the
 run's summary.
 

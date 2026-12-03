@@ -97,8 +97,8 @@ def main():
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
 
-    pr = run_unit(Path(args.pr), out / "unit-pr.xml")
-    base = run_unit(Path(args.base), out / "unit-base.xml") if args.base else None
+    pr = run_unit(Path(args.pr), out / "unit-tests-pr.xml")
+    base = run_unit(Path(args.base), out / "unit-tests-base.xml") if args.base else None
     sglang = os.environ.get("SGLANG_SHA", "?")
 
     lines = [

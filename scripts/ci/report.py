@@ -327,7 +327,7 @@ def tests_result(r, name):
             s += f" (not compared with the base branch: {why})"
         for i in (new or c.get("failed_ids") or [])[:1]:
             s += f"; first: `{i}`: {(c.get('failed_msgs') or {}).get(i, '')[:300]}"
-    elif not c["passed"] and c.get("rc") == 5:
+    elif not (c["passed"] or c["skipped"]) and c.get("rc") == 5:
         # every file was there, and the selection ran nothing: a renamed test
         state, s = FAIL, "no test selected"
     else:
@@ -364,6 +364,8 @@ def job_section(key, r, why=""):
     if "node" in r:
         lines += [" · ".join(about), ""]
     states = [c["state"] for c in checks.values()]
+    if not (checks or r.get("error")):
+        r = {**r, "error": "the job ran no check"}
     if r.get("error"):
         states.append(FAIL)
         lines += [f"❌ {r['error']}", ""]

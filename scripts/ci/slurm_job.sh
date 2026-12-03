@@ -33,7 +33,7 @@ MONOKERNEL_OFF_REF_SHARED="${CI_SHARED_DIR:-$HOME/.sgl_amd_mono_ci}/monokernel_o
 MONOKERNEL_OFF_REF_MOUNT=ro
 [[ "${CI_MODE:-pr}" == weekly ]] && MONOKERNEL_OFF_REF_MOUNT=rw
 # The base branch's unit results, one per merge-base and image (run_model.py's
-# base_tests): run once, then read by every model job of every PR on that
+# base_tests): run once, then read by `common` of every PR on that
 # merge-base. Read-only in the container; this script writes it, from what the
 # --base-tests-only step staged before any of the PR's code ran.
 BASE_TESTS_SHARED="${CI_SHARED_DIR:-$HOME/.sgl_amd_mono_ci}/base_tests"

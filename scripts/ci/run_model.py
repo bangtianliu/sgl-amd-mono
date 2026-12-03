@@ -159,7 +159,10 @@ class Run:
     # -- plumbing -------------------------------------------------------------
 
     def save(self):
-        (self.out / "result.json").write_text(json.dumps(self.result, indent=2))
+        # write then rename: the job's end may pack out/ while a check is saving
+        tmp = self.out / "result.json.tmp"
+        tmp.write_text(json.dumps(self.result, indent=2))
+        os.replace(tmp, self.out / "result.json")
 
     def log(self, msg):
         print(f"[mono-ci {time.strftime('%H:%M:%S')}] {msg}", flush=True)
@@ -382,7 +385,7 @@ class Run:
         if CONCURRENCY:
             levels = [int(c) for c in CONCURRENCY.split(",")]
         for c in levels:
-            out = self.logs / f"bench-{side}-c{c}.jsonl"
+            out = self.logs / f"server-speed-{side}-c{c}.jsonl"
             out.unlink(missing_ok=True)
             n = max(c * PROMPTS_PER_SLOT, PROMPTS_PER_SLOT)
             bench = (
@@ -397,8 +400,10 @@ class Run:
             # reuses, so the side timed first would otherwise read 2-5% slower. Its
             # prompts are the timed pass's (one seed), so the radix cache is flushed
             # in between: else about half the timed pass's prefill comes from it.
-            warm = self.logs / f"bench-{side}-c{c}-warmup.jsonl"
-            self.sh(bench + str(warm), f"bench-{side}-c{c}-warmup", timeout=3 * 3600)
+            warm = self.logs / f"server-speed-{side}-c{c}-warmup.jsonl"
+            self.sh(
+                bench + str(warm), f"server-speed-{side}-c{c}-warmup", timeout=3 * 3600
+            )
             flushed = self.flush_cache()
             self.log(f"flush_cache after the warm-up pass: {flushed}")
             if flushed != 200:
@@ -407,7 +412,9 @@ class Run:
                 }
                 self.save()
                 continue
-            rc = self.sh(bench + str(out), f"bench-{side}-c{c}", timeout=3 * 3600)
+            rc = self.sh(
+                bench + str(out), f"server-speed-{side}-c{c}", timeout=3 * 3600
+            )
             rows = out.read_text().splitlines() if out.exists() else []
             if rc or not rows:
                 res[str(c)] = {"error": f"exit {rc}"}
@@ -445,22 +452,23 @@ class Run:
         res = self.result["accuracy"].setdefault(side, {})
         for name in names:
             spec = EVALS[name]
-            out = self.logs / f"eval-{side}-{name}"
+            log_name = f"server-accuracy-{side}-{name}"
+            out = self.logs / log_name
             cmd = (
                 f"sgl-eval run {name} --base-url http://127.0.0.1:{PORT}/v1 "
                 f"--num-threads {threads} --out-dir {out} " + " ".join(spec["args"])
             )
             if NUM_EXAMPLES:
                 cmd += f" --num-examples {NUM_EXAMPLES}"
-            log_path = self.logs / f"eval-{side}-{name}.log"
-            rc = self.sh(cmd, f"eval-{side}-{name}", timeout=8 * 3600, echo=False)
+            log_path = self.logs / f"{log_name}.log"
+            rc = self.sh(cmd, log_name, timeout=8 * 3600, echo=False)
             log = log_path.read_text(errors="replace")
             if "gated dataset" in log:
                 # a gated dataset the job cached with the CI's token: read the cache
                 log_path.unlink()
                 rc = self.sh(
                     cmd,
-                    f"eval-{side}-{name}",
+                    log_name,
                     env={"HF_HUB_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1"},
                     timeout=8 * 3600,
                     echo=False,
@@ -712,7 +720,11 @@ class Run:
         """Every test under test/unit (`common`). A PR test runs the base branch's
         first, and a failure the base has too, the same way, is not the PR's."""
         if self.args.mode == "pr":
-            self.base_tests()
+            try:
+                self.base_tests()
+            except Exception as e:  # no comparison; the PR's tests still run
+                why = f"{type(e).__name__}: {e}"
+                self.result.setdefault("base_tests", {})["unit-tests"] = {"error": why}
         self.install(self.args.pr)
         self.pytest("unit-tests", ["test/unit"], 1800)
         return tests_result(self.result, "unit-tests")
@@ -898,8 +910,8 @@ class Run:
 
     def base_tests_key(self):
         """The base unit run's name in the cache: its merge-base and image. Every
-        model job of a PR, and every PR on that merge-base, runs the same base
-        tests in the same image, so one run serves them all. None outside the CI."""
+        PR on that merge-base runs the same base tests in the same image, so one
+        run serves them all. None outside the CI."""
         sha, image = os.environ.get("CI_BASE_SHA", ""), os.environ.get("CI_IMAGE", "")
         if not (re.fullmatch(r"[0-9a-f]{40}", sha) and image):
             return None
@@ -987,6 +999,8 @@ def main():
     if not (args.checks or args.base_tests_only):
         sys.exit("--checks: the job's checks (see scripts/ci/README.md)")
     run = Run(args)
+    if not (run.checks or args.base_tests_only):
+        sys.exit(f"--checks names no check: {args.checks!r}")
     if args.base_tests_only:
         run.trust_checkouts()
         run.base_tests()

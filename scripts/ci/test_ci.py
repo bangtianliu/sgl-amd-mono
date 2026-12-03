@@ -91,6 +91,13 @@ class Mocked:
             os, "uname", lambda: types.SimpleNamespace(nodename="n"), raising=False
         )
         m = MODELS.get(model, {})
+        # what the run sets in the environment does not outlive the test
+        for k in (
+            *m.get("paths", {}),
+            "MONO_CI_QUICK_KERNELS",
+            "SGLANG_AMD_MONO_CACHE_DIR",
+        ):
+            monkeypatch.setenv(k, os.environ.get(k, ""))
         pr, pinned = tmp_path / "pr", tmp_path / "pinned"
         kernels = (
             COMMON_KERNEL_TESTS if model == "common" else m.get("kernel_tests", [])
@@ -252,18 +259,29 @@ def test_report_is_one_table_a_job_one_row_a_check(tmp_path, monkeypatch, run, f
     assert rows == checks and set(rows) <= set(CHECKS)
 
 
-def test_a_job_that_never_finished_fails(tmp_path):
+def test_a_job_that_never_finished_or_ran_no_check_fails(tmp_path):
     assert report.job_section(MODEL, report.load(tmp_path, MODEL))[0] == report.FAIL
     (tmp_path / MODEL).mkdir()
-    (tmp_path / MODEL / "result.json").write_text('{"checks": {}}')
-    assert report.job_section(MODEL, report.load(tmp_path, MODEL))[0] == report.FAIL
+    for result in ('{"checks": {}}', '{"checks": {}, "finished": "now"}'):
+        (tmp_path / MODEL / "result.json").write_text(result)
+        state, _ = report.job_section(MODEL, report.load(tmp_path, MODEL))
+        assert state == report.FAIL
+
+
+def test_a_test_run_that_only_skips_is_not_a_failure():
+    counts = {"passed": 0, "failed": 0, "skipped": 1, "rc": 5}
+    r = {"tests": {"kernel-tests": counts}}
+    assert report.tests_result(r, "kernel-tests")[0] == report.PASS
+    counts["skipped"] = 0
+    assert report.tests_result(r, "kernel-tests")[0] == report.FAIL
 
 
 # -- one name for each thing ----------------------------------------------------------
 
+# (tier and smoke as words, CI_TIER and nightly_tier included, not "prettier")
 OLD_NAMES = re.compile(
     "static-checks|common-runtime|server-check|serving-tests|e2e-tests|e2e-gate"
-    "|accuracy-and-perf|smoke|tier|microbenchmark",
+    "|accuracy-and-perf|microbenchmark|(?<![a-z])(tiers?|smoke)(?![a-z])",
     re.I,
 )
 # the CPU job's name on a PR head pushed before the rename: pr-test-amd.yml still

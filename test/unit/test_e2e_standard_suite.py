@@ -3,6 +3,7 @@ its checks rest on, against lines copied from CI server logs (host names replace
 """
 
 import importlib.util
+import logging
 import re
 import threading
 import unittest
@@ -232,3 +233,26 @@ def test_the_fault_check_passes_only_a_stop_at_zero_without_tokens(
     else:
         with pytest.raises(AssertionError, match=failure):
             check()
+
+
+# --- the guard's armed line --------------------------------------------------
+
+
+def test_an_armed_fault_injection_logs_the_one_line_the_fault_check_reads(
+    monkeypatch, caplog
+):
+    """The fault check looks for this line before it sends its request; the guard
+    asks for the injection at every build, and a server without it logs nothing."""
+    # flydsl and aiter, which a CPU runner may lack
+    guard = pytest.importorskip("sgl_amd_mono.common.guard")
+    guard._log_armed.cache_clear()
+    with caplog.at_level(logging.INFO, logger=guard.logger.name):
+        monkeypatch.delenv(base.FAULT_ENV, raising=False)
+        assert guard.fault_injection(1) is None
+        monkeypatch.setenv(base.FAULT_ENV, "1:3:20")
+        assert guard.fault_injection(0) is None
+        assert caplog.records == []
+        assert guard.fault_injection(1) == (3, 20)
+        assert guard.fault_injection(1) == (3, 20)
+    [armed] = caplog.records
+    assert base.FAULT_ARMED.search(armed.getMessage()).groups() == ("1", "3", "20")

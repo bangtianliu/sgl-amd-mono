@@ -30,6 +30,8 @@ peer buffer: rank r writes word r of every rank's flags, its own too.
 """
 
 import contextlib
+import functools
+import logging
 import os
 from typing import Optional
 
@@ -49,6 +51,8 @@ from sgl_amd_mono.common.ops import (
     rsrc,
     wait_vmem,
 )
+
+logger = logging.getLogger(__name__)
 
 GUARD_DEADLINE = 1  # int64 at words 1-2
 ERR_DEADLINE = 3
@@ -86,7 +90,25 @@ def fault_injection(rank: int) -> Optional[tuple[int, int]]:
     if not spec:
         return None
     r, site, after = (spec.split(":") + ["0", "0"])[:3]
-    return (int(site or 0), int(after or 0)) if int(r) == rank else None
+    if int(r) != rank:
+        return None
+    _log_armed(rank, int(site or 0), int(after or 0))
+    return int(site or 0), int(after or 0)
+
+
+# once a process: a model's builds (target, draft, each width) may all ask
+@functools.lru_cache(maxsize=None)
+def _log_armed(rank: int, site: int, after: int) -> None:
+    """The one host line of an injected fault. The stop itself leaves none: the
+    store to the null page ends the process from the GPU, so the runtime's fault
+    report at address 0x0 is all a log shows of it (test/e2e/_base.py reads both)."""
+    logger.warning(
+        "monokernel fault injection armed: rank %d stalls its wait at site %d "
+        "once the epoch reaches %d (SGLANG_AMD_MONO_FAULT_INJECT)",
+        rank,
+        site,
+        after,
+    )
 
 
 def stop_launch():

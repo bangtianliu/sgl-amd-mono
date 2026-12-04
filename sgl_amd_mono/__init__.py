@@ -51,6 +51,15 @@ SPECS = {
     ("DFlash2DraftModel", None): "sgl_amd_mono.muse_spark.draft:SPEC",
 }
 
+# SGLANG_AMD_MONO_MUSE_IMPL: an explicit, opt-in switch to an alternative implementation of the
+# Muse Spark target spec. Unset or "flydsl" keeps the default (FlyDSL, muse_spark/spec.py);
+# "tlx" registers the TLX implementation (muse_spark/muse_tlx, gfx950) in its place. The
+# DFlash2 draft keeps its own spec either way
+MUSE_IMPLS = {
+    "flydsl": "sgl_amd_mono.muse_spark.spec:SPEC",
+    "tlx": "sgl_amd_mono.muse_spark.muse_tlx.spec:SPEC",
+}
+
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
@@ -72,9 +81,14 @@ def register_specs() -> None:
     skip = set()
     if os.environ.get("SGLANG_AMD_MONO_MUSE_DRAFT", "1") == "0":
         skip.add("sgl_amd_mono.muse_spark.draft:SPEC")
+    muse_impl = os.environ.get("SGLANG_AMD_MONO_MUSE_IMPL", "flydsl")
     for (architecture, model_type), path in SPECS.items():
         if path in skip:
             continue
+        if path == MUSE_IMPLS["flydsl"]:
+            path = MUSE_IMPLS.get(muse_impl)
+            if path is None:  # refused below, once every other spec is registered
+                continue
         register(
             backend=BACKEND, architecture=architecture, path=path, model_type=model_type
         )
@@ -86,3 +100,9 @@ def register_specs() -> None:
         from sgl_amd_mono.common import rocm_codegen
 
         rocm_codegen.install(llvm_dir)
+
+    if muse_impl not in MUSE_IMPLS:
+        raise ValueError(
+            f"unknown SGLANG_AMD_MONO_MUSE_IMPL={muse_impl!r}: expected 'flydsl' (the "
+            "default) or 'tlx'; no Muse Spark target spec is registered"
+        )

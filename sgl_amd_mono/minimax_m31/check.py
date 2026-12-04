@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Check mode (``SGLANG_AMD_MONO_CHECK=1``) of the MiniMax-M3 architecture's launches:
-compare a sparse layer's launch with SGLang's modules on a copy of its input, as both
-MiniMax-M3 and M3.1 log it."""
+"""Check mode (``SGLANG_AMD_MONO_CHECK=1``) of the MiniMax-M3.1-Flash launches:
+compare a sparse layer's launch with SGLang's modules on a copy of its input."""
 
 from __future__ import annotations
 

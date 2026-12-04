@@ -30,9 +30,9 @@ every other step runs SGLang's own code. Without the flag, SGLang runs untouched
 | Muse Spark (MXFP4) | gfx950, gfx1250 | 8 | DFlash2 target verify and draft; no serving recipe yet | [muse_spark](sgl_amd_mono/muse_spark/spec.py) |
 
 MI350X and MI355X are gfx950. The details give the exact row widths, the launches
-and what each was validated on. DeepSeek-V4-Pro, Kimi-K3 and MiniMax-M3 are still
-in the tree but deprecated: their successors above replaced them, and CI runs them
-only on request.
+and what each was validated on. DeepSeek-V4-Pro and Kimi-K3 are still in the
+tree but deprecated: their successors above replaced them, and CI runs them only
+on request.
 
 ## Installation
 
@@ -85,13 +85,11 @@ sgl-amd-mono/
 
 ## Contributing
 
-Format with [pre-commit](https://pre-commit.com/) (`pre-commit install`) and run
-`pytest test/unit` before you push (the CI runs it on a GPU node, in `common`). Every module that reads SGLang internals declares
-them in `SGLANG_READS`, which `test/unit/test_contract.py` checks against the
-installed SGLang. The GPU tests, the accuracy and speed gates and how to start
-them on a PR (the `run-ci` label) are in [scripts/ci/README.md](scripts/ci/README.md);
-the models CI runs are listed in `scripts/ci/models.py`. A new model adds its
-owner to `.github/CODEOWNERS`.
+Read [AGENTS.md](AGENTS.md): the dev guide (what belongs in this repository and
+how to write it), the contribution guide (the flow with SGLang and the PR) and
+the CI test guide (unit, kernel and serving tests and the comparison protocol).
+[scripts/ci/README.md](scripts/ci/README.md) describes the AMD PR test and the
+nightly.
 
 ## License
 

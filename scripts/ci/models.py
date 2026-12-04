@@ -47,8 +47,6 @@ CHECKPOINTS = [
         "RadixArk/Kimi-K3-DSpark",
         "moonshotai/Kimi-K3.1-Pro",
         "RadixArk/Kimi-K3.1-DFlash2",
-        "amd/MiniMax-M3-MXFP4",
-        "Inferact/MiniMax-M3-EAGLE3-GQA",
         "MiniMaxAI/MiniMax-M3.1-Flash",
         "amd/MiniMax-M3.1-Flash-Quark-MXFP4",
         "Qwen/Qwen3.5-397B-A17B-FP8",
@@ -433,37 +431,12 @@ MODELS = {
         "concurrency": [1],
         "gate_concurrency": [1],
     },
-    "minimax_m3": {
-        "name": "MiniMax-M3 (MXFP4)",
-        # Deprecated on InferenceX (MiniMax-M3.1-Flash replaced it): not in the PR
-        # test, nor in the nightly. A dispatch with models=minimax_m3 still runs it.
-        "pr": False,
-        # SGLang refuses --enable-amd-monokernel for it until both merge
-        "blocked": "needs SGLang's page16 SHUFFLE K/V (sgl-project/sglang#41998, #41708)",
-        "packages": ["minimax_m3", "minimax"],
-        "tp": 4,
-        "paths": {
-            "MINIMAX_M3_MODEL_PATH": f"{HF}/amd/MiniMax-M3-MXFP4",
-            "MINIMAX_M3_EAGLE3_PATH": f"{HF}/Inferact/MiniMax-M3-EAGLE3-GQA",
-        },
-        "recipe": ("minimax_m3_server", "ARGS"),
-        "kernel_tests": [
-            "test/kernels/test_minimax_m3_compile.py",
-            "test/kernels/test_minimax_m3_rows.py",
-        ],
-        "e2e_tests": ["test/e2e/test_minimax_m3_server.py"],
-        "microbench": [],
-        "evals": TEXT_EVALS,
-        # EAGLE3 verify steps of 4 rows a request: 4 requests fill the 16-row width
-        "concurrency": [1, 2, 4, 8],
-        "gate_concurrency": [1, 4],
-    },
     "minimax_m31": {
         "name": "MiniMax-M3.1-Flash",
         # the weekly run (Saturdays): its unit and kernel tests (no MI355X launches
         # to serve yet)
         "weekly": True,
-        "packages": ["minimax_m31", "minimax"],
+        "packages": ["minimax_m31"],
         "tp": 4,
         # the launches cover MI350X only; the CI nodes are MI355X
         "gpus": ["mi350x"],

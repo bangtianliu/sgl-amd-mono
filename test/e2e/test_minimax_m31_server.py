@@ -118,7 +118,7 @@ class TestMonokernelVerify(_Serving, CustomTestCase):
 
     SERVER_ARGS, PARALLEL = ARGS, 4
     RUNS = (
-        "monokernel minimax_m3_family_hip on gfx950 runs target_verify steps of batch "
+        "monokernel minimax_m31_ffn_hip on gfx950 runs target_verify steps of batch "
         "size [1, 2] x 8 tokens"
     )
 
@@ -128,7 +128,7 @@ class TestMonokernelDecode(_Serving, CustomTestCase):
 
     SERVER_ARGS, PARALLEL = DECODE_ARGS, 20
     RUNS = (
-        "monokernel minimax_m3_family_hip on gfx950 runs decode steps of batch size "
+        "monokernel minimax_m31_ffn_hip on gfx950 runs decode steps of batch size "
         f"{list(range(1, 17))}"
     )
 

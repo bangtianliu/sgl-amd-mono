@@ -25,18 +25,18 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 
 import sgl_amd_mono
 from sgl_amd_mono.common.plan import key_tuple
-from sgl_amd_mono.qwen38_flash_next import (
+from sgl_amd_mono.qwen.qwen38_flash_next import (
     HF_CONFIG,
     INDEXER_CONFIG,
     LAYER_PATTERN,
     MAX_CTX,
 )
-from sgl_amd_mono.qwen38_flash_next import draft as mtp
-from sgl_amd_mono.qwen38_flash_next import spec as q38
-from sgl_amd_mono.qwen38_flash_next.gfx950 import layout as LY
-from sgl_amd_mono.qwen38_flash_next.gfx950 import weights
-from sgl_amd_mono.qwen38_flash_next.gfx950.config import ConvStrides, MonoBuild
-from sgl_amd_mono.qwen38_flash_next.gfx950.runner import (
+from sgl_amd_mono.qwen.qwen38_flash_next import draft as mtp
+from sgl_amd_mono.qwen.qwen38_flash_next import spec as q38
+from sgl_amd_mono.qwen.qwen38_flash_next.gfx950 import layout as LY
+from sgl_amd_mono.qwen.qwen38_flash_next.gfx950 import weights
+from sgl_amd_mono.qwen.qwen38_flash_next.gfx950.config import ConvStrides, MonoBuild
+from sgl_amd_mono.qwen.qwen38_flash_next.gfx950.runner import (
     HC_DIM,
     VerifyRunner,
     _overlaps,
@@ -333,7 +333,7 @@ def test_the_draft_reads_new_hidden_states_from_a_fixed_address(monkeypatch):
     """A chain step's hidden states under rejection sampling are a new tensor each
     step (a capture allocates them elsewhere than its warmup): the launch reads a
     copy at a fixed address; a previous step's output is read in place."""
-    from sgl_amd_mono.qwen38_flash_next.gfx950 import runner as R
+    from sgl_amd_mono.qwen.qwen38_flash_next.gfx950 import runner as R
 
     S, D = 4, R.HC_DIM
     r = object.__new__(R.DraftRunner)
@@ -358,7 +358,7 @@ def test_the_draft_reads_new_hidden_states_from_a_fixed_address(monkeypatch):
 
 
 def test_build_installs_the_wrapper(monkeypatch, caplog):
-    from sgl_amd_mono.qwen38_flash_next.gfx950 import runner as R
+    from sgl_amd_mono.qwen.qwen38_flash_next.gfx950 import runner as R
 
     class _Runner(_DraftRunner):
         def __init__(self, **kw):

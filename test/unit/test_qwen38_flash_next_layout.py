@@ -8,9 +8,13 @@ must match SGLang's AITER MoE weight sizes."""
 import pytest
 import torch
 
-from sgl_amd_mono.qwen38_flash_next.gfx950 import layout as LY
-from sgl_amd_mono.qwen38_flash_next.gfx950 import packing
-from sgl_amd_mono.qwen38_flash_next.gfx950.config import HIDDEN, MOE_INTER, N_EXPERTS
+from sgl_amd_mono.qwen.qwen38_flash_next.gfx950 import layout as LY
+from sgl_amd_mono.qwen.qwen38_flash_next.gfx950 import packing
+from sgl_amd_mono.qwen.qwen38_flash_next.gfx950.config import (
+    HIDDEN,
+    MOE_INTER,
+    N_EXPERTS,
+)
 
 
 def _aiter():

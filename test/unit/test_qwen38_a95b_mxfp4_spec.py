@@ -14,8 +14,8 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     from sglang.srt.monokernels import spec as registry
 
 import sgl_amd_mono
-from sgl_amd_mono.qwen38_a95b_mxfp4 import HF_CONFIG
-from sgl_amd_mono.qwen38_a95b_mxfp4 import spec as qwen
+from sgl_amd_mono.qwen.qwen38_a95b_mxfp4 import HF_CONFIG
+from sgl_amd_mono.qwen.qwen38_a95b_mxfp4 import spec as qwen
 
 try:
     from sglang.srt.models.qwen2_moe import Qwen2MoeSparseMoeBlock
@@ -210,7 +210,7 @@ def test_the_shared_expert_is_unfused_or_expert_512():
 
 
 def test_check_compares_the_rows_routed_alike():
-    from sgl_amd_mono.qwen38_a95b_mxfp4 import check
+    from sgl_amd_mono.qwen.qwen38_a95b_mxfp4 import check
 
     k2 = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.int32)
     # SGLang's order differs, and FSE puts the shared slot after the top-k

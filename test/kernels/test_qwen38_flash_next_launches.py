@@ -31,10 +31,10 @@ if (
 from aiter.utility.fp4_utils import mxfp4_to_f32  # noqa: E402
 
 from sgl_amd_mono.common import guard  # noqa: E402
-from sgl_amd_mono.qwen38_flash_next.gfx950 import layout as LY  # noqa: E402
-from sgl_amd_mono.qwen38_flash_next.gfx950 import packing  # noqa: E402
-from sgl_amd_mono.qwen38_flash_next.gfx950 import weights as W  # noqa: E402
-from sgl_amd_mono.qwen38_flash_next.gfx950.config import (  # noqa: E402
+from sgl_amd_mono.qwen.qwen38_flash_next.gfx950 import layout as LY  # noqa: E402
+from sgl_amd_mono.qwen.qwen38_flash_next.gfx950 import packing  # noqa: E402
+from sgl_amd_mono.qwen.qwen38_flash_next.gfx950 import weights as W  # noqa: E402
+from sgl_amd_mono.qwen.qwen38_flash_next.gfx950.config import (  # noqa: E402
     GDN_CONV_DIM,
     GDN_HV,
     HC_DIM,
@@ -162,7 +162,7 @@ def embedding() -> torch.Tensor:
 
 def _compile(key) -> None:
     from sgl_amd_mono.common.precompile import compile_only
-    from sgl_amd_mono.qwen38_flash_next.gfx950 import kernel, runner
+    from sgl_amd_mono.qwen.qwen38_flash_next.gfx950 import kernel, runner
 
     runner.ensure_writable_flydsl_cache()
     compile_only(kernel.build_qwen38_flash_next_kernel(key))
@@ -320,7 +320,7 @@ def _router(small: dict, p: str = "") -> torch.Tensor:
 
 @pytest.fixture(scope="module")
 def target():
-    from sgl_amd_mono.qwen38_flash_next.gfx950.runner import VerifyRunner
+    from sgl_amd_mono.qwen.qwen38_flash_next.gfx950.runner import VerifyRunner
 
     g, layers, small = gen(0), {}, {}
     for i, kind in enumerate(KINDS):
@@ -349,7 +349,7 @@ def target():
 
 @pytest.fixture(scope="module")
 def draft():
-    from sgl_amd_mono.qwen38_flash_next.gfx950.runner import DraftRunner
+    from sgl_amd_mono.qwen.qwen38_flash_next.gfx950.runner import DraftRunner
 
     g = gen(1)
     lw = {f"layers.0.{k}": v for k, v in _small("qsa", False, g).items()}

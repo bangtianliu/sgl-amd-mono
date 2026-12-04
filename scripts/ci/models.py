@@ -466,7 +466,7 @@ MODELS = {
         "weekly": True,
         # set from the first weekly report
         "baseline": {},
-        "packages": ["qwen35_a17b"],
+        "packages": ["qwen/qwen35_a17b"],
         "tp": 4,
         "paths": {"QWEN35_FP8_MODEL_PATH": f"{HF}/Qwen/Qwen3.5-397B-A17B-FP8"},
         # InferenceX MI355X FP8: EAGLE, 3 steps, top-1, 4 draft tokens; ARGS_CI
@@ -490,7 +490,7 @@ MODELS = {
         # models=qwen38_a95b_mxfp4 still runs it.
         "pr": False,
         "weekly": True,
-        "packages": ["qwen38_a95b_mxfp4"],
+        "packages": ["qwen/qwen38_a95b_mxfp4"],
         "tp": 8,
         "paths": {
             "QWEN38_A95B_MXFP4_MODEL_PATH": f"{HF}/amd/Qwen3.8-2.4T-A95B-Quark-MXFP4"
@@ -510,7 +510,7 @@ MODELS = {
         "nightly": True,
         # set from the first weekly report
         "baseline": {},
-        "packages": ["qwen38_flash_next"],
+        "packages": ["qwen/qwen38_flash_next"],
         "tp": 1,
         "paths": {
             "QWEN38_FLASH_NEXT_MODEL_PATH": f"{HF}/amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8"

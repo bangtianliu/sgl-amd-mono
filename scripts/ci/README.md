@@ -109,8 +109,9 @@ MiniMax-M3), one InferenceX does not benchmark (Qwen3.8-2.4T-A95B) or one whose
 checkpoint is not on the CI nodes. A dispatch with
 `models` still runs it, and the weekly run runs those it lists. Of the others:
 
-- a model whose own package code (`sgl_amd_mono/<pkg>/`) changed runs the
-  **full** tier;
+- a model whose own package code (`sgl_amd_mono/<pkg>/`, or
+  `sgl_amd_mono/qwen/<pkg>/` for the Qwen models, named `qwen/<pkg>` in
+  `models.py`) changed runs the **full** tier;
 - a change to `sgl_amd_mono/common/`, `sgl_amd_mono/__init__.py` or
   `pyproject.toml` runs every other model's **smoke** tier, and `common`;
 - a model whose tests changed (`test/...`) but not its package code runs the

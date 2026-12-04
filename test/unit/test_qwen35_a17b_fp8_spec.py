@@ -13,9 +13,9 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     from sglang.srt.monokernels import spec as registry
 
 import sgl_amd_mono
-from sgl_amd_mono.qwen35_a17b import spec as family
-from sgl_amd_mono.qwen35_a17b.fp8 import spec as fp8
-from sgl_amd_mono.qwen35_a17b.fp8.gfx950.layout import (
+from sgl_amd_mono.qwen.qwen35_a17b import spec as family
+from sgl_amd_mono.qwen.qwen35_a17b.fp8 import spec as fp8
+from sgl_amd_mono.qwen.qwen35_a17b.fp8.gfx950.layout import (
     GDN_K_HEADS,
     GDN_V_HEADS,
     INTERMEDIATE,
@@ -23,8 +23,8 @@ from sgl_amd_mono.qwen35_a17b.fp8.gfx950.layout import (
     QKVZ_N,
     TP,
 )
-from sgl_amd_mono.qwen35_a17b.fp8.gfx950.shapes import TP4, TP8, for_tp
-from sgl_amd_mono.qwen35_a17b.layout import LAYERS
+from sgl_amd_mono.qwen.qwen35_a17b.fp8.gfx950.shapes import TP4, TP8, for_tp
+from sgl_amd_mono.qwen.qwen35_a17b.layout import LAYERS
 
 ARCH = ["Qwen3_5MoeForConditionalGeneration"]
 

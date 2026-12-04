@@ -6,7 +6,7 @@ deadline (``epoch``)."""
 import torch
 
 from sgl_amd_mono.common import guard
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950 import layout as L
+from sgl_amd_mono.qwen.qwen38_a95b_mxfp4.gfx950 import layout as L
 
 BF = torch.bfloat16
 DEADLINE_S = 30.0

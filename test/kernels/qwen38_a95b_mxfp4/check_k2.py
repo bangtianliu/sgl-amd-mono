@@ -29,10 +29,10 @@ from inputs import BF, CORE, HIDDEN, MAXT, epoch, errors, gen, k2_weights, rnd
 from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.peer import PeerBuffer
 from sgl_amd_mono.common.precompile import compile_only
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950 import layer as k2
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950 import layout as L
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono import blocks
-from sgl_amd_mono.qwen38_a95b_mxfp4.spec import NUMERICS
+from sgl_amd_mono.qwen.qwen38_a95b_mxfp4.gfx950 import layer as k2
+from sgl_amd_mono.qwen.qwen38_a95b_mxfp4.gfx950 import layout as L
+from sgl_amd_mono.qwen.qwen38_a95b_mxfp4.gfx950.mono import blocks
+from sgl_amd_mono.qwen.qwen38_a95b_mxfp4.spec import NUMERICS
 
 WIDE = blocks.MAXT  # layer_block's width in the spec
 REPLAY_WIDTHS = (8, WIDE, WIDE, 1, 3, 8, WIDE, 2, 5)

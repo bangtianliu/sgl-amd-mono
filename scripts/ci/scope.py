@@ -31,11 +31,26 @@ TITLE = re.compile(r"^\[(\w+)\] ")
 PR_MODELS = {k: m for k, m in MODELS.items() if m.get("pr", True)}
 
 
-def package_of(path: str):
-    """The model package a path belongs to: sgl_amd_mono/<pkg>/..., or a test of it."""
+# Directories of sgl_amd_mono that hold several model packages (``qwen``): a package
+# under one is named ``<group>/<pkg>`` in models.py.
+GROUPS = {p.split("/")[0] for m in MODELS.values() for p in m["packages"] if "/" in p}
+
+
+def _source_package(path: str):
+    """sgl_amd_mono/<pkg>/... or sgl_amd_mono/<group>/<pkg>/...: the package, else None."""
     parts = Path(path).parts
-    if len(parts) > 2 and parts[0] == "sgl_amd_mono":
-        return parts[1]
+    if len(parts) < 3 or parts[0] != "sgl_amd_mono":
+        return None
+    if parts[1] in GROUPS and len(parts) > 3:
+        return f"{parts[1]}/{parts[2]}"
+    return parts[1]
+
+
+def package_of(path: str):
+    """The model package a path belongs to: its source package, or a test of it."""
+    parts = Path(path).parts
+    if parts and parts[0] == "sgl_amd_mono":
+        return _source_package(path)
     if len(parts) > 2 and parts[0] == "test":
         name = Path(path).stem
         # test/kernels/<pkg>/..., test/e2e/<pkg>_server.py, test/*/test_<pkg>_*.py:
@@ -46,7 +61,10 @@ def package_of(path: str):
             p
             for p in pkgs
             for c in cands
-            if c == p or c.startswith(p + "_") or c.startswith(p + ".")
+            # a test is named after the package, not its group
+            if (n := p.split("/")[-1]) == c
+            or c.startswith(n + "_")
+            or c.startswith(n + ".")
         ]
         return max(hits, key=len) if hits else None
     return None
@@ -131,13 +149,12 @@ def doc_rule(files, pr_dir: Path):
     """Doc: each changed model package explains its files in a README.md."""
     pkgs = sorted(
         {
-            Path(f["filename"]).parts[1]
+            p
             for f in files
-            if f["filename"].startswith("sgl_amd_mono/")
-            and len(Path(f["filename"]).parts) > 2
-            and Path(f["filename"]).parts[1] != "common"
+            if (p := _source_package(f["filename"])) not in (None, "common")
             and f.get("status") != "removed"
         }
+        - GROUPS
     )
     missing = [
         p for p in pkgs if not (pr_dir / "sgl_amd_mono" / p / "README.md").exists()
@@ -153,13 +170,12 @@ def new_model_rule(files):
     """A model package no entry in the base branch's models.py covers: the CI cannot
     run it in this PR (its scripts and models.py come from the base branch), only
     from the next PR after its entry merges."""
-    known = {p for m in MODELS.values() for p in m["packages"]} | {"common"}
+    known = {p for m in MODELS.values() for p in m["packages"]} | {"common"} | GROUPS
     new = sorted(
         {
-            Path(f["filename"]).parts[1]
+            p
             for f in files
-            if f["filename"].startswith("sgl_amd_mono/")
-            and len(Path(f["filename"]).parts) > 2
+            if (p := _source_package(f["filename"])) is not None
             and f.get("status") != "removed"
         }
         - known

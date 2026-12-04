@@ -21,8 +21,8 @@ pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="needs a gfx950 GPU"
 )
 
-from sgl_amd_mono.qwen35_a17b.fp8.gfx950 import verify  # noqa: E402
-from sgl_amd_mono.qwen35_a17b.fp8.gfx950.shapes import TP4  # noqa: E402
+from sgl_amd_mono.qwen.qwen35_a17b.fp8.gfx950 import verify  # noqa: E402
+from sgl_amd_mono.qwen.qwen35_a17b.fp8.gfx950.shapes import TP4  # noqa: E402
 
 FP8 = torch.float8_e4m3fn
 T = 4
@@ -59,7 +59,7 @@ def _norm(device):
 
 
 def _activations(rows, gen, device):
-    from sgl_amd_mono.qwen35_a17b.fp8.gfx950.norm import add_norm_quant
+    from sgl_amd_mono.qwen.qwen35_a17b.fp8.gfx950.norm import add_norm_quant
 
     hidden = torch.randn(rows, TP4.hidden, generator=gen, device=device)
     y, _, yq = add_norm_quant(hidden.to(torch.bfloat16), None, _norm(device))
@@ -68,7 +68,7 @@ def _activations(rows, gen, device):
 
 @pytest.fixture(scope="module")
 def device():
-    from sgl_amd_mono.qwen35_a17b.fp8.gfx950.gemv import _allow_block_fp8_linear
+    from sgl_amd_mono.qwen.qwen35_a17b.fp8.gfx950.gemv import _allow_block_fp8_linear
 
     _allow_block_fp8_linear()
     return torch.device("cuda")
@@ -77,7 +77,7 @@ def device():
 @pytest.mark.parametrize("compiles", [True, False])
 def test_wg_stages_prefers_two_and_falls_back_to_one(monkeypatch, compiles):
     """2 stages wherever ``_wg_kernel`` compiles with them, else 1."""
-    from sgl_amd_mono.qwen35_a17b.fp8.gfx950 import gemv
+    from sgl_amd_mono.qwen.qwen35_a17b.fp8.gfx950 import gemv
 
     def launch(*args):
         if args[-1] == 2 and not compiles:
@@ -90,7 +90,7 @@ def test_wg_stages_prefers_two_and_falls_back_to_one(monkeypatch, compiles):
 
 @pytest.mark.parametrize("rows", [4, 12, 17, 24, 32])
 def test_gemv_32_rows_matches_aiter_block_scale_gemm(device, rows):
-    from sgl_amd_mono.qwen35_a17b.fp8.gfx950.gemv import (
+    from sgl_amd_mono.qwen.qwen35_a17b.fp8.gfx950.gemv import (
         block_fp8_gemv_q,
         block_fp8_gemv_wg,
         wg_fits,
@@ -103,7 +103,7 @@ def test_gemv_32_rows_matches_aiter_block_scale_gemm(device, rows):
         if k == TP4.hidden:
             x, xq = _activations(rows, gen, device)
         else:
-            from sgl_amd_mono.qwen35_a17b.fp8.gfx950.norm import gate_quant
+            from sgl_amd_mono.qwen.qwen35_a17b.fp8.gfx950.norm import gate_quant
 
             x, xq = gate_quant(x, torch.zeros_like(x))
         assert wg_fits(rows, k, w)
@@ -179,7 +179,7 @@ def _sglang_verify(mod, y, yq, cache, slots, inter, rows):
     )
     from sglang.kernels.ops.mamba.causal_conv1d_triton import causal_conv1d_update
 
-    from sgl_amd_mono.qwen35_a17b.fp8.gfx950.gemv import block_fp8_gemv_wg
+    from sgl_amd_mono.qwen.qwen35_a17b.fp8.gfx950.gemv import block_fp8_gemv_wg
 
     hk, hv, d, c = TP4.gdn_k_heads, TP4.gdn_v_heads, TP4.gdn_head, TP4.conv_dim
     qkvz = block_fp8_gemv_wg(
@@ -254,7 +254,7 @@ def _commit(cache, slots, inter, accepted):
 def test_verify_chain_matches_sglang_and_commits_any_acceptance(
     device, requests, transposed_conv
 ):
-    from sgl_amd_mono.qwen35_a17b.fp8.gfx950.gdn import gdn_core
+    from sgl_amd_mono.qwen.qwen35_a17b.fp8.gfx950.gdn import gdn_core
 
     gen = torch.Generator(device=device).manual_seed(100 + requests)
     rows = requests * T

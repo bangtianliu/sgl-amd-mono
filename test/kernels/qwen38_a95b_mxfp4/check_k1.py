@@ -35,7 +35,7 @@ from inputs import (
 
 from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.precompile import compile_only
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950 import gdn
+from sgl_amd_mono.qwen.qwen38_a95b_mxfp4.gfx950 import gdn
 
 DEV = torch.device("cuda", 0)
 REPLAY_WIDTHS = (8, 1, 3, 8, 2, 5)

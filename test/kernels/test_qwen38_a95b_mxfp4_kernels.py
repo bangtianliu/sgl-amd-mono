@@ -36,7 +36,7 @@ class TestQwen38MoeLayout(CustomTestCase):
     def _check_weight(self, w, base_of, k):
         from aiter.ops.shuffle import shuffle_weight
 
-        from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950 import layout as L
+        from sgl_amd_mono.qwen.qwen38_a95b_mxfp4.gfx950 import layout as L
 
         flat = shuffle_weight(w.contiguous(), (16, 16)).reshape(-1).view(torch.int32)
         lane = torch.arange(64)
@@ -53,7 +53,7 @@ class TestQwen38MoeLayout(CustomTestCase):
                     self.assertTrue(torch.equal(got, want), (e, rg, st))
 
     def test_w13_tiles(self):
-        from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950 import layout as L
+        from sgl_amd_mono.qwen.qwen38_a95b_mxfp4.gfx950 import layout as L
 
         g = torch.Generator().manual_seed(0)
         w = torch.randint(
@@ -62,7 +62,7 @@ class TestQwen38MoeLayout(CustomTestCase):
         self._check_weight(w, L.w13_base, L.HIDDEN)
 
     def test_w2_tiles(self):
-        from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950 import layout as L
+        from sgl_amd_mono.qwen.qwen38_a95b_mxfp4.gfx950 import layout as L
 
         g = torch.Generator().manual_seed(1)
         w = torch.randint(
@@ -73,7 +73,7 @@ class TestQwen38MoeLayout(CustomTestCase):
     def test_scales(self):
         from aiter.utility.fp4_utils import e8m0_shuffle
 
-        from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950 import layout as L
+        from sgl_amd_mono.qwen.qwen38_a95b_mxfp4.gfx950 import layout as L
 
         for rows, k, index in (
             (2 * L.RI, L.HIDDEN, L.w13_scale_index),

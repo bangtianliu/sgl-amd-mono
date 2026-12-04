@@ -403,6 +403,8 @@ jobs:
       contents: read
       pull-requests: write
       statuses: write
+      # the run's job list: which jobs ended before their Judge step
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -444,6 +446,13 @@ jobs:
             { echo "<!-- sgl-amd-mono-ci -->"; echo "## AMD PR test: ❌ the report failed"; echo
               echo "See the [run]($RUN_URL)."; echo; echo '```'; tail -n 30 report.log; echo '```'; } > report.md
           fi
+          # A GPU job that ended before its Judge step (the runner, Slurm, the node) is
+          # no verdict on the PR: name it under the title. The verdict stays, and a
+          # failure here leaves the report as it is.
+          infra=""; if [[ "$COMMON_INFRA" == true ]]; then infra=common; fi
+          GITHUB_TOKEN="$GH_TOKEN" GITHUB_REPOSITORY="$REPO" python3 harness/scripts/ci/unjudged_jobs.py \
+            --run "${{ github.run_id }}" --attempt "${{ github.run_attempt }}" --infra "$infra" \
+            --report report.md || echo "::warning::could not list the jobs that ended before their Judge step"
           cat report.md >> "$GITHUB_STEP_SUMMARY"
           # GitHub caps a comment at 65536 characters; cut on a character boundary.
           # (iconv -c drops a split character but still exits 1, which bash -e would stop on)

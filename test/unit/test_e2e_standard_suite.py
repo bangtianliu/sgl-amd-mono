@@ -1,7 +1,9 @@
-"""The serving tests' shared suite (``test/e2e/_base.py``), on CPU: the log reading
-its checks rest on, against lines copied from CI server logs (host names replaced).
+"""The serving tests' shared suite (``test/e2e/_base.py``), on CPU: every model's file
+has or waives each standard check, and the log reading the checks rest on reads
+lines copied from CI server logs (host names replaced).
 """
 
+import ast
 import importlib.util
 import logging
 import re
@@ -23,6 +25,104 @@ def _load_base():
 
 
 base = _load_base()
+
+# --- every model has or waives each standard check ---------------------------
+
+# Files not built on _base.py yet; each leaves this list with its migration.
+NOT_MIGRATED = (
+    "test_deepseek_v41_server.py",
+    "test_glm53_flash_server.py",
+    "test_glm53_server.py",
+    "test_minimax_m31_server.py",
+    "test_minimax_m3_server.py",
+    "test_qwen35_a17b_fp8_mtp_server.py",
+    "test_qwen35_a17b_fp8_server.py",
+    "test_qwen38_a95b_mxfp4_server.py",
+    "test_qwen38_flash_next_server.py",
+)
+
+
+def _suite_classes(path: Path, seen: dict) -> dict:
+    """{class: the _base.py classes among its bases, inherited ones included}, for
+    every class of a test/e2e file, from its source alone (no SGLang import)."""
+    if path in seen:
+        return seen[path]
+    classes = seen.setdefault(path, {})
+    base_modules, base_names, siblings, sibling_names = set(), {}, {}, {}
+    for node in ast.parse(path.read_text()).body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.asname or alias.name
+                if alias.name == "_base":
+                    base_modules.add(name)
+                elif (E2E / f"{alias.name}.py").exists():
+                    siblings[name] = E2E / f"{alias.name}.py"
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                name = alias.asname or alias.name
+                if node.module == "_base":
+                    base_names[name] = alias.name
+                elif (E2E / f"{node.module}.py").exists():
+                    sibling_names[name] = (E2E / f"{node.module}.py", alias.name)
+        elif isinstance(node, ast.ClassDef):
+            found = set()
+            for b in node.bases:
+                if isinstance(b, ast.Name):
+                    if b.id in base_names:
+                        found.add(base_names[b.id])
+                    elif b.id in sibling_names:
+                        file, name = sibling_names[b.id]
+                        found |= _suite_classes(file, seen).get(name, set())
+                    found |= classes.get(b.id, set())
+                elif isinstance(b, ast.Attribute) and isinstance(b.value, ast.Name):
+                    if b.value.id in base_modules:
+                        found.add(b.attr)
+                    elif b.value.id in siblings:
+                        file = siblings[b.value.id]
+                        found |= _suite_classes(file, seen).get(b.attr, set())
+            classes[node.name] = found
+    return classes
+
+
+def _has(path: Path) -> set:
+    """The _base.py classes a file's test classes are built from."""
+    classes = _suite_classes(path, {})
+    return set().union(*(v for name, v in classes.items() if name.startswith("Test")))
+
+
+def _waived(path: Path) -> dict:
+    for node in ast.parse(path.read_text()).body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "WAIVED" for t in node.targets
+        ):
+            return ast.literal_eval(node.value)
+    return {}
+
+
+SERVER_TESTS = sorted(p.name for p in E2E.glob("test_*_server.py"))
+
+
+@pytest.mark.parametrize("name", [n for n in SERVER_TESTS if n not in NOT_MIGRATED])
+def test_a_model_has_or_waives_each_standard_check(name):
+    """A serving file that leaves the fault or routing check out without saying so
+    passes all of its own tests; the omission shows only here."""
+    has, waived = _has(E2E / name), _waived(E2E / name)
+    standard = set(base.STANDARD)
+    missing = standard - has - set(waived)
+    assert not missing, (
+        f"{name} neither has nor waives {sorted(missing)}: put the _base.py class "
+        "on a test class, or give the reason in WAIVED"
+    )
+    assert set(waived) <= standard, f"{name} waives what is not a standard check"
+    assert not set(waived) & has, f"{name} waives a check it has"
+    assert all(isinstance(why, str) and why.strip() for why in waived.values())
+
+
+def test_a_file_listed_as_not_migrated_does_not_use_the_suite():
+    """A migrated file left in the list would skip the check above."""
+    assert set(NOT_MIGRATED) <= set(SERVER_TESTS)
+    assert [name for name in NOT_MIGRATED if _has(E2E / name)] == []
+
 
 # --- the routing line --------------------------------------------------------
 

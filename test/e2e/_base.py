@@ -2,11 +2,12 @@
 
 A served model gets the checks named in ``STANDARD`` by putting the class of each on
 a test class of its own, with a small configuration (its recipe, the steps its
-launches run, its bounds):
+launches run, its bounds, where a fault is injected):
 
 ``Routes``          the tested batches run the launches, read from the server's log
 ``MatchesPrefill``  the tokens of covered steps, scored again by SGLang's prefill (KL)
 ``CheckMode``       ``SGLANG_AMD_MONO_CHECK``: every launch against SGLang's own layer
+``Fault``           a stalled wait stops the launches at address 0 with no token sent
 
 A file that leaves one out says why in ``WAIVED`` (``{"CheckMode": "reason"}``);
 ``test/unit/test_e2e_standard_suite.py`` fails a file that does neither. The checks
@@ -23,6 +24,8 @@ import json
 import os
 import re
 import tempfile
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable, Iterable, Optional, Sequence
@@ -30,18 +33,47 @@ from typing import Callable, Iterable, Optional, Sequence
 import requests
 
 # The checks every served model has or waives, by class name.
-STANDARD = ("Routes", "MatchesPrefill", "CheckMode")
+STANDARD = ("Routes", "MatchesPrefill", "CheckMode", "Fault")
 
 GFX950 = "gfx950"
 # SGLang's names
 MONOKERNEL_FLAG = "--enable-amd-monokernel"
 SERVER_INFO = "/server_info"
 EAGER_STEPS = ("--disable-decode-cuda-graph", "--disable-prefill-cuda-graph")
+# What SGLang and ROCm write of a GPU fault before the process ends: each rank's
+# VRAM as a core file, a py-spy dump of each scheduler, and a wait for both. A test
+# that faults the GPUs on purpose reads none of them.
+CRASH_DUMPS_OFF = {
+    "HSA_DISABLE_COREDUMP_ON_EXCEPTION": "1",
+    "SGLANG_PYSPY_DUMP_BEFORE_CRASH": "0",
+    "SGLANG_CUDA_COREDUMP_BEFORE_CRASH": "0",
+}
 # this package's names
 CHECK_ENV = "SGLANG_AMD_MONO_CHECK"
+FAULT_ENV = "SGLANG_AMD_MONO_FAULT_INJECT"
 # A directory to write every server's log to, and keep it. Unset, a log is a
 # temporary file that is removed when its server stops, and kept when it never starts.
 LOG_DIR_ENV = "SGLANG_AMD_MONO_E2E_LOG_DIR"
+
+# sgl_amd_mono.common.guard's line when a rank's build compiles the stall in
+FAULT_ARMED = re.compile(
+    r"monokernel fault injection armed: rank (\d+) stalls its wait at site (\d+) "
+    r"once the epoch reaches (\d+)"
+)
+# ROCm's two reports of a GPU memory fault: "Memory Fault Error [..., faulting addr:
+# 0x0, kernel: <name>]" and "Memory access fault by GPU ... on address (nil)". A
+# launch that stops itself stores to the null page (guard.stop_launch), so its
+# address is 0.
+_FAULT = re.compile(
+    r"faulting addr: (0x[0-9a-fA-F]+)(?:, kernel: ([^\]\s]+)\])?"
+    r"|on address \(?(nil|0x[0-9a-fA-F]+)\)?"
+)
+STOP_AT_NULL = re.compile(
+    r"faulting addr: 0x0+(?![0-9a-fA-F])|on address \(?(?:nil|0x0+(?![0-9a-fA-F]))"
+)
+# how long a faulted server gets to drop the client's request before the test stops it
+STOP_SETTLE_S = 60
+STOP_POLL_S = 2.0
 
 RECORD = "The river valley archive lists the flood height of every year. "
 # sgl-eval with the model's own sampling and thinking
@@ -355,6 +387,160 @@ def assert_routes(test, log: str, routes: Sequence[Route], lines: Sequence[str] 
         test.assertTrue(line in log, f"not in the log: {line!r}; it has:\n{found}")
 
 
+# --- a stalled wait ----------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class FaultInject:
+    """One injected stall and the request that runs into it."""
+
+    # SGLANG_AMD_MONO_FAULT_INJECT, rank:site:after: the rank whose wait at
+    # ``site`` stalls once its epoch reaches ``after`` (past the server's startup)
+    spec: str
+    # --watchdog-timeout; a wait's deadline is half of it (60 s at most). None:
+    # the recipe's
+    watchdog_s: Optional[int] = None
+    prompts: int = 1  # the requests of the stalled step
+    max_new_tokens: int = 1024
+    # the stop must be in the log this long after the request is sent
+    within_s: int = 300
+    # a regex a stopped kernel's name matches, when ROCm names the kernels
+    kernel: Optional[str] = None
+
+
+def wait_for_log(
+    path: str,
+    pattern: re.Pattern,
+    timeout_s: float,
+    *,
+    start: int = 0,
+    until: Optional[Callable[[], bool]] = None,
+    poll_s: float = STOP_POLL_S,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Optional[re.Match]:
+    """The first match of ``pattern`` in a line of the growing file ``path``, read
+    from byte ``start``: None once ``timeout_s`` passes, or once ``until()`` holds,
+    each after one last read. A line is searched when its newline is there, or at
+    the last read."""
+    deadline = clock() + timeout_s
+    offset, pending = start, b""
+    while True:
+        is_last = clock() >= deadline or (until is not None and until())
+        with open(path, "rb") as f:
+            f.seek(offset)
+            chunk = f.read()
+        offset += len(chunk)
+        whole, newline, rest = (pending + chunk).rpartition(b"\n")
+        if is_last:
+            whole, rest = whole + newline + rest, b""
+        match = pattern.search(whole.decode(errors="replace"))
+        if match is not None or is_last:
+            return match
+        pending = rest
+        sleep(poll_s)
+
+
+def fault_addresses(log: str) -> list:
+    """The address of every GPU memory fault ROCm reported in ``log``."""
+    return [
+        0 if (a or b) == "nil" else int(a or b, 16) for a, _, b in _FAULT.findall(log)
+    ]
+
+
+def stopped_kernels(log: str) -> set:
+    """The kernels ROCm names as faulting at address 0."""
+    return {k for a, k, _ in _FAULT.findall(log) if k and int(a, 16) == 0}
+
+
+def assert_fault_stops(test, recipe: Recipe, fault: FaultInject) -> None:
+    """A stalled wait stops the launches at address 0, and no token of the failed
+    step reaches the client.
+
+    The server runs with ``fault`` compiled into one rank's launches (the guard
+    logs that it is armed) and takes one long request. At the wait's deadline the
+    stalled rank stops its launch with a store to the null page and flags its
+    peers, which stop the same way: ROCm reports each as a memory fault at address
+    0, and that report is what this waits for. The server's own exit is not: after
+    a GPU fault it is SGLang's and ROCm's teardown, minutes of it on some images,
+    so the test stops the server itself.
+    """
+    watchdog = (
+        () if fault.watchdog_s is None else ("--watchdog-timeout", fault.watchdog_s)
+    )
+    server = launch(
+        recipe,
+        extra_env={FAULT_ENV: fault.spec, **CRASH_DUMPS_OFF},
+        extra_args=[str(arg) for arg in watchdog],
+    )
+    texts = []
+
+    def request():
+        text = "Write a long essay about lighthouses."
+        try:
+            r = requests.post(
+                url() + "/generate",
+                json={
+                    "text": text if fault.prompts == 1 else [text] * fault.prompts,
+                    "sampling_params": {
+                        "max_new_tokens": fault.max_new_tokens,
+                        "temperature": 0,
+                        "ignore_eos": True,
+                    },
+                },
+                timeout=fault.within_s + 2 * STOP_SETTLE_S,
+            )
+        except requests.RequestException:
+            return
+        if r.status_code == 200:
+            items = r.json()
+            items = items if isinstance(items, list) else [items]
+            texts.extend(item.get("text") for item in items)
+
+    client = threading.Thread(target=request, daemon=True)
+    try:
+        started = server.log()
+        test.assertTrue(
+            FAULT_ARMED.search(started),
+            f"no rank armed {FAULT_ENV}={fault.spec}:\n{_tail(started)}",
+        )
+        sent_at = os.path.getsize(server.log_path)
+        client.start()
+        stop = wait_for_log(
+            server.log_path,
+            STOP_AT_NULL,
+            fault.within_s,
+            start=sent_at,
+            until=lambda: not client.is_alive(),
+            poll_s=STOP_POLL_S,
+        )
+        if stop is not None:
+            # the peers' reports land, and a server that ran on would answer
+            client.join(STOP_SETTLE_S)
+    finally:
+        log = server.stop()
+        if client.ident is not None:
+            client.join(STOP_SETTLE_S)
+    test.assertFalse(any(texts), "a failed step's tokens reached the client")
+    addresses = fault_addresses(log)
+    test.assertIn(
+        0,
+        addresses,
+        f"no launch stopped at address 0 within {fault.within_s} s of the "
+        f"request:\n{_tail(log)}",
+    )
+    # a launch never runs on after a failed wait, so no fault is at an address
+    # computed from words that never came
+    test.assertEqual(set(addresses), {0}, [hex(a) for a in addresses])
+    kernels = stopped_kernels(log)
+    print(f"stopped at address 0: {sorted(kernels) or 'ROCm named no kernel'}")
+    if fault.kernel is not None and kernels:
+        test.assertTrue(
+            any(re.search(fault.kernel, k) for k in kernels),
+            f"no kernel matching {fault.kernel!r} stopped at address 0: {kernels}",
+        )
+
+
 # --- the classes -------------------------------------------------------------
 # Mixins: a test class lists the ones it needs, then ``CustomTestCase``.
 
@@ -455,6 +641,19 @@ class CheckMode:
     def assert_checked(self, seen: set, want: set) -> None:
         """Every (kind, rows) of ``want`` left a check line."""
         self.assertTrue(want <= seen, f"not checked: {sorted(want - seen)}")
+
+
+class Fault:
+    """``fault`` on a server of its own (``assert_fault_stops``)."""
+
+    recipe: Recipe
+    fault: FaultInject
+
+    def a_stalled_wait_stops_the_launches_without_tokens(self):
+        assert_fault_stops(self, self.recipe, self.fault)
+
+    def test_a_stalled_rank_stops_the_server_without_tokens(self):
+        self.a_stalled_wait_stops_the_launches_without_tokens()
 
 
 class HiddenStates:

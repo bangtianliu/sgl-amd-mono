@@ -85,13 +85,11 @@ sgl-amd-mono/
 
 ## Contributing
 
-Format with [pre-commit](https://pre-commit.com/) (`pre-commit install`) and run
-`pytest test/unit` (CPU only). Every module that reads SGLang internals declares
-them in `SGLANG_READS`, which `test/unit/test_contract.py` checks against the
-installed SGLang. The GPU tests, the accuracy and speed gates and how to start
-them on a PR (the `run-ci` label) are in [scripts/ci/README.md](scripts/ci/README.md);
-the models CI runs are listed in `scripts/ci/models.py`. A new model adds its
-owner to `.github/CODEOWNERS`.
+Read [AGENTS.md](AGENTS.md): the dev guide (what belongs in this repository and
+how to write it), the contribution guide (the flow with SGLang and the PR) and
+the CI test guide (unit, kernel and serving tests and the comparison protocol).
+[scripts/ci/README.md](scripts/ci/README.md) describes the AMD PR test and the
+nightly.
 
 ## License
 

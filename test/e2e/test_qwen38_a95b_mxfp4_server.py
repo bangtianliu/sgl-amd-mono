@@ -149,7 +149,8 @@ class TestMonokernelCheck(CustomTestCase):
         ):
             process = _launch(
                 extra_env={"SGLANG_AMD_MONO_CHECK": "1"},
-                # ARGS' --cuda-graph-config wins over --disable-cuda-graph
+                # ARGS' --cuda-graph-config outranks --disable-decode-cuda-graph,
+                # so a later --cuda-graph-config turns the decode graphs off
                 extra_args=[
                     "--cuda-graph-config",
                     '{"decode":{"backend":"disabled"}}',

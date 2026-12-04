@@ -421,4 +421,11 @@ def test_the_views_read_in_place_and_log_the_copies():
     )
     with mock.patch.object(muse_weights, "QUANT_BF16", False):
         plain = LayerViews.build(bf16, 0, MuseSpark1xRMSNorm(HIDDEN, RMS_EPS), {})
-    assert plain.kind == "bf16" and plain.w13 is None and not plain.quantized
+    assert (
+        plain.kind == "bf16"
+        and plain.w13.data_ptr() == bf16.mlp.experts.w13_weight.data.data_ptr()
+        and plain.w2.data_ptr() == bf16.mlp.experts.w2_weight.data.data_ptr()
+        and plain.s13 is None
+        and plain.s2 is None
+        and not plain.quantized
+    )

@@ -37,7 +37,7 @@ def test_k1_scratch_regions_do_not_overlap():
     assert L.scratch_bytes(lay) == spans[-1][1]
 
 
-@pytest.mark.parametrize("nt", [1, 2])
+@pytest.mark.parametrize("nt", [1, 2, 4])
 def test_kattn_lds_fits(nt):
     assert L.kattn_lds_bytes(nt) <= LDS_BYTES
 
@@ -54,3 +54,32 @@ def test_kattn_scratch_covers_every_partial(s, ql):
     assert (
         lay["attn_pflag"][1] == (s // ql) * 2 * tiles * L.ATTN_MAX_PARTS * 8
     )  # a flag a task
+
+
+@pytest.mark.parametrize("s", [1, 4, 8, 16])
+def test_k3_bf16_lds_and_mid_fit(s):
+    from sgl_amd_mono.muse_spark.gfx950.config import INTER, TOP_K
+    from sgl_amd_mono.muse_spark.gfx950.stages import ffn
+
+    assert ffn.k3_lds_bytes(s, bf16_exp=True) + 256 <= LDS_BYTES
+    assert s * TOP_K * (INTER // 2) <= MAX_TOKENS * TOP_K * ffn.MID_PAIRS
+
+
+@pytest.mark.parametrize("npes", [1, 8])
+def test_sym_layout_zs_regions_disjoint_and_sized(npes):
+    from sgl_amd_mono.muse_spark.gfx950.stages import ffn, post_attn
+
+    lay = ffn.k3_sym_layout(npes)
+    assert lay == post_attn.sym_layout(npes)
+    spans = sorted((off, off + n) for off, n in lay.values())
+    for (a0, a1), (b0, b1) in zip(spans, spans[1:]):
+        assert a1 <= b0
+    assert L.scratch_bytes(lay) == spans[-1][1]
+    assert "attn_zs" in lay and "unp_zs" in lay
+    # 4B zero-sentinel word offsets fit inside attn_zs and unp_zs exactly
+    max_attn_zs_word = post_attn.o_zs_word(npes - 1, 7, HIDDEN - 2)
+    assert (max_attn_zs_word + 1) * 4 == lay["attn_zs"][1]
+    assert MAX_TOKENS * (HIDDEN // 2) * 4 == lay["unp_zs"][1]
+    assert post_attn.o_rs_zs({"W": 8, "S": 8, "pshard": True})
+    assert not post_attn.o_rs_zs({"W": 8, "S": 16, "pshard": True})
+    assert not post_attn.o_rs_zs({"W": 8, "S": 32, "pshard": False})

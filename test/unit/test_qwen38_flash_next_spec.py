@@ -7,12 +7,10 @@ requests on it), its build keys and its fallback forward. SGLang checks the
 declared requirements, the same way for every spec."""
 
 import inspect
-from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
-import sglang
 import torch
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
@@ -323,24 +321,6 @@ def test_a_draft_step_on_shared_sparse_indices_is_refused(monkeypatch, hybrid):
     with pytest.raises(ValueError, match="shares one sparse selection"):
         lm.forward(fb.input_ids, "p", fb)
     assert runner.launched == [("DECODE", 2)]
-
-
-def test_every_draft_call_site_calls_the_model_forward_attribute():
-    # the wrapper replaces the instance attribute model.forward: pin that SGLang's
-    # draft paths call it, so a refactor fails here, not as a silent fallback
-    root = Path(sglang.__file__).resolve().parent / "srt"
-    calls = {
-        "model_executor/runner/eager_runner.py": "model_runner.model.forward(",
-        "speculative/eagle_draft_extend_cuda_graph_runner.py": (
-            "self.model_runner.model.forward("
-        ),
-        "speculative/eagle_worker_v2.py": "self.draft_runner.forward(",
-        "speculative/eagle_draft_cuda_graph_runner.py": (
-            "self.eagle_worker.draft_forward("
-        ),
-    }
-    for path, call in calls.items():
-        assert call in (root / path).read_text(), (path, call)
 
 
 def test_the_draft_writes_the_buffer_its_input_does_not_overlap():

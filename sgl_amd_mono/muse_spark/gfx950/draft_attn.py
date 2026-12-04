@@ -16,16 +16,17 @@ lazy rescale, the transposed V reads, the two-level merge) is K-attn's.
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
+from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
 from flydsl._mlir.dialects import rocdl as rocdl_raw
-from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
 from sgl_amd_mono.common.ops import (
     CM_DEV,
     ballot,
+    bf2_f32,
     fp8_to_bf16x8,
     hw_exp2,
-    lane_gather,
     mfma_bf16,
     permlane_swap,
     rsrc,
@@ -33,12 +34,15 @@ from sgl_amd_mono.common.ops import (
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES, pair_layout
 from sgl_amd_mono.muse_spark.gfx950.config import LOG2E, MAX_TOKENS
 from sgl_amd_mono.muse_spark.gfx950.device import (
+    ATTN_PART_BF16,
     TRACE_LAYERS,
     TRACE_SLOTS,
+    lds_barrier,
     lds_dma_16,
     poll_flags,
     release_stores,
     stamp,
+    wait_vmcnt,
 )
 from sgl_amd_mono.muse_spark.gfx950.layout import ATTN_CHUNK as CHUNK
 from sgl_amd_mono.muse_spark.gfx950.layout import ATTN_KEY_TILES as KEY_TILES
@@ -57,6 +61,7 @@ D_TILES = HEAD_DIM // 16  # 8 dim tiles of the PV MFMA
 MAX_PARTS = 16  # partitions a request at most: a window of 2048 + 8 keys is 9 chunks
 IDS_CHUNKS = 16  # chunks whose page ids a task stages in LDS (the window's 9)
 PART_ROW = 4 + HEAD_DIM  # fp32 words a partial row: (m, l, pad, pad, O[128])
+PART_STRIDE = (4 + HEAD_DIM // 2) if ATTN_PART_BF16 else PART_ROW
 Q_PITCH = (
     HEAD_DIM + 4
 )  # the Q tile's LDS pitch (bf16 elements, 16 B aligned, bank-spread)
@@ -112,21 +117,21 @@ DIRECT_MAX = (
 
 
 def comb_floats(nt: int) -> int:
-    """The key-split merge's LDS floats: four waves' state of ``nt`` tiles (two rounds)."""
-    return (WAVES // 2) * nt * 16 * COMB_ROW
+    """The key-split merge's LDS floats: all 8 waves at once for ``nt == 1`` (1 round),
+    else four waves' state of ``nt`` tiles (two rounds)."""
+    return (WAVES if nt == 1 else WAVES // 2) * nt * 16 * COMB_ROW
 
 
 def dattn_lds(nt: int):
     """D-attn's LDS as two aliasing views (a union of them, built by the launch): a
-    task's Q tiles and the merge jobs' reduction, then either each wave's P tiles
-    and V^T (the chunk loop) or the key splits' merge tree (after it)."""
+    task's Q tiles, then either each wave's K / V ring (the chunk loop) or the key
+    splits' merge tree (after it)."""
 
     @fx.struct
     class Loop:
         qs: fx.Array[
             fx.BFloat16, nt * 16 * Q_PITCH, 16
         ]  # the task's Q rows (its row tiles)
-        red: fx.Array[fx.Float32, THREADS * 10, 16]  # the merge jobs' lane combine
         ring: fx.Array[
             fx.Int32, WAVES * RING_DEPTH * SLOT_WORDS, 16
         ]  # each wave's K / V chunks (DMA ring)
@@ -137,7 +142,6 @@ def dattn_lds(nt: int):
     @fx.struct
     class Tree:
         qs: fx.Array[fx.BFloat16, nt * 16 * Q_PITCH, 16]
-        red: fx.Array[fx.Float32, THREADS * 10, 16]
         comb: fx.Array[fx.Float32, comb_floats(nt), 16]
 
     return Loop, Tree
@@ -145,7 +149,7 @@ def dattn_lds(nt: int):
 
 def lds_views(loop, tree):
     """``c`` entries of the two ``dattn_lds`` views (``.peek()`` of union members)."""
-    return {"qs": loop.qs.ptr, "red": loop.red.ptr, "ring": loop.ring.ptr, "ids": loop.ids.ptr, "comb": tree.comb.ptr}  # fmt: skip
+    return {"qs": loop.qs.ptr, "ring": loop.ring.ptr, "ids": loop.ids.ptr, "comb": tree.comb.ptr}  # fmt: skip
 
 
 @flyc.jit
@@ -172,7 +176,7 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
     V8B = fx.Vector.make_type(8, fx.BFloat16)
     V2I = fx.Vector.make_type(2, fx.Int32)
     V4F = fx.Vector.make_type(4, fx.Float32)
-    qs, ring, ids, comb, red = c["qs"], c["ring"], c["ids"], c["comb"], c["red"]
+    qs, ring, ids, comb = c["qs"], c["ring"], c["ids"], c["comb"]
     wring = ring + wave * (RING_DEPTH * SLOT_WORDS)  # this wave's K / V ring
     table_stride, extra, window, part_in = (
         a["table_stride"],
@@ -190,33 +194,48 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
     r_l2 = rsrc(l2_w.value)
     # q and the block's K / V from this launch's D-pre (``hflag``): past the L2
     hflag, xcm = c.get("hflag"), c.get("xcm", 0)
+    h_flags = c.get("h_flags")
     kv_policy = "sc1" if hflag is not None else ""
     stamp(c, 0)
 
-    def req_pool_of(r):
-        """Request r's row of ``req_to_token`` (int32, or the low word of its int64)."""
-        return fx.Int32(
+    _req_pool_cached = [
+        fx.Int32(
             bo.buffer_load(
                 rsrc(a["req_pool"]),
-                (rpi64 != 0).select(2 * r, r),
+                (rpi64 != 0).select(2 * fx.Int32(rr), fx.Int32(rr)),
                 vec_width=1,
                 dtype=T.i32,
             )
         )
+        for rr in range(R)
+    ]
+
+    def req_pool_of(r):
+        """Request r's row of ``req_to_token`` (cached per request at launch entry)."""
+        v = _req_pool_cached[0]
+        for rr in range_constexpr(1, R):
+            v = (r == rr).select(_req_pool_cached[rr], v)
+        return v
+
+    _seq_lens_cached = [
+        fx.Int32(
+            bo.buffer_load(
+                rsrc(a["seq_lens"]),
+                (lens64 != 0).select(2 * fx.Int32(rr), fx.Int32(rr)),
+                vec_width=1,
+                dtype=T.i32,
+            )
+        )
+        + extra
+        for rr in range(R)
+    ]
 
     def seq_len_of(r):
-        """Request r's keys (int32, or the low word of its int64), the step's rows included."""
-        return (
-            fx.Int32(
-                bo.buffer_load(
-                    rsrc(a["seq_lens"]),
-                    (lens64 != 0).select(2 * r, r),
-                    vec_width=1,
-                    dtype=T.i32,
-                )
-            )
-            + extra
-        )
+        """Request r's keys (cached per request at launch entry)."""
+        v = _seq_lens_cached[0]
+        for rr in range_constexpr(1, R):
+            v = (r == rr).select(_seq_lens_cached[rr], v)
+        return v
 
     def chunk_range(keys, qpos_lo):
         """The chunks [lo, hi) of a request with ``keys`` keys a window from its
@@ -267,10 +286,23 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
         max_span * CHUNK + part - 1
     ) // part  # partitions a (request, head) at most
 
+    FAST_16_ELIGIBLE = NT == 1 and R <= 2 and LOCAL_KV_HEADS == 1 and HEAD_DIM == 128
+    max_keys = _seq_lens_cached[0]
+    for rr in range_constexpr(1, R):
+        max_keys = fx.max(max_keys, _seq_lens_cached[rr])
+    fast_16 = (window == 0) & (part_in == 0) & (max_keys <= 2056) & (max_keys > 0)
+
     def n_parts_of(r):
         """Request r's partitions (its span's, the rest of the task slots idle)."""
         lo, hi = chunk_range(seq_len_of(r), 0)
-        return ((hi - lo) * CHUNK + part - 1) // part
+        np_gen = ((hi - lo) * CHUNK + part - 1) // part
+        if const_expr(FAST_16_ELIGIBLE):
+            np_16 = fx.min(
+                fx.max((seq_len_of(r) + fx.Int32(127)) // fx.Int32(128), fx.Int32(1)),
+                fx.Int32(16),
+            )
+            return fast_16.select(np_16, np_gen)
+        return np_gen
 
     def pflag_at(r, h, rt, p):
         """Pair index of the flag of the task holding row tile ``rt`` of (request r,
@@ -280,14 +312,14 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
         return ((r * LOCAL_KV_HEADS + h) * ROW_TILES + (rt // NT) * NT) * MAX_PARTS + p
 
     def part_row(r, h, p, row):
-        """Float index of (request r, head h, partition p)'s row record."""
-        return (((r * LOCAL_KV_HEADS + h) * MAX_PARTS + p) * ROWS + row) * PART_ROW
+        """Word index of (request r, head h, partition p)'s row record."""
+        return (((r * LOCAL_KV_HEADS + h) * MAX_PARTS + p) * ROWS + row) * PART_STRIDE
 
     def l2_row(r, h, rt, g, row16):
-        """Float index of (request r, head h, row tile rt, group g)'s level-2 row record."""
+        """Word index of (request r, head h, row tile rt, group g)'s level-2 row record."""
         return (
             (((r * LOCAL_KV_HEADS + h) * ROW_TILES + rt) * GROUPS + g) * 16 + row16
-        ) * PART_ROW
+        ) * PART_STRIDE
 
     def fold(m, l, ov, m2, l2, v2, ok):
         """(m, l, O) with a partial folded in (``ok``: it exists)."""
@@ -336,7 +368,9 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
             fx.ptr_store(
                 qv.bitcast(fx.BFloat16), qs + ((i_t * 16 + q_row) * Q_PITCH + d0)
             )
-        gpu.barrier()
+        if (tid < IDS_CHUNKS * 16) & use_pre:
+            fx.ptr_store(pre_id // 16, ids + tid)
+        lds_barrier()
         # each tile's A operands of this lane: row l16, dims 8 g4 + 32 step
         qa = [
             [
@@ -392,10 +426,14 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
         v_key = 4 * g4 + (l16 // 2) % 4
 
         def issue(cc, sl, b_lo):
-            """Chunk cc's four pages -> ring slot sl (always eight loads: the counts)."""
+            """Chunk cc's four pages -> ring slot sl (4 K DMAs then 4 V DMAs)."""
             slot = wring + sl * SLOT_WORDS
+            pgs = [
+                fx.ptr_load(ids + ((cc - b_lo) * 16 + 2 * ks + kt))
+                for kt in range(KEY_TILES)
+            ]
             for kt in range_constexpr(KEY_TILES):
-                pg = fx.ptr_load(ids + ((cc - b_lo) * 16 + 2 * ks + kt))  # uniform
+                pg = pgs[kt]
                 for hf in range_constexpr(PAGE_DMAS):
                     voff = ((pg * 16 + l16d) * LOCAL_KV_HEADS + h) * HEAD_DIM + (
                         c16d + 4 * hf
@@ -403,6 +441,12 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
                     lds_dma_16(
                         r_k, slot + (kt * PAGE_WORDS + hf * 256), voff, kv_policy
                     )
+            for kt in range_constexpr(KEY_TILES):
+                pg = pgs[kt]
+                for hf in range_constexpr(PAGE_DMAS):
+                    voff = ((pg * 16 + l16d) * LOCAL_KV_HEADS + h) * HEAD_DIM + (
+                        c16d + 4 * hf
+                    ) * 16
                     lds_dma_16(
                         r_v,
                         slot + ((KEY_TILES + kt) * PAGE_WORDS + kt * V_SKEW + hf * 256),
@@ -429,19 +473,15 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
             b_lo = c_lo + b * IDS_CHUNKS
             b_hi = fx.min(b_lo + IDS_CHUNKS, c_hi)
             b_last = b_hi - 1
-            gpu.barrier()  # the previous block's ids are consumed
-            if tid < IDS_CHUNKS * 16:
-                if (b == 0) & use_pre:
-                    fx.ptr_store(
-                        pre_id // 16, ids + tid
-                    )  # (loaded before the head flags)
-                else:
+            if (b != 0) | (~use_pre):
+                lds_barrier()  # the previous block's ids are consumed
+                if tid < IDS_CHUNKS * 16:
                     rpi = req_pool_of(r)
                     idx = tid
                     cc_i = fx.min(b_lo + idx // 16, c_last)
                     slot0 = fx.Int32(bo.buffer_load(r_pt, rpi * table_stride + (cc_i * 16 + idx % 16) * 16, vec_width=1, dtype=T.i32))  # fmt: skip
                     fx.ptr_store(slot0 // 16, ids + idx)
-            gpu.barrier()
+                lds_barrier()
             # only real chunks go out (a clamped repeat of the last chunk cost a third DMA
             # whose landing the block's end waited for); the wait below counts what is in flight
             issue(b_lo, 0, b_lo)
@@ -452,11 +492,13 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
                 slot = wring + sl * SLOT_WORDS
                 key0 = cc * CHUNK + ks * KEYS_PER_WAVE
                 if cc + 1 <= b_last:
-                    rocdl.s_waitcnt(
-                        vmcnt=2 * KEY_TILES * PAGE_DMAS
-                    )  # chunk cc's pages landed (cc + 1's in flight)
+                    wait_vmcnt(
+                        3 * KEY_TILES * PAGE_DMAS
+                    )  # Wait #1: chunk cc's K landed (cc's V + cc + 1's K/V in flight)
                 else:
-                    rocdl.s_waitcnt(vmcnt=0)  # chunk cc (the block's last) landed
+                    wait_vmcnt(
+                        KEY_TILES * PAGE_DMAS
+                    )  # Wait #1: chunk cc's K landed (cc's V in flight)
                 # the chunk's K operands (tile kt, step: key l16, dims 32 step + 8 g4)
                 kb = []
                 for kt in range_constexpr(KEY_TILES):
@@ -483,41 +525,47 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
                             kidx = key0 + kt * TILE + 4 * g4 + e
                             ok = row_live[it] & (inner | ((kidx < keys) & ((window == 0) | ((ctx - kidx) <= window))))  # fmt: skip
                             vals.append(
-                                ok.select(fx.Float32(st[e]) * qk_scale, fx.Float32(NEG))
+                                ok.select(
+                                    fx.Float32(st[e]) * qk_scale,
+                                    fx.Float32(NEG),
+                                )
                             )
                     sc.append(vals)
                     m8 = vals[0]
                     for j in range_constexpr(1, 2 * KEY_TILES * 4 // 2):
                         m8 = fx.max(m8, vals[j])
                     mx.append(quad_max(m8))
-                # ---- the lazy rescale: when any row's chunk max exceeds its reference by TAU,
-                # every row takes its new max and its sum and O are rescaled (selects:
-                # the step is wave-uniform, the values are loop-carried)
-                need = mx[0] > m_ref[0] + TAU
-                for it in range_constexpr(1, NT):
-                    need = need | (mx[it] > m_ref[it] + TAU)
-                move = ballot(need) != 0
-                alphas_acc = []
-                for it in range_constexpr(NT):
-                    m_new = move.select(fx.max(m_ref[it], mx[it]), m_ref[it])
-                    m_g = (m_new > fx.Float32(NO_MAX)).select(m_new, fx.Float32(0.0))
-                    alpha = hw_exp2(
-                        m_ref[it] - m_g
-                    )  # 0 from NEG (a first chunk), 1 when nothing moved
-                    l_lane[it] = l_lane[it] * alpha
-                    m_ref[it] = m_new
-                    # O rows 4 g4 + e take the alpha of row 4 g4 + e: from lane 4 g4 + e (its g4 = 0 copy)
-                    a_rows = [
-                        fx.Int32(
-                            rocdl.ds_bpermute(
-                                T.i32, (4 * g4 + e) * 4, alpha.bitcast(fx.Int32)
+                # ---- the lazy rescale: skip ds_bpermute + zero-mul on chunk 0!
+                if (b == 0) & (cc == b_lo):
+                    for it in range_constexpr(NT):
+                        m_ref[it] = mx[it]
+                else:
+                    need = mx[0] > m_ref[0] + TAU
+                    for it in range_constexpr(1, NT):
+                        need = need | (mx[it] > m_ref[it] + TAU)
+                    move = ballot(need) != 0
+                    if move:
+                        for it in range_constexpr(NT):
+                            m_new = fx.max(m_ref[it], mx[it])
+                            m_g = (m_new > fx.Float32(NO_MAX)).select(
+                                m_new, fx.Float32(0.0)
                             )
-                        ).bitcast(fx.Float32)
-                        for e in range(4)
-                    ]
-                    al = fx.Vector.from_elements(a_rows, fx.Float32)
-                    accs[it] = [accs[it][dt] * al for dt in range(D_TILES)]
-                # ---- P = exp2(S - m) as the PV A operand (eight bf16 a lane), the lane's row sums
+                            alpha = hw_exp2(m_ref[it] - m_g)
+                            l_lane[it] = l_lane[it] * alpha
+                            m_ref[it] = m_new
+                            a_rows = [
+                                fx.Int32(
+                                    rocdl.ds_bpermute(
+                                        T.i32,
+                                        (4 * g4 + e) * 4,
+                                        alpha.bitcast(fx.Int32),
+                                    )
+                                ).bitcast(fx.Float32)
+                                for e in range(4)
+                            ]
+                            al = fx.Vector.from_elements(a_rows, fx.Float32)
+                            accs[it] = [accs[it][dt] * al for dt in range(D_TILES)]
+                # ---- P = exp2(S - m) as PV A operand, lane's row sums
                 p_ops = []
                 for it in range_constexpr(NT):
                     m_g = (m_ref[it] > fx.Float32(NO_MAX)).select(
@@ -533,8 +581,12 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
                     p_ops.append(
                         fx.Vector.from_elements(ps, fx.Float32).to(fx.BFloat16)
                     )
-                # ---- PV: V^T operands by transposed LDS reads (dim tile dt: lane (g4, l16) gets
-                # dim 16 dt + l16 at keys 4 g4 .. of page 0 then of page 1)
+                # Wait #2: chunk cc's V pages landed before transposed LDS reads
+                if cc + 1 <= b_last:
+                    wait_vmcnt(2 * KEY_TILES * PAGE_DMAS)
+                else:
+                    wait_vmcnt(0)
+                # ---- PV: V^T operands by transposed LDS reads
                 b_v = []
                 for dt in range_constexpr(D_TILES):
                     widx = slot + ((KEY_TILES + v_page) * PAGE_WORDS + v_page * V_SKEW) + (dt * 256 + v_key * 16 + (l16 % 2) * 8) // 4  # fmt: skip
@@ -546,6 +598,11 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
                         fx.Int32,
                     )  # gfx950 ds_read_b64_tr_b8
                     b_v.append(fp8_to_bf16x8(w[0], w[1]))
+                rocdl.s_waitcnt(
+                    lgkmcnt=0
+                )  # every read of slot is done -> overlap next issue under PV MFMAs!
+                if cc + 2 <= b_last:
+                    issue(cc + 2, sl, b_lo)  # chunk cc + 2 into this slot
                 accs = [
                     [
                         mfma_bf16(p_ops[it], b_v[dt], accs[it][dt])
@@ -553,21 +610,12 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
                     ]
                     for it in range(NT)
                 ]
-                rocdl.s_waitcnt(lgkmcnt=0)  # every read of the slot is done
-                if cc + 2 <= b_last:
-                    issue(cc + 2, sl, b_lo)  # chunk cc + 2 into this slot
                 if cc == b_lo:
                     stamp(c, 4)  # the first chunk done
-            rocdl.s_waitcnt(
-                vmcnt=0
-            )  # the tail's repeated loads land before the LDS is reused
         stamp(c, 5)  # the chunk loop done
-        gpu.barrier()  # every wave is done with the ring: the merge tree reuses the LDS
+        lds_barrier()  # every wave is done with the ring: the merge tree reuses the LDS
 
-        # ---- the key splits merge in LDS in one round: every wave writes its
-        # (m, l, O) rows (a (split, tile, row) record is COMB_ROW floats, O from
-        # O_OFF); then each wave owns 2 NT of the task's rows, folds the eight splits
-        # of them (a lane: one row, DPL dims) and publishes them with vector stores
+        # ---- the key splits merge in LDS: 1 round for NT == 1 (all 8 waves at once), 2 rounds for NT > 1
         def comb_at(slot, it, row):
             return comb + ((slot * NT + it) * 16 + row) * COMB_ROW
 
@@ -578,28 +626,26 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
         trow = wave * RPW + lane // LPR  # the task row (0 .. NT 16)
         it_f, row_f = trow // 16, trow % 16
         dd = (lane % LPR) * DPL
-        m_f = fx.Float32(NEG)
-        l_f = fx.Float32(0.0)
-        o_f = fx.Vector.filled(DPL, 0.0, fx.Float32)
         l_rows = [quad_sum(l_lane[it]) for it in range(NT)]
-        for rnd in range_constexpr(2):
-            # the round's four waves write their (m, l, O) rows (the tree holds four)
-            if wave // (WAVES // 2) == rnd:
-                for it in range_constexpr(NT):
-                    if g4 == 0:
-                        base = comb_at(ks % (WAVES // 2), it, l16)
-                        fx.ptr_store(m_ref[it], base)
-                        fx.ptr_store(l_rows[it], base + 1)
-                    for e in range_constexpr(4):
-                        base = comb_at(ks % (WAVES // 2), it, 4 * g4 + e)
-                        for dt in range_constexpr(D_TILES):
-                            fx.ptr_store(
-                                fx.Float32(accs[it][dt][e]),
-                                base + (O_OFF + dt * 16 + l16),
-                            )
-            gpu.barrier()
-            for src in range_constexpr(WAVES // 2):
-                base = comb_at(src, it_f, row_f)
+        if const_expr(NT == 1):
+            if g4 == 0:
+                base = comb_at(ks, 0, l16)
+                fx.ptr_store(m_ref[0], base)
+                fx.ptr_store(l_rows[0], base + 1)
+            for e in range_constexpr(4):
+                base = comb_at(ks, 0, 4 * g4 + e)
+                for dt in range_constexpr(D_TILES):
+                    fx.ptr_store(
+                        fx.Float32(accs[0][dt][e]),
+                        base + (O_OFF + dt * 16 + l16),
+                    )
+            lds_barrier()
+            base0 = comb_at(0, 0, row_f)
+            m_f = fx.ptr_load(base0)
+            l_f = fx.ptr_load(base0 + 1)
+            o_f = fx.Vector(fx.ptr_load(base0 + (O_OFF + dd), result_type=VD))
+            for src in range_constexpr(1, WAVES):
+                base = comb_at(src, 0, row_f)
                 m2 = fx.ptr_load(base)
                 l2 = fx.ptr_load(base + 1)
                 v2 = fx.Vector(fx.ptr_load(base + (O_OFF + dd), result_type=VD))
@@ -608,8 +654,37 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
                 a1 = hw_exp2(m_f - mg)
                 a2 = hw_exp2(m2 - mg)
                 m_f, l_f, o_f = mn, l_f * a1 + l2 * a2, o_f * a1 + v2 * a2
-            gpu.barrier()  # the tree is rewritten by the next round / the next task
-        # ---- the task's partial rows: plain fp32 words, then the flag
+        else:
+            m_f = fx.Float32(NEG)
+            l_f = fx.Float32(0.0)
+            o_f = fx.Vector.filled(DPL, 0.0, fx.Float32)
+            for rnd in range_constexpr(2):
+                if wave // (WAVES // 2) == rnd:
+                    for it in range_constexpr(NT):
+                        if g4 == 0:
+                            base = comb_at(ks % (WAVES // 2), it, l16)
+                            fx.ptr_store(m_ref[it], base)
+                            fx.ptr_store(l_rows[it], base + 1)
+                        for e in range_constexpr(4):
+                            base = comb_at(ks % (WAVES // 2), it, 4 * g4 + e)
+                            for dt in range_constexpr(D_TILES):
+                                fx.ptr_store(
+                                    fx.Float32(accs[it][dt][e]),
+                                    base + (O_OFF + dt * 16 + l16),
+                                )
+                lds_barrier()
+                for src in range_constexpr(WAVES // 2):
+                    base = comb_at(src, it_f, row_f)
+                    m2 = fx.ptr_load(base)
+                    l2 = fx.ptr_load(base + 1)
+                    v2 = fx.Vector(fx.ptr_load(base + (O_OFF + dd), result_type=VD))
+                    mn = fx.max(m_f, m2)
+                    mg = (mn > fx.Float32(NO_MAX)).select(mn, fx.Float32(0.0))
+                    a1 = hw_exp2(m_f - mg)
+                    a2 = hw_exp2(m2 - mg)
+                    m_f, l_f, o_f = mn, l_f * a1 + l2 * a2, o_f * a1 + v2 * a2
+                lds_barrier()  # the tree is rewritten by the next round / the next task
+        # ---- the task's partial rows: BF16 normalized O/l (ATTN_PART_BF16) or plain fp32, then the flag
         row = rt0 * 16 + trow
         if row < ROWS:
             base = part_row(r, h, p, row)
@@ -620,15 +695,24 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
                     base,
                     cache_modifier=CM_DEV,
                 )
-            for hf in range_constexpr(DPL // 4):
-                quad = fx.Vector.from_elements(
-                    [fx.Float32(o_f[4 * hf + j]) for j in range(4)], fx.Float32
+            if const_expr(ATTN_PART_BF16):
+                inv = (l_f > fx.Float32(0.0)).select(
+                    fx.Float32(1.0) / l_f, fx.Float32(0.0)
                 )
+                packed = (o_f * inv).to(fx.BFloat16).bitcast(fx.Int32)
                 bo.buffer_store(
-                    quad, r_part, base + O_OFF + dd + 4 * hf, cache_modifier=CM_DEV
+                    packed, r_part, base + O_OFF + dd // 2, cache_modifier=CM_DEV
                 )
+            else:
+                for hf in range_constexpr(DPL // 4):
+                    quad = fx.Vector.from_elements(
+                        [fx.Float32(o_f[4 * hf + j]) for j in range(4)], fx.Float32
+                    )
+                    bo.buffer_store(
+                        quad, r_part, base + O_OFF + dd + 4 * hf, cache_modifier=CM_DEV
+                    )
         release_stores()
-        gpu.barrier()
+        lds_barrier()
         if tid == 0:
             put(pflag, pflag_at(r, h, rt0, p), fx.Int32(1))
 
@@ -659,17 +743,288 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
             local % np_r,
         )
 
-    # this CTA's first task's first block of page ids, loaded before the head flags (the
-    # request's req_to_token row does not depend on this launch): the dependent
-    # req_pool -> table round trips overlap the wait instead of following Q
-    rq0, hq0, rtq0, pq0 = job_of(fx.min(bid, total - 1))
-    pre_id = first_ids(rq0, pq0)
-    if const_expr(hflag is not None):
-        if bid < total:
-            poll_flags(c, [(hflag, c["h_flags"])])
-    for job in range(bid, total, BLOCKS):
-        r, h, rt0, p = job_of(job)
-        attn_task(r, h, rt0, p, pre_id, job == bid)
+    def quad_max_1p(v):
+        for off in (32, 16):
+            x, y = permlane_swap(off, v.bitcast(fx.Int32), v.bitcast(fx.Int32))
+            v = fx.max(x.bitcast(fx.Float32), y.bitcast(fx.Float32))
+        return v
+
+    def quad_sum_1p(v):
+        for off in (32, 16):
+            x, y = permlane_swap(off, v.bitcast(fx.Int32), v.bitcast(fx.Int32))
+            v = x.bitcast(fx.Float32) + y.bitcast(fx.Float32)
+        return v
+
+    def attn_task_1p(r, h, rt0, p, keys, pg, pg_tail):
+        """16-split single-page-per-wave fast path (R <= 2, NT == 1, keys <= 2056):
+        - K/V DMA + direct-to-VGPR Q load all issued in parallel (zero qs LDS, zero barrier)
+        - ring upper half [17408..25600] is disjoint from comb [0..16896] (zero pre-comb barrier)
+        - tail page 128 (keys 2048..2055) folded on p == 15, wave 0 when keys > 2048."""
+        ks = wave
+        l16d, c16d = lane % 16, lane // 16
+        vslot = ring + (17408 + ks * (2 * PAGE_WORDS))
+        v_key_1p = 4 * g4 + (l16 // 2) % 4
+        row_q = rt0 * 16 + l16
+        row_live = row_q < ROWS
+        rc = fx.min(row_q, ROWS - 1)
+        t_q = r * QL + rc // GQA
+        hg_q = rc % GQA
+        stamp(c, 3)
+        for hf in range_constexpr(PAGE_DMAS):
+            voff = ((pg * 16 + l16d) * LOCAL_KV_HEADS + h) * HEAD_DIM + (
+                c16d + 4 * hf
+            ) * 16
+            lds_dma_16(r_k, vslot + hf * 256, voff, kv_policy)
+        qa = [
+            fx.Vector(
+                bo.buffer_load(
+                    r_q,
+                    (t_q * Q_K + (h * GQA + hg_q) * HEAD_DIM + 32 * step + 8 * g4) // 2,
+                    vec_width=4,
+                    dtype=T.i32,
+                    cache_modifier=xcm,
+                )
+            ).bitcast(fx.BFloat16)
+            for step in range(D_STEPS)
+        ]
+        for hf in range_constexpr(PAGE_DMAS):
+            voff = ((pg * 16 + l16d) * LOCAL_KV_HEADS + h) * HEAD_DIM + (
+                c16d + 4 * hf
+            ) * 16
+            lds_dma_16(r_v, vslot + (PAGE_WORDS + hf * 256), voff, kv_policy)
+        wait_vmcnt(0)
+        kb = []
+        for step in range_constexpr(D_STEPS):
+            widx = vslot + ((2 * step + g4 // 2) * 256 + l16 * 16 + (g4 % 2) * 8) // 4
+            w = fx.Vector(fx.ptr_load(widx, result_type=V2I))
+            kb.append(fp8_to_bf16x8(w[0], w[1]))
+        st = fx.Vector.filled(4, 0.0, fx.Float32)
+        for step in range_constexpr(D_STEPS):
+            st = mfma_bf16(kb[step], qa[step], st)
+        key0 = (p * 8 + ks) * 16
+        vals = [
+            (row_live & ((key0 + 4 * g4 + e) < keys)).select(
+                fx.Float32(st[e]) * qk_scale, fx.Float32(NEG)
+            )
+            for e in range(4)
+        ]
+        m_ref = quad_max_1p(fx.max(fx.max(vals[0], vals[1]), fx.max(vals[2], vals[3])))
+        m_g = (m_ref > fx.Float32(NO_MAX)).select(m_ref, fx.Float32(0.0))
+        ps = [hw_exp2(vals[e] - m_g) for e in range(4)]
+        l_lane = (ps[0] + ps[1]) + (ps[2] + ps[3])
+        p_op = fx.Vector.from_elements(
+            ps + [fx.Float32(0.0), fx.Float32(0.0), fx.Float32(0.0), fx.Float32(0.0)],
+            fx.Float32,
+        ).to(fx.BFloat16)
+        b_v = []
+        for dt in range_constexpr(D_TILES):
+            widx = vslot + PAGE_WORDS + (dt * 256 + v_key_1p * 16 + (l16 % 2) * 8) // 4
+            w = fx.Vector(
+                rocdl_raw.ds_read_tr8_b64(T.vec(2, T.i32), widx.llvm_ptr).result,
+                (2,),
+                fx.Int32,
+            )
+            b_v.append(fp8_to_bf16x8(w[0], w[1]))
+        a0 = mfma_bf16(p_op, b_v[0], fx.Vector.filled(4, 0.0, fx.Float32))
+        a1 = mfma_bf16(p_op, b_v[1], fx.Vector.filled(4, 0.0, fx.Float32))
+        a2 = mfma_bf16(p_op, b_v[2], fx.Vector.filled(4, 0.0, fx.Float32))
+        a3 = mfma_bf16(p_op, b_v[3], fx.Vector.filled(4, 0.0, fx.Float32))
+        a4 = mfma_bf16(p_op, b_v[4], fx.Vector.filled(4, 0.0, fx.Float32))
+        a5 = mfma_bf16(p_op, b_v[5], fx.Vector.filled(4, 0.0, fx.Float32))
+        a6 = mfma_bf16(p_op, b_v[6], fx.Vector.filled(4, 0.0, fx.Float32))
+        a7 = mfma_bf16(p_op, b_v[7], fx.Vector.filled(4, 0.0, fx.Float32))
+        if (keys > 2048) & (p == 15) & (ks == 0):
+            rocdl.s_waitcnt(lgkmcnt=0)
+            for hf in range_constexpr(PAGE_DMAS):
+                voff = ((pg_tail * 16 + l16d) * LOCAL_KV_HEADS + h) * HEAD_DIM + (
+                    c16d + 4 * hf
+                ) * 16
+                lds_dma_16(r_k, vslot + hf * 256, voff, kv_policy)
+            for hf in range_constexpr(PAGE_DMAS):
+                voff = ((pg_tail * 16 + l16d) * LOCAL_KV_HEADS + h) * HEAD_DIM + (
+                    c16d + 4 * hf
+                ) * 16
+                lds_dma_16(r_v, vslot + (PAGE_WORDS + hf * 256), voff, kv_policy)
+            wait_vmcnt(0)
+            kb2 = []
+            for step in range_constexpr(D_STEPS):
+                widx = (
+                    vslot + ((2 * step + g4 // 2) * 256 + l16 * 16 + (g4 % 2) * 8) // 4
+                )
+                w = fx.Vector(fx.ptr_load(widx, result_type=V2I))
+                kb2.append(fp8_to_bf16x8(w[0], w[1]))
+            st2 = fx.Vector.filled(4, 0.0, fx.Float32)
+            for step in range_constexpr(D_STEPS):
+                st2 = mfma_bf16(kb2[step], qa[step], st2)
+            vals2 = [
+                (row_live & ((fx.Int32(2048) + 4 * g4 + e) < keys)).select(
+                    fx.Float32(st2[e]) * qk_scale, fx.Float32(NEG)
+                )
+                for e in range(4)
+            ]
+            mx2 = quad_max_1p(
+                fx.max(fx.max(vals2[0], vals2[1]), fx.max(vals2[2], vals2[3]))
+            )
+            m_new = fx.max(m_ref, mx2)
+            m_g2 = (m_new > fx.Float32(NO_MAX)).select(m_new, fx.Float32(0.0))
+            alpha = hw_exp2(m_ref - m_g2)
+            l_lane = l_lane * alpha
+            m_ref = m_new
+            a_rows = [
+                fx.Int32(
+                    rocdl.ds_bpermute(T.i32, (4 * g4 + e) * 4, alpha.bitcast(fx.Int32))
+                ).bitcast(fx.Float32)
+                for e in range(4)
+            ]
+            al = fx.Vector.from_elements(a_rows, fx.Float32)
+            a0, a1, a2, a3 = a0 * al, a1 * al, a2 * al, a3 * al
+            a4, a5, a6, a7 = a4 * al, a5 * al, a6 * al, a7 * al
+            ps2 = [hw_exp2(vals2[e] - m_g2) for e in range(4)]
+            l_lane = l_lane + ((ps2[0] + ps2[1]) + (ps2[2] + ps2[3]))
+            p_op2 = fx.Vector.from_elements(
+                ps2
+                + [
+                    fx.Float32(0.0),
+                    fx.Float32(0.0),
+                    fx.Float32(0.0),
+                    fx.Float32(0.0),
+                ],
+                fx.Float32,
+            ).to(fx.BFloat16)
+            bv2 = []
+            for dt in range_constexpr(D_TILES):
+                widx = (
+                    vslot + PAGE_WORDS + (dt * 256 + v_key_1p * 16 + (l16 % 2) * 8) // 4
+                )
+                w = fx.Vector(
+                    rocdl_raw.ds_read_tr8_b64(T.vec(2, T.i32), widx.llvm_ptr).result,
+                    (2,),
+                    fx.Int32,
+                )
+                bv2.append(fp8_to_bf16x8(w[0], w[1]))
+            a0 = mfma_bf16(p_op2, bv2[0], a0)
+            a1 = mfma_bf16(p_op2, bv2[1], a1)
+            a2 = mfma_bf16(p_op2, bv2[2], a2)
+            a3 = mfma_bf16(p_op2, bv2[3], a3)
+            a4 = mfma_bf16(p_op2, bv2[4], a4)
+            a5 = mfma_bf16(p_op2, bv2[5], a5)
+            a6 = mfma_bf16(p_op2, bv2[6], a6)
+            a7 = mfma_bf16(p_op2, bv2[7], a7)
+        accs1 = [a0, a1, a2, a3, a4, a5, a6, a7]
+        stamp(c, 4)
+        stamp(c, 5)
+
+        def comb_at1(slot_i, row_i):
+            return comb + (slot_i * 16 + row_i) * COMB_ROW
+
+        RPW = 2
+        LPR = 32
+        DPL = HEAD_DIM // LPR
+        VD = fx.Vector.make_type(DPL, fx.Float32)
+        trow = wave * RPW + lane // LPR
+        row_f = trow % 16
+        dd = (lane % LPR) * DPL
+        l_row = quad_sum_1p(l_lane)
+        if g4 == 0:
+            base = comb_at1(ks, l16)
+            fx.ptr_store(m_ref, base)
+            fx.ptr_store(l_row, base + 1)
+        for e in range_constexpr(4):
+            base = comb_at1(ks, 4 * g4 + e)
+            for dt in range_constexpr(D_TILES):
+                fx.ptr_store(fx.Float32(accs1[dt][e]), base + (O_OFF + dt * 16 + l16))
+        lds_barrier()
+        base0 = comb_at1(0, row_f)
+        m_f = fx.ptr_load(base0)
+        l_f = fx.ptr_load(base0 + 1)
+        o_f = fx.Vector(fx.ptr_load(base0 + (O_OFF + dd), result_type=VD))
+        for src in range_constexpr(1, WAVES):
+            base = comb_at1(src, row_f)
+            m2 = fx.ptr_load(base)
+            l2 = fx.ptr_load(base + 1)
+            v2 = fx.Vector(fx.ptr_load(base + (O_OFF + dd), result_type=VD))
+            mn = fx.max(m_f, m2)
+            mg = (mn > fx.Float32(NO_MAX)).select(mn, fx.Float32(0.0))
+            ex1 = hw_exp2(m_f - mg)
+            ex2 = hw_exp2(m2 - mg)
+            m_f, l_f, o_f = mn, l_f * ex1 + l2 * ex2, o_f * ex1 + v2 * ex2
+        row = rt0 * 16 + trow
+        if row < ROWS:
+            base = part_row(r, h, p, row)
+            if lane % LPR == 0:
+                bo.buffer_store(
+                    fx.Vector.from_elements([m_f, l_f], fx.Float32),
+                    r_part,
+                    base,
+                    cache_modifier=CM_DEV,
+                )
+            if const_expr(ATTN_PART_BF16):
+                inv = (l_f > fx.Float32(0.0)).select(
+                    fx.Float32(1.0) / l_f, fx.Float32(0.0)
+                )
+                packed = (o_f * inv).to(fx.BFloat16).bitcast(fx.Int32)
+                bo.buffer_store(
+                    packed, r_part, base + O_OFF + dd // 2, cache_modifier=CM_DEV
+                )
+            else:
+                for hf in range_constexpr(DPL // 4):
+                    quad = fx.Vector.from_elements(
+                        [fx.Float32(o_f[4 * hf + j]) for j in range(4)], fx.Float32
+                    )
+                    bo.buffer_store(
+                        quad, r_part, base + O_OFF + dd + 4 * hf, cache_modifier=CM_DEV
+                    )
+        release_stores()
+        lds_barrier()
+        if tid == 0:
+            put(pflag, pflag_at(r, h, rt0, p), fx.Int32(1))
+
+    if const_expr(FAST_16_ELIGIBLE):
+        if fast_16:
+            if bid < total:
+                r1, h1, rt1, p1 = job_of(bid)
+                keys1 = seq_len_of(r1)
+                rpi1 = req_pool_of(r1)
+                max_pg1 = (keys1 - fx.Int32(1)) // fx.Int32(16)
+                pg_idx1 = fx.min(p1 * fx.Int32(8) + wave, max_pg1)
+                pg1 = fx.Int32(
+                    bo.buffer_load(
+                        r_pt,
+                        rpi1 * table_stride + pg_idx1 * fx.Int32(16),
+                        vec_width=1,
+                        dtype=T.i32,
+                    )
+                ) // fx.Int32(16)
+                pg_tail1 = fx.Int32(
+                    bo.buffer_load(
+                        r_pt,
+                        rpi1 * table_stride
+                        + fx.min(fx.Int32(128), max_pg1) * fx.Int32(16),
+                        vec_width=1,
+                        dtype=T.i32,
+                    )
+                ) // fx.Int32(16)
+                if const_expr(hflag is not None):
+                    poll_flags(c, [(hflag, h_flags)])
+                attn_task_1p(r1, h1, rt1, p1, keys1, pg1, pg_tail1)
+        else:
+            rq0, hq0, rtq0, pq0 = job_of(fx.min(bid, total - 1))
+            pre_id = first_ids(rq0, pq0)
+            if const_expr(hflag is not None):
+                if bid < total:
+                    poll_flags(c, [(hflag, h_flags)])
+            for job in range(bid, total, BLOCKS):
+                r, h, rt0, p = job_of(job)
+                attn_task(r, h, rt0, p, pre_id, job == bid)
+    else:
+        rq0, hq0, rtq0, pq0 = job_of(fx.min(bid, total - 1))
+        pre_id = first_ids(rq0, pq0)
+        if const_expr(hflag is not None):
+            if bid < total:
+                poll_flags(c, [(hflag, h_flags)])
+        for job in range(bid, total, BLOCKS):
+            r, h, rt0, p = job_of(job)
+            attn_task(r, h, rt0, p, pre_id, job == bid)
     stamp(c, 1)  # the attention tasks done
     pre = prefetch() if prefetch is not None else None
 
@@ -686,28 +1041,46 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
     n_l2 = R * LOCAL_KV_HEADS * ROW_TILES
 
     def load_rec(r_src, base, d0):
-        """A record's (m, l) and this thread's 8 dims of O from ``d0`` (plain words)."""
+        """A record's (m, l) and this thread's 8 dims of O from ``d0`` (bf16 normalized
+        when ATTN_PART_BF16, else plain fp32 words)."""
         ml = fx.Vector(
             bo.buffer_load(r_src, base, vec_width=2, dtype=T.f32, cache_modifier=CM_DEV)
         )
-        o0 = fx.Vector(
-            bo.buffer_load(
-                r_src,
-                base + O_OFF + d0,
-                vec_width=4,
-                dtype=T.f32,
-                cache_modifier=CM_DEV,
+        if const_expr(ATTN_PART_BF16):
+            w4 = fx.Vector(
+                bo.buffer_load(
+                    r_src,
+                    base + O_OFF + d0 // 2,
+                    vec_width=4,
+                    dtype=T.i32,
+                    cache_modifier=CM_DEV,
+                )
             )
-        )
-        o1 = fx.Vector(
-            bo.buffer_load(
-                r_src,
-                base + O_OFF + d0 + 4,
-                vec_width=4,
-                dtype=T.f32,
-                cache_modifier=CM_DEV,
+            a0, a1 = bf2_f32(fx.Int32(w4[0]))
+            a2, a3 = bf2_f32(fx.Int32(w4[1]))
+            b0, b1 = bf2_f32(fx.Int32(w4[2]))
+            b2, b3 = bf2_f32(fx.Int32(w4[3]))
+            o0 = fx.Vector.from_elements([a0, a1, a2, a3], fx.Float32)
+            o1 = fx.Vector.from_elements([b0, b1, b2, b3], fx.Float32)
+        else:
+            o0 = fx.Vector(
+                bo.buffer_load(
+                    r_src,
+                    base + O_OFF + d0,
+                    vec_width=4,
+                    dtype=T.f32,
+                    cache_modifier=CM_DEV,
+                )
             )
-        )
+            o1 = fx.Vector(
+                bo.buffer_load(
+                    r_src,
+                    base + O_OFF + d0 + 4,
+                    vec_width=4,
+                    dtype=T.f32,
+                    cache_modifier=CM_DEV,
+                )
+            )
         return ml, o0, o1
 
     def fold_rec(m, l, o0, o1, rec, ok):
@@ -717,36 +1090,47 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
         mg = (mn > fx.Float32(NO_MAX)).select(mn, fx.Float32(0.0))
         a1 = ok.select(hw_exp2(m - mg), fx.Float32(1.0))
         a2 = ok.select(hw_exp2(m2 - mg), fx.Float32(0.0))
-        return ok.select(mn, m), l * a1 + l2 * a2, o0 * a1 + p0 * a2, o1 * a1 + p1 * a2
+        w2 = (l2 * a2) if ATTN_PART_BF16 else a2
+        return ok.select(mn, m), l * a1 + l2 * a2, o0 * a1 + p0 * w2, o1 * a1 + p1 * w2
+
+    def quad_bcast(v, src):
+        """Lane ``src`` of this lane's quad's value of f32 ``v`` (DPP quad_perm)."""
+        x = v.bitcast(fx.Int32)
+        return fx.Int32(update_dpp_i32(x, x, 0x55 * src, 0xF, 0xF, False)).bitcast(
+            fx.Float32
+        )
 
     def combine_lanes(m, l, o0, o1):
-        """The four partition lanes of a (row, 8 dims) fold across the quad by lane
-        gathers (ds_bpermute; no LDS round trip, no barrier): every lane folds the four
-        in lane order (the same result on each; lane 0 stores)."""
-        q0 = lane - pl  # the quad's first lane
-        vals = (
-            [m, l]
-            + [fx.Float32(o0[j]) for j in range(4)]
-            + [fx.Float32(o1[j]) for j in range(4)]
+        """The four partition lanes of a (row, 8 dims) fold across the quad by DPP
+        quad_perm (no ds_bpermute, no LDS round trip, no barrier)."""
+        m_s = quad_bcast(m, 0)
+        l_s = quad_bcast(l, 0)
+        o0_s = fx.Vector.from_elements(
+            [quad_bcast(fx.Float32(o0[j]), 0) for j in range(4)], fx.Float32
         )
-        m = fx.Float32(NEG)
-        l = fx.Float32(0.0)
-        o0 = fx.Vector.filled(4, 0.0, fx.Float32)
-        o1 = fx.Vector.filled(4, 0.0, fx.Float32)
-        for src in range_constexpr(MERGE_LANES):
-            g = [
-                lane_gather(v.bitcast(fx.Int32), q0 + src).bitcast(fx.Float32)
-                for v in vals
-            ]
-            m2, l2 = g[0], g[1]
-            p0 = fx.Vector.from_elements(g[2:6], fx.Float32)
-            p1 = fx.Vector.from_elements(g[6:10], fx.Float32)
-            mn = fx.max(m, m2)
+        o1_s = fx.Vector.from_elements(
+            [quad_bcast(fx.Float32(o1[j]), 0) for j in range(4)], fx.Float32
+        )
+        for src in range_constexpr(1, MERGE_LANES):
+            m2 = quad_bcast(m, src)
+            l2 = quad_bcast(l, src)
+            p0 = fx.Vector.from_elements(
+                [quad_bcast(fx.Float32(o0[j]), src) for j in range(4)], fx.Float32
+            )
+            p1 = fx.Vector.from_elements(
+                [quad_bcast(fx.Float32(o1[j]), src) for j in range(4)], fx.Float32
+            )
+            mn = fx.max(m_s, m2)
             mg = (mn > fx.Float32(NO_MAX)).select(mn, fx.Float32(0.0))
-            a1 = hw_exp2(m - mg)
+            a1 = hw_exp2(m_s - mg)
             a2 = hw_exp2(m2 - mg)
-            m, l, o0, o1 = mn, l * a1 + l2 * a2, o0 * a1 + p0 * a2, o1 * a1 + p1 * a2
-        return m, l, o0, o1
+            m_s, l_s, o0_s, o1_s = (
+                mn,
+                l_s * a1 + l2 * a2,
+                o0_s * a1 + p0 * a2,
+                o1_s * a1 + p1 * a2,
+            )
+        return m_s, l_s, o0_s, o1_s
 
     def merge_l1(r, h, rt, g):
         """Level-1 job: partitions [g PPG, (g + 1) PPG) of (request r, head h) for
@@ -786,10 +1170,29 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
                             base,
                             cache_modifier=CM_DEV,
                         )
-                bo.buffer_store(o0, r_l2, base + O_OFF + d0, cache_modifier=CM_DEV)
-                bo.buffer_store(o1, r_l2, base + O_OFF + d0 + 4, cache_modifier=CM_DEV)
+                if const_expr(ATTN_PART_BF16):
+                    inv_l = (l > fx.Float32(0.0)).select(
+                        fx.Float32(1.0) / l, fx.Float32(0.0)
+                    )
+                    ov8 = (
+                        fx.Vector.from_elements(
+                            [fx.Float32(o0[j]) * inv_l for j in range(4)]
+                            + [fx.Float32(o1[j]) * inv_l for j in range(4)],
+                            fx.Float32,
+                        )
+                        .to(fx.BFloat16)
+                        .bitcast(fx.Int32)
+                    )
+                    bo.buffer_store(
+                        ov8, r_l2, base + O_OFF + d0 // 2, cache_modifier=CM_DEV
+                    )
+                else:
+                    bo.buffer_store(o0, r_l2, base + O_OFF + d0, cache_modifier=CM_DEV)
+                    bo.buffer_store(
+                        o1, r_l2, base + O_OFF + d0 + 4, cache_modifier=CM_DEV
+                    )
         release_stores()
-        gpu.barrier()
+        lds_barrier()
         if tid == 0:
             put(
                 l2flag,
@@ -869,11 +1272,19 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
                         cache_modifier=CM_DEV,
                     )
         if const_expr(o_flag is not None):
-            # the (request, head, row tile)'s o rows are out: its flag, for the og tasks
+            # the merge CTA's o slice is out: its flag, for stage_o
             release_stores()
-            gpu.barrier()
+            lds_barrier()
             if tid == 0:
-                put(o_flag, (r * LOCAL_KV_HEADS + h) * ROW_TILES + rt, fx.Int32(1))
+                if const_expr(one_pass is None):
+                    put(o_flag, (r * LOCAL_KV_HEADS + h) * ROW_TILES + rt, fx.Int32(1))
+                else:
+                    put(
+                        o_flag,
+                        ((r * LOCAL_KV_HEADS + h) * ROW_TILES + rt) * D_PASSES
+                        + one_pass,
+                        fx.Int32(1),
+                    )
 
     for j in range(mbid, n_l1, BLOCKS):
         g = j % GROUPS
@@ -884,9 +1295,9 @@ def run_dattn(c, o_flag=None, o_box=None, prefetch=None):
             n_parts_of(r) > DIRECT_MAX
         ):  # else the level-2 job folds the partitions itself
             merge_l1(r, h, rt, g)
-    if const_expr(o_box is not None):
+    if const_expr(o_box is not None or o_flag is not None):
         # a level-2 job's two dim passes on two CTAs (each half the records, one fold
-        # and one quad combine); the o box takes each pass's words independently
+        # and one quad combine); each CTA writes its dim pass independently
         if mbid < n_l2 * D_PASSES:
             j2 = mbid // D_PASSES
             rt = j2 % ROW_TILES

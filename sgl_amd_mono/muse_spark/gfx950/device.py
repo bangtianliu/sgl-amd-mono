@@ -3,17 +3,43 @@
 step's mailbox tag and the fences of a plain-words hand-off (on the llvm dialect
 directly, which every FlyDSL this family runs on provides)."""
 
+import os
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
-from flydsl.expr import const_expr, gpu, rocdl
+from flydsl.expr import const_expr, rocdl
 from flydsl.expr.typing import T, as_ir_value
 
 from sgl_amd_mono.common.ops import clock, rsrc, uniform
-from sgl_amd_mono.common.plan import THREADS
+from sgl_amd_mono.common.plan import THREADS, WAVES
 from sgl_amd_mono.muse_spark.gfx950.config import LAYER_SLOTS
+
+# Dynamic launch-wide pair queue for K3's dn stage (pairs of 2 same-tile items)
+# so CTAs that finish ug_dyn early immediately drain dn work instead of waiting
+# on static per-CTA quotas.
+DN_DYN = os.environ.get("SGLANG_AMD_MONO_MUSE_DN_DYN", "1") == "1"
+# Store normalized O/l in BF16 inside attention r_part (2176 B vs 4224 B/block),
+# halving r_part global write and merge_job single-CU read traffic.
+ATTN_PART_BF16 = os.environ.get("SGLANG_AMD_MONO_MUSE_PART_BF16", "1") == "1"
+# Split full-attention S=8 QL=8 merge_job across 2 or 4 CTAs per row-tile (4 => 32 merge
+# CTAs on bids 224..255, 4 rows/CTA, single-shot grouped(16), helpers on bids 0..63).
+ATTN_MERGE_SPLIT = int(os.environ.get("SGLANG_AMD_MONO_MUSE_MERGE_SPLIT", "4"))
+# Row tiles per full-attention CTA at QL=8 (4 covers all 64 rows in 1 CTA with
+# up to 128 partitions, halving KV/page-table traffic and chunk iterations >=32k).
+ATTN_FULL_NT = int(os.environ.get("SGLANG_AMD_MONO_MUSE_ATTN_FULL_NT", "4"))
+# Number of Q row-tiles kept in VGPRs across the NT=4 chunk loop (2 keeps VGPR<=250, 0 spill).
+ATTN_QA_KEEP = int(os.environ.get("SGLANG_AMD_MONO_MUSE_ATTN_QA_KEEP", "2"))
+# Split K3 stage_bnd across 64 CTAs (t=bid//8, q=bid%8, 1024-col slices aligned with
+# unpool owner rank & K1 kpart//2) at W=8, S<=8, non-deferred, bf16 unpooler.
+BND_64 = os.environ.get("SGLANG_AMD_MONO_MUSE_BND64", "1") == "1"
+
+
+def wave_id(tid):
+    """Wave-uniform SGPR wave index ``0 .. WAVES - 1`` (wave64)."""
+    return uniform((tid & fx.Int32(THREADS - 1)) >> fx.Int32(6)) & fx.Int32(WAVES - 1)
 
 
 def step_tag(epoch_ptr, layer):
@@ -35,6 +61,28 @@ def release_stores():
 def acquire_loads():
     """Order this thread's later loads after a flag it polled."""
     llvm.FenceOp(llvm.AtomicOrdering.acquire, syncscope="workgroup")
+
+
+def lds_barrier():
+    """Barrier for an LDS hand-off only: unlike gpu.barrier, does not drain
+    in-flight VMEM loads/stores (vmcnt), and lets LLVM emit lgkmcnt(0) only
+    when LDS writes are pending (preserving SMEM s_load overlap)."""
+    llvm.FenceOp(llvm.AtomicOrdering.release, syncscope="workgroup")
+    rocdl.s_barrier()
+    llvm.FenceOp(llvm.AtomicOrdering.acquire, syncscope="workgroup")
+
+
+def wait_vmcnt(n: int):
+    """Inline-asm ``s_waitcnt vmcnt(n)`` with memory clobber so AMDGPU's
+    SIInsertWaitcnts pass cannot elide a second split wait after inline-asm
+    LDS DMAs and cannot hoist subsequent LDS reads above it."""
+    llvm.inline_asm(
+        None,
+        [],
+        f"s_waitcnt vmcnt({n})",
+        "~{memory}",
+        has_side_effects=True,
+    )
 
 
 def udiv(a, b):
@@ -100,24 +148,24 @@ def poll_flags(c, regions, first=0, sync=True):
         assert off <= THREADS, off
     if const_expr(sync):
         # (``sync`` False: the caller's next barrier and ``acquire_loads`` close the wait)
-        gpu.barrier()
+        lds_barrier()
         acquire_loads()
 
 
-def lds_dma_16(rsrc_v, lds_ptr, voffset, policy: str = ""):
-    """``buffer_load_dwordx4 ... lds``: 16 B a lane from the buffer resource
-    ``rsrc_v`` at byte ``voffset`` into LDS at ``lds_ptr`` (wave-uniform) + 16 lane,
-    by inline asm so the compiler's wait counting does not see it (it waits for a
-    visible LDS DMA before every LDS read, which serializes a ring): the caller
-    counts them (``s_waitcnt vmcnt``, loads retire in order). ``policy``: cache
-    modifiers, e.g. ``"sc1"`` for data another CTA stored in this launch."""
+def rsrc_sgpr(rsrc_v):
+    """Hoist a buffer resource ``rsrc_v`` into a wave-uniform SGPR quad (``v4i32``)
+    once outside a loop so ``lds_dma_16_s`` skips 4 ``v_readfirstlane_b32`` per DMA."""
     r = as_ir_value(rsrc_v)
     if "ptr<8>" in str(r.type):
         r = bo._ptr8_to_v4i32(r)
-    # the SGPR operands as values the compiler knows are uniform (readfirstlane each
-    # word): a VGPR-held 128-bit resource has no legal copy into an SGPR quad
     rv = fx.Vector(r, (4,), fx.Int32)
-    rs = fx.Vector.from_elements([uniform(fx.Int32(rv[i])) for i in range(4)], fx.Int32)
+    return fx.Vector.from_elements(
+        [uniform(fx.Int32(rv[i])) for i in range(4)], fx.Int32
+    )
+
+
+def lds_dma_16_s(rs, lds_ptr, voffset, policy: str = ""):
+    """``lds_dma_16`` taking a pre-hoisted SGPR quad ``rs = rsrc_sgpr(rsrc_v)``."""
     base = uniform(fx.Int32(llvm.ptrtoint(T.i32, lds_ptr.llvm_ptr)))
     llvm.inline_asm(
         None,
@@ -133,6 +181,36 @@ def lds_dma_16(rsrc_v, lds_ptr, voffset, policy: str = ""):
         "s,s,v,s,~{m0},~{memory}",
         has_side_effects=True,
     )
+
+
+def pack_bf16x8(ps):
+    """Pack 8 f32 scalars ``ps[0..7]`` into a ``v8bf16`` via 4x gfx950 ``v_cvt_pk_bf16_f32``."""
+    w4 = [
+        fx.Int32(
+            llvm.inline_asm(
+                T.i32,
+                [
+                    as_ir_value(fx.Float32(ps[2 * i])),
+                    as_ir_value(fx.Float32(ps[2 * i + 1])),
+                ],
+                "v_cvt_pk_bf16_f32 $0, $1, $2",
+                "=v,v,v",
+                has_side_effects=False,
+            )
+        )
+        for i in range(4)
+    ]
+    return fx.Vector.from_elements(w4, fx.Int32).bitcast(fx.BFloat16)
+
+
+def lds_dma_16(rsrc_v, lds_ptr, voffset, policy: str = ""):
+    """``buffer_load_dwordx4 ... lds``: 16 B a lane from the buffer resource
+    ``rsrc_v`` at byte ``voffset`` into LDS at ``lds_ptr`` (wave-uniform) + 16 lane,
+    by inline asm so the compiler's wait counting does not see it (it waits for a
+    visible LDS DMA before every LDS read, which serializes a ring): the caller
+    counts them (``s_waitcnt vmcnt``, loads retire in order). ``policy``: cache
+    modifiers, e.g. ``"sc1"`` for data another CTA stored in this launch."""
+    lds_dma_16_s(rsrc_sgpr(rsrc_v), lds_ptr, voffset, policy)
 
 
 def lds_dma_4(rsrc_v, lds_ptr, voffset):

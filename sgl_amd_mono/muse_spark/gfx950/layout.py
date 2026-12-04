@@ -82,6 +82,7 @@ def k1_scratch_layout() -> dict:
             ("k1_part", PARTS * MAX_TOKENS * QKVG_ROWS),
             ("k1_xflag", X_FLAG_COPIES * MAX_TOKENS),
             ("k1_trace", TRACE_LAYERS * BLOCKS * TRACE_SLOTS),
+            ("k1_done", BLOCKS * 8),
         ],
         align=256,
     )
@@ -155,14 +156,12 @@ def kattn_scratch_layout(tokens: int, q_len: int) -> dict:
 
 
 def kattn_lds_bytes(nt: int) -> int:
-    """The LDS of a task of ``nt`` row tiles: Q and the merge jobs' reduction, then the
-    larger of the chunk loop's K / V ring and page ids, and the key-split tree (they
-    alias)."""
+    """The LDS of a task of ``nt`` row tiles: ``Loop`` (Q, K/V ring, page ids) aliased
+    in a union with ``Tree`` (key-split merge ``comb``)."""
     qs = nt * 16 * ATTN_Q_PITCH * 2
-    red = THREADS * 10 * 4
     ring = (
         WAVES * KATTN_RING_DEPTH * (2 * 2 * 16 * HEAD_DIM + 64)
     )  # (K, V) x 2 pages x 16 keys x 64 fp8 a chunk, the V skew
     ids = ATTN_IDS_CHUNKS * 16 * 4
     comb = WAVES * nt * 16 * ATTN_PART_ROW * 4
-    return qs + red + max(ring + ids, comb)
+    return max(qs + ring + ids, comb)

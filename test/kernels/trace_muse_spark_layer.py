@@ -156,7 +156,8 @@ def main():
             if merged:
                 layer(
                     *_attn_args(L, B), *_k2_args(L, B), *_k3_args(L, B), *_k1_next_args(L, B),
-                    B.peers.local, B.peers.addresses.data_ptr(), 0, epoch.data_ptr(), LAYER, 0, stream=stream,
+                    B.peers.local, B.peers.addresses.data_ptr(), 0, epoch.data_ptr(), LAYER, 0,
+                    0, 0, -1, stream=stream,
                 )  # fmt: skip
             else:
                 ka(*_attn_args(L, B), epoch.data_ptr(), LAYER, stream=stream)
@@ -185,7 +186,8 @@ def main():
             if merged:
                 layer(
                     *_attn_args(L, B), *_k2_args(L, B), *_k3_args(L, B), *_k1_next_args(L, B),
-                    B.peers.local, B.peers.addresses.data_ptr(), 0, epoch.data_ptr(), LAYER, 0, stream=stream,
+                    B.peers.local, B.peers.addresses.data_ptr(), 0, epoch.data_ptr(), LAYER, 0,
+                    0, 0, -1, stream=stream,
                 )  # fmt: skip
             else:
                 ka(*_attn_args(L, B), epoch.data_ptr(), LAYER, stream=stream)

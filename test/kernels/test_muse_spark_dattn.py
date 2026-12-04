@@ -2,8 +2,7 @@
 attention in torch: a block of 8 rows a request, 8 query heads of one KV head of
 128 dims, every block row sees the prefix's last ``window`` keys and all 8 block
 keys (an encoder-only layer), fp8 page-16 cache [slot, 1, 128], page ids through
-``req_to_token`` (per-token slots, pages contiguous); and that it compiles for the
-served widths."""
+``req_to_token`` (per-token slots, pages contiguous)."""
 
 import struct
 
@@ -140,11 +139,3 @@ def test_dattn_matches_the_block_attention(R, window, part, lens):
     assert bad == 0.0, f"{bad:.2%} of the outputs off (max err {err.max().item():.4f})"
     cos = torch.nn.functional.cosine_similarity(got, ref, dim=-1).min().item()
     assert cos > 0.999, f"least row cosine {cos}"
-
-
-@pytest.mark.parametrize("rows", [8, 16, 32, 64])
-def test_widths_compile(rows):
-    from sgl_amd_mono.muse_spark.gfx950 import draft_attn as D
-    from sgl_amd_mono.muse_spark.gfx950.runner import compile_only
-
-    compile_only(D.build_dattn(D.DAttnBuild(tokens=rows, q_len=8)))

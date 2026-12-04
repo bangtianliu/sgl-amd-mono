@@ -19,7 +19,7 @@ E_RANK = 32  # experts a rank (EP): the whole 256
 LAYER = 9
 
 
-def _worker(rank, rows, tpx, port, q):
+def _worker(rank, rows, tpx, port, q, bf16_exp=False):
     import torch.distributed as dist
     from test_muse_spark_k3 import _epoch, _fp4_weight
 
@@ -50,8 +50,18 @@ def _worker(rank, rows, tpx, port, q):
         )  # the same tables on every rank
         torch.manual_seed(900 + rows)
         bf = torch.bfloat16
-        w13, s13, dec13 = _fp4_weight(E, 2 * INTER, MOE_HIDDEN, dev, gen)
-        w2, s2, dec2 = _fp4_weight(E, MOE_HIDDEN, INTER, dev, gen)
+        if bf16_exp:
+            w13 = (
+                torch.randn(E, 2 * INTER, MOE_HIDDEN, device=dev, generator=gen) * 0.02
+            ).to(bf)
+            w2 = (
+                torch.randn(E, MOE_HIDDEN, INTER, device=dev, generator=gen) * 0.02
+            ).to(bf)
+            s13 = s2 = None
+            dec13, dec2 = w13.float(), w2.float()
+        else:
+            w13, s13, dec13 = _fp4_weight(E, 2 * INTER, MOE_HIDDEN, dev, gen)
+            w2, s2, dec2 = _fp4_weight(E, MOE_HIDDEN, INTER, dev, gen)
         xin = (torch.randn(rows, MOE_HIDDEN, device=dev) * 0.5).to(bf)
         ids = torch.empty(rows, TOP_K, dtype=torch.int32, device=dev)
         for t in range(rows):
@@ -90,9 +100,10 @@ def _worker(rank, rows, tpx, port, q):
             local_start = 0
         else:
             lo = rank * E_RANK
-            kw13, ks13, kw2, ks2 = (
-                t[lo : lo + E_RANK].contiguous() for t in (w13, s13, w2, s2)
-            )
+            kw13 = w13[lo : lo + E_RANK].contiguous()
+            ks13 = None if s13 is None else s13[lo : lo + E_RANK].contiguous()
+            kw2 = w2[lo : lo + E_RANK].contiguous()
+            ks2 = None if s2 is None else s2[lo : lo + E_RANK].contiguous()
             local_start = lo
         attn_out = torch.full((MAX_TOKENS, HIDDEN), float("nan"), device=dev, dtype=bf)
         scratch = torch.zeros(
@@ -110,15 +121,23 @@ def _worker(rank, rows, tpx, port, q):
         dist.barrier()
         epoch = _epoch(dev)
         trace = os.environ.get("K3_TRACE", "0") == "1"
-        launch = build_k3(K3Build(tokens=rows, npes=NP, tpx=tpx, trace=trace))
-        new_ref, attn_ref = _reference_all(xin, ids, scores, dec13, dec2, w, stream)
+        launch = build_k3(
+            K3Build(tokens=rows, npes=NP, tpx=tpx, bf16_exp=bf16_exp, trace=trace)
+        )
+        new_ref, attn_ref = (
+            _reference_bf16_all(xin, ids, scores, w13, w2, w, stream)
+            if bf16_exp
+            else _reference_all(xin, ids, scores, dec13, dec2, w, stream)
+        )
+        ks13_ptr = 0 if ks13 is None else ks13.data_ptr()
+        ks2_ptr = 0 if ks2 is None else ks2.data_ptr()
         got = stream.clone()
         if trace:
             # back-to-back launches (the ranks pace each other through the mailboxes), the
             # mean launch time, and every CTA's stamps of the last launch
             args = (
                 xin.data_ptr(), ids.data_ptr(), scores.data_ptr(), local_start,
-                kw13.data_ptr(), ks13.data_ptr(), kw2.data_ptr(), ks2.data_ptr(),
+                kw13.data_ptr(), ks13_ptr, kw2.data_ptr(), ks2_ptr,
                 w["pen_w"].data_ptr(), got.data_ptr(), w["pfw"].data_ptr(),
                 w["alpha"].data_ptr(), w["beta"].data_ptr(), w["npw"].data_ptr(),
                 w["w_unpool"].data_ptr(), attn_out.data_ptr(), scratch.data_ptr(),
@@ -160,7 +179,8 @@ def _worker(rank, rows, tpx, port, q):
                 },
                 os.path.join(out, f"k3trace_r{rank}.pt"),
             )
-            q.put((rank, [0, 0, 0], 1.0, 1.0, 0.0))
+            # NaN: a traced run checks nothing, so the tests fail under K3_TRACE=1
+            q.put((rank, [0, 0, 0], float("nan"), float("nan"), 0.0))
             peers.close()
             return
         for step in range(2):
@@ -169,7 +189,7 @@ def _worker(rank, rows, tpx, port, q):
             dist.barrier()
             launch(
                 xin.data_ptr(), ids.data_ptr(), scores.data_ptr(), local_start,
-                kw13.data_ptr(), ks13.data_ptr(), kw2.data_ptr(), ks2.data_ptr(),
+                kw13.data_ptr(), ks13_ptr, kw2.data_ptr(), ks2_ptr,
                 w["pen_w"].data_ptr(), got.data_ptr(), w["pfw"].data_ptr(),
                 w["alpha"].data_ptr(), w["beta"].data_ptr(), w["npw"].data_ptr(),
                 w["w_unpool"].data_ptr(), attn_out.data_ptr(), scratch.data_ptr(),
@@ -205,14 +225,28 @@ def _reference_all(xin, ids, scores, dec13, dec2, w, stream):
         config.LOCAL_EXPERTS = keep
 
 
-def run(rows, tpx):
+def _reference_bf16_all(xin, ids, scores, w13, w2, w, stream):
+    import test_muse_spark_gfx950_bf16_exp as TB
+
+    from sgl_amd_mono.muse_spark.gfx950 import config
+
+    keep = config.LOCAL_EXPERTS
+    config.LOCAL_EXPERTS = w13.shape[0]
+    try:
+        return TB._ref_bf16(xin, ids, scores, 0, w13, w2, w, stream, False)
+    finally:
+        config.LOCAL_EXPERTS = keep
+
+
+def run(rows, tpx, bf16_exp=False):
     import torch.multiprocessing as mp
 
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
     port = 29500 + (os.getpid() % 2000)
     procs = [
-        ctx.Process(target=_worker, args=(r, rows, tpx, port, q)) for r in range(NP)
+        ctx.Process(target=_worker, args=(r, rows, tpx, port, q, bf16_exp))
+        for r in range(NP)
     ]
     for p in procs:
         p.start()
@@ -231,6 +265,17 @@ def test_k3_tp8(rows, tpx):
     for rank, errs, cos, cos_a, bad in run(rows, tpx):
         assert all(e == 0 for e in errs), f"rank {rank}: a wait failed {errs}"
         assert bad == 0.0 and cos >= 0.996 and cos_a >= 0.996, f"rank {rank}: stream cosine {cos:.5f}, attention input {cos_a:.5f}, {bad:.2%} off"  # fmt: skip
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and torch.cuda.device_count() >= NP),
+    reason="needs eight GPUs",
+)
+@pytest.mark.parametrize("rows", [8, 16])
+def test_k3_tp8_bf16_exp(rows):
+    for rank, errs, cos, cos_a, bad in run(rows, False, bf16_exp=True):
+        assert all(e == 0 for e in errs), f"rank {rank}: a wait failed {errs}"
+        assert bad == 0.0 and cos >= 0.999 and cos_a >= 0.999, f"rank {rank}: stream cosine {cos:.5f}, attention input {cos_a:.5f}, {bad:.2%} off"  # fmt: skip
 
 
 def report(out, rows):

@@ -31,8 +31,6 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-from sgl_amd_mono.qwen38_flash_next.spec import NUMERICS
-
 # a cold FlyDSL cache compiles each batch size's launches at its first forward
 LAUNCH_TIMEOUT = 3600
 # 5-shot chat GSM8K, 200 questions, at 1 / 4 / 16 requests, two runs a path: 0.98
@@ -177,7 +175,10 @@ class TestMonokernelCheck(CustomTestCase):
         ):
             process = _launch(
                 extra_env={"SGLANG_AMD_MONO_CHECK": "1"},
-                extra_args=["--disable-cuda-graph"],
+                extra_args=[
+                    "--disable-decode-cuda-graph",
+                    "--disable-prefill-cuda-graph",
+                ],
                 log=(out, err),
             )
             try:
@@ -189,12 +190,6 @@ class TestMonokernelCheck(CustomTestCase):
         self.assertEqual(len(re.findall(r"monokernel check weights layer \d+", log)), 3)
         steps = re.findall(r"monokernel check step \(\d+ requests.*", log)
         self.assertGreater(len(steps), 100, "too few checked steps")
-        for name, bound in NUMERICS.bounds.items():
-            vals = [
-                float(v) for v in re.findall(rf"{re.escape(name)}=([-\d.e+]+)", log)
-            ]
-            worst = min(vals) if name.endswith("cosine") else max(vals)
-            print(f"{name}: worst {worst}, bound {bound}")
 
 
 class TestMonokernelFault(CustomTestCase):
@@ -206,7 +201,15 @@ class TestMonokernelFault(CustomTestCase):
             tempfile.NamedTemporaryFile("w+", suffix=".err") as err,
         ):
             process = _launch(
-                extra_env={"SGLANG_AMD_MONO_FAULT_INJECT": "0:1:200"},
+                extra_env={
+                    "SGLANG_AMD_MONO_FAULT_INJECT": "0:1:200",
+                    # the stop faults the GPU on purpose: no crash dumps (the GPU core
+                    # file of the VRAM, py-spy of the scheduler, SGLang's 60 s core-dump
+                    # wait), which would hold the server up past the wait for its stop
+                    "HSA_DISABLE_COREDUMP_ON_EXCEPTION": "1",
+                    "SGLANG_PYSPY_DUMP_BEFORE_CRASH": "0",
+                    "SGLANG_CUDA_COREDUMP_BEFORE_CRASH": "0",
+                },
                 extra_args=["--watchdog-timeout", "120"],
                 log=(out, err),
             )

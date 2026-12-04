@@ -517,7 +517,7 @@ class LayerViews(msgspec.Struct, frozen=True):
     bias: torch.Tensor  # fp32 [EXPERTS]
     w_pool: torch.Tensor  # bf16 [MOE_HIDDEN, HIDDEN]
     xn_w: torch.Tensor  # bf16 [MOE_HIDDEN]: pre_expert_norm (+1)
-    w13: object  # MXFP4 u8 [LOCAL_EXPERTS, 2 INTER, MOE_HIDDEN / 2] or None (bf16 experts)
+    w13: object  # MXFP4 u8 [LOCAL_EXPERTS, 2 INTER, MOE_HIDDEN / 2] or bf16 [LOCAL_EXPERTS, 2 INTER, MOE_HIDDEN]
     s13: object
     w2: object
     s2: object
@@ -547,7 +547,7 @@ class LayerViews(msgspec.Struct, frozen=True):
             kind = "mxfp4"
         elif kind == "mxfp4":
             w13, s13, w2, s2 = experts.w13_weight.data, experts.w13_weight_scale.data, experts.w2_weight.data, experts.w2_weight_scale.data  # fmt: skip
-        elif kind == "bf16" and GFX1250:
+        elif kind == "bf16":
             w13, w2 = experts.w13_weight.data, experts.w2_weight.data
             s13 = s2 = None
         else:

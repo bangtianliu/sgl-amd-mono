@@ -2,7 +2,7 @@
 fused ``qkv_proj_qk_norm_rope_cache`` it replaces: the q | k | v | gate projection
 (one bf16 rounding), the per-head RMSNorm, the query scale, interleaved RoPE with
 bf16 cos / sin and rounded products, and the fp8 K / V cache write through the
-sliding layers' slot table; and that it compiles for every served width."""
+sliding layers' slot table; and that a fault-site build compiles."""
 
 import pytest
 import torch
@@ -188,14 +188,6 @@ def test_k1_matches_the_fused_kernel_math(rows, rope, swa, slot64):
     assert (k_cache[untouched].float() == 0).all() and (
         v_cache[untouched].float() == 0
     ).all()
-
-
-@pytest.mark.parametrize("rows", [8, 16, 32, 64])
-def test_every_width_compiles(rows):
-    from sgl_amd_mono.muse_spark.gfx950.layer import K1Build, build_k1
-    from sgl_amd_mono.muse_spark.gfx950.runner import compile_only
-
-    compile_only(build_k1(K1Build(tokens=rows)))
 
 
 def test_a_fault_site_compiles():

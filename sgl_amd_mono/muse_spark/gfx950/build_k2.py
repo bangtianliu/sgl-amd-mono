@@ -122,6 +122,8 @@ def k2_context(
         "bases": peer_bases(peers, key.npes),
         "sy_attn": sy["attn"][0],
         "own_attn": preg(sym, sy["attn"][0], "attn"),
+        "sy_attn_zs": sy["attn_zs"][0],
+        "own_attn_zs": preg(sym, sy["attn_zs"][0], "attn_zs"),
         "trace_on": key.trace,
         "layer": layer,
         "fp8_pool": key.fp8_pool,

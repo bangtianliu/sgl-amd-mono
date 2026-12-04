@@ -241,7 +241,7 @@ class DraftRunner:
     """One rank's D-MLP launches: the layers' weights, the scratch, the peer
     buffer, the step epoch, one launch a (layer, rows)."""
 
-    def __init__(self, layers, rank: int, npes: int, cpu_group, device):
+    def __init__(self, layers, rank: int, npes: int, cpu_group, device, w_final=None):
         from sgl_amd_mono.common import guard
         from sgl_amd_mono.common.peer import PeerBuffer
 
@@ -252,6 +252,7 @@ class DraftRunner:
 
         _ensure_writable_flydsl_cache()
         self.views = [_mlp_views(layer) for layer in layers]
+        self.w_final = w_final
         self.rank, self.npes, self.device = rank, npes, torch.device(device)
         dev = self.device
         self.epoch = torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=dev)
@@ -266,6 +267,24 @@ class DraftRunner:
         self.res_out = torch.empty(MAX_TOKENS, D.H, dtype=torch.bfloat16, device=dev)
         self.out = torch.empty(MAX_TOKENS, D.H, dtype=torch.bfloat16, device=dev)
         self._launch: dict = {}
+        self._fc: dict = {}
+        self._fc_cs: dict = {}
+        self.fc_epoch = torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=dev)
+        if not GFX1250 and SHARD_FC and npes == TP:
+            from sgl_amd_mono.muse_spark.gfx950 import draft_fc as DFC
+
+            self.fc_scratch = torch.zeros(
+                scratch_bytes(DFC.dfc_scratch_layout(npes)),
+                dtype=torch.uint8,
+                device=dev,
+            )
+            self.fc_peers = PeerBuffer(
+                DFC.dfc_sym_bytes() + guard.FLAG_BYTES, cpu_group, rank, npes, dev
+            )
+            self.fc_peers.bytes.zero_()
+        else:
+            self.fc_scratch = None
+            self.fc_peers = None
         self.layers = list(layers)
         if STAGE >= 2:
             DA = _k("draft_attn")
@@ -317,8 +336,12 @@ class DraftRunner:
 
         ticks = guard.deadline_ticks(float(seconds))
         lo = ticks & 0xFFFFFFFF
-        self.epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
-        self.epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
+        lo_i32 = lo - (1 << 32) if lo >= 1 << 31 else lo
+        hi_i32 = ticks >> 32
+        self.epoch[guard.GUARD_DEADLINE] = lo_i32
+        self.epoch[guard.GUARD_DEADLINE + 1] = hi_i32
+        self.fc_epoch[guard.GUARD_DEADLINE] = lo_i32
+        self.fc_epoch[guard.GUARD_DEADLINE + 1] = hi_i32
 
     def kernel(self, rows: int):
         if rows not in self._launch:
@@ -350,6 +373,61 @@ class DraftRunner:
             )
         return self._draft[rows]
 
+    def fc_kernel(self, bucket: int):
+        if bucket not in self._fc:
+            from sgl_amd_mono.muse_spark.gfx950 import draft_fc as DFC
+
+            self._fc[bucket] = DFC.build_dfc(
+                DFC.DFCBuild(tokens=bucket, npes=self.npes)
+            )
+        return self._fc[bucket]
+
+    def launch_fc(
+        self, x: torch.Tensor, ws: torch.Tensor, w_norm: torch.Tensor, stream
+    ) -> torch.Tensor:
+        from sgl_amd_mono.muse_spark.gfx950 import draft_fc as DFC
+        from sgl_amd_mono.muse_spark.gfx950.runner import _ptr
+
+        rows = int(x.shape[0])
+        bucket = DFC.fc_bucket(rows)
+        out = torch.empty((rows, DFC.H), dtype=torch.bfloat16, device=x.device)
+        cs = self._fc_cs.get(bucket)
+        if cs is not None:
+            cs(
+                (
+                    _ptr(x),
+                    _ptr(ws),
+                    _ptr(w_norm),
+                    _ptr(out),
+                    _ptr(self.fc_scratch),
+                    self.fc_peers.local,
+                    _ptr(self.fc_peers.addresses),
+                    rows,
+                    self.rank,
+                    _ptr(self.fc_epoch),
+                    stream,
+                )
+            )
+            return out
+        kern = self.fc_kernel(bucket)
+        kern(
+            _ptr(x),
+            _ptr(ws),
+            _ptr(w_norm),
+            _ptr(out),
+            _ptr(self.fc_scratch),
+            self.fc_peers.local,
+            _ptr(self.fc_peers.addresses),
+            rows,
+            self.rank,
+            _ptr(self.fc_epoch),
+            stream=stream,
+        )
+        cache = getattr(kern, "_call_state_cache", None)
+        if cache:
+            self._fc_cs[bucket] = next(iter(cache.values()))
+        return out
+
     def precompile(self, rows: int) -> None:
         compile_only = _k("runner").compile_only
 
@@ -357,6 +435,10 @@ class DraftRunner:
             compile_only(self.draft_kernel(rows))
         else:
             compile_only(self.kernel(rows))
+        if self.fc_peers is not None:
+            from sgl_amd_mono.muse_spark.gfx950 import draft_fc as DFC
+
+            compile_only(self.fc_kernel(DFC.fc_bucket(rows)))
 
     def _backend(self):
         """The draft's attention backend (the forward context's: the draft runner is forwarding),
@@ -485,6 +567,9 @@ class DraftRunner:
         ):
             raise RuntimeError(f"Muse Spark draft: slots {tuple(slots.shape)} positions {tuple(positions.shape)} seq_lens {tuple(lens.shape)} for {rows} rows")  # fmt: skip
         res_out, out = self.res_out[:rows], self.out[:rows]
+        extra = (
+            () if GFX1250 else (_ptr(self.w_final) if self.w_final is not None else 0,)
+        )
         self.draft_kernel(rows)(
             _ptr(self.wtab), *kv, _ptr(hidden), _ptr(self.aviews[0]["cos_sin"]), _ptr(positions),
             int(positions.dtype == torch.int64), _ptr(slots), int(slots.dtype == torch.int64), _ptr(self.res_pre),
@@ -493,7 +578,7 @@ class DraftRunner:
             int(lens.dtype == torch.int64), _f32_bits(float(attn.scaling)), _ptr(self.scratch_attn), _ptr(self.attn_out),
             _ptr(self.scratch_post), self.peers_post.local, _ptr(self.peers_post.addresses), _ptr(res_out), _ptr(out),
             _ptr(self.scratch), self.peers.local, _ptr(self.peers.addresses), _ptr(self.flags), self.rank,
-            _ptr(self.epoch), stream=stream,
+            _ptr(self.epoch), *extra, stream=stream,
         )  # fmt: skip
         return out, res_out
 
@@ -577,6 +662,22 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
             )
         if a.v_scale is not None or a.attention_sink_bias is not None:
             reasons.append(f"draft layer {i}: a V scale or attention sinks")
+    if not GFX1250 and USE_KERNELS and STAGE >= 2:
+        from sgl_amd_mono.muse_spark.gfx950 import draft_mlp as D
+
+        nw = getattr(getattr(model, "norm", None), "weight", None)
+        if (
+            not isinstance(nw, torch.Tensor)
+            or nw.dtype != torch.bfloat16
+            or not nw.is_contiguous()
+            or tuple(nw.shape) != (D.H,)
+        ):
+            reasons.append(
+                f"draft final norm weight: {getattr(nw, 'dtype', None)} {tuple(getattr(nw, 'shape', ()))}, want contiguous bf16 {(D.H,)}"
+            )
+        eps = float(getattr(getattr(model, "norm", None), "variance_epsilon", -1.0))
+        if abs(eps - D.EPS) > 1e-12:
+            reasons.append(f"draft final norm eps {eps}: want {D.EPS}")
     return reasons
 
 
@@ -626,8 +727,9 @@ class _Draft:
             hidden, residual = self.runner.launch_draft(
                 rows, hidden.contiguous(), positions, forward_batch, stream
             )
-            self.runner.end_step()
-            hidden, _ = m.norm(hidden, residual)
+            if self.runner.w_final is None:
+                self.runner.end_step()
+                hidden, _ = m.norm(hidden, residual)
             return LogitsProcessorOutput(next_token_logits=None, hidden_states=hidden)
         for i, layer in enumerate(m.layers):
             if STAGE >= 2:
@@ -722,13 +824,13 @@ def _gathered_rms_norm(G, W, OUT, rows, eps, N: tl.constexpr, H: tl.constexpr):
     tl.store(OUT + t * H + h, (x * r * tl.load(W + h).to(tl.float32)).to(tl.bfloat16))
 
 
-def _shard_fc(model) -> bool:
+def _shard_fc(model, runner=None) -> bool:
     """Replace ``model.project_target_hidden`` with the TP-sharded projection: the rank's
     rows of ``fc.weight`` (a view: the loader's storage) against the replicated input,
     the ranks' parts all-gathered in rank order, then ``hidden_norm``'s RMS norm read
-    straight from the gathered parts (no transposing copy). The draft's context rows
-    only (the target's distribution is the verify's); a call that does not match
-    (another TP size or shape) runs the model's own."""
+    straight from the gathered parts (no transposing copy). For small ``rows <= MAX_TOKENS``
+    when ``runner.fc_peers`` is available, runs the single-launch fused FlyDSL ``build_dfc``
+    kernel (sharded GEMM + peer all-gather + RMSNorm, no RCCL)."""
     from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
         rowmajor_gemm,
         rowmajor_gemm_applies,
@@ -765,6 +867,19 @@ def _shard_fc(model) -> bool:
             return original(target_hidden)
         n = w.shape[0] // TP
         x, ws = target_hidden.to(w.dtype), w.narrow(0, p.tp_rank * n, n)
+        if (
+            runner is not None
+            and runner.fc_peers is not None
+            and 1 <= x.shape[0] <= 32
+            and w.shape == (8192, 40960)
+            and abs(float(norm.variance_epsilon) - 1e-5) <= 1e-12
+            and ws.is_contiguous()
+            and norm.weight.is_contiguous()
+            and norm.weight.dtype == torch.bfloat16
+        ):
+            return runner.launch_fc(
+                x.contiguous(), ws, norm.weight, torch.cuda.current_stream()
+            )
         part = (
             rowmajor_gemm(x, ws)
             if rowmajor_gemm_applies(x, ws)
@@ -806,13 +921,14 @@ def _build(model, hf_config, ctx) -> _Draft:
         p.tp_size,
         p.tp_group.cpu_group,
         model.norm.weight.device,
+        w_final=None if GFX1250 else model.norm.weight,
     )
     runner.set_deadline(ctx.deadline_s)
     widths = list(ctx.widths)
     start = len(widths) * p.tp_rank // max(p.tp_size, 1)
     for rows in widths[start:] + widths[:start]:
         runner.precompile(rows)
-    if SHARD_FC and p.tp_size == TP and _shard_fc(model):
+    if SHARD_FC and p.tp_size == TP and _shard_fc(model, runner):
         logger.info("monokernel: muse_spark DFlash2 draft: the context projection TP-sharded (%s rows a rank)", model.fc.weight.shape[0] // TP)  # fmt: skip
     logger.info("monokernel: muse_spark DFlash2 draft attached at stage %d (%s)", STAGE, "the MLP half as D-MLP launches" if STAGE < 2 else "D-pre, D-attn, D-post and D-MLP launches a layer")  # fmt: skip
     return _Draft(model, original, runner)

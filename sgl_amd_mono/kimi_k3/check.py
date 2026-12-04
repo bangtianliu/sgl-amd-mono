@@ -18,7 +18,8 @@ after ``k1.finish()``, in ``compare_handoff``; everything else is compared in
 
 This runs on eager steps only. A captured graph does not run Python on replay,
 and the reductions here would be captured into the graph. Start the server with
---disable-cuda-graph to make every decode step eager.
+--disable-decode-cuda-graph --disable-prefill-cuda-graph to make every step
+eager.
 """
 
 from __future__ import annotations

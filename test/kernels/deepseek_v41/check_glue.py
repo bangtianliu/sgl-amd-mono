@@ -12,6 +12,7 @@ def _backend(rng, *, reqs, ctx, qo, draft, device):
     from sglang.srt.layers.attention.deepseek_v4_backend_hip_radix import (
         DeepseekV4HipRadixBackend,
     )
+    from sglang.srt.mem_cache import deepseek_v4_memory_pool
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 
     slots = 1 << 22
@@ -22,8 +23,13 @@ def _backend(rng, *, reqs, ctx, qo, draft, device):
     pool.request_window = None
     pool.swa_req_ring_size = None
     pool.unified_swa_pages = 0
+    # SGLang with the draft SWA ring (sglang#45465) keeps a HIP draft's valid_from
+    # only with that ring, under encoder replay, which the monokernel's spec leaves off
+    keeps_valid = draft and not hasattr(deepseek_v4_memory_pool, "uses_draft_swa_ring")
     pool.swa_valid_from = (
-        torch.randint(0, 64, (reqs,), generator=rng, device=device) if draft else None
+        torch.randint(0, 64, (reqs,), generator=rng, device=device)
+        if keeps_valid
+        else None
     )
     pool.get_index_k_page_size = lambda ratio: 64
     b = DeepseekV4HipRadixBackend.__new__(DeepseekV4HipRadixBackend)

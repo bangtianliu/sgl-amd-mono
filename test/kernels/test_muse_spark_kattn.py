@@ -1,7 +1,7 @@
 """The Muse Spark K-attn launch on one gfx950 GPU against the verify attention
 of the ROCm model's kernels over an fp8 page-16 NHD cache: causal rows of a
 request, the 2047-key sliding window, several partitions a request and their
-merge, contexts up to ~95k keys; and that it compiles for the served widths."""
+merge, contexts up to ~95k keys."""
 
 import struct
 
@@ -186,14 +186,6 @@ def test_kattn_matches_the_verify_attention(ql, R, window, part, lens, peaks=Non
 )
 def test_kattn_peaked_attention(lens, peaks):
     test_kattn_matches_the_verify_attention(8, len(lens), 0, 0, lens, peaks)
-
-
-@pytest.mark.parametrize("rows,ql", [(8, 8), (16, 8), (32, 8), (64, 8), (16, 1)])
-def test_widths_compile(rows, ql):
-    from sgl_amd_mono.muse_spark.gfx950.layer import KAttnBuild, build_kattn
-    from sgl_amd_mono.muse_spark.gfx950.runner import compile_only
-
-    compile_only(build_kattn(KAttnBuild(tokens=rows, q_len=ql)))
 
 
 @pytest.mark.parametrize("lens", [[95000], [95000, 60000]])

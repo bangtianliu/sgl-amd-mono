@@ -417,13 +417,16 @@ class _Built:
             if self.lm.capture_aux_hidden_states
             else None
         )
-        captured = 0
+        capture_slots = (
+            {lid: idx for idx, lid in enumerate(sorted(m.layers_to_capture))}
+            if aux is not None
+            else {}
+        )
         check = self.check and not torch.cuda.is_current_stream_capturing()
         live = forward_batch.out_cache_loc[:rows] > 0 if check else None
-        capture_set = set(m.layers_to_capture) if aux is not None else set()
         use_loop = (
             not check
-            and not capture_set
+            and not capture_slots
             and getattr(r, "use_loop", False)
             and q_len == 1
         )
@@ -453,20 +456,26 @@ class _Built:
             # the layer's q (its K1 ran in the previous launch): the merged launch's next K1
             # overwrites it before the attention check reads it
             q_i = self.runner.q[:rows].clone() if check else None
+            aux_kw = (
+                {} if GFX1250 else {"aux": aux, "aux_slot": capture_slots.get(i, -1)}
+            )
             stream, attn_input = r.launch(
                 i=i, rows=rows, q_len=q_len, positions=positions, forward_batch=forward_batch,
                 stream=stream, attn_input=attn_input, pre_norm_dtype=pre_norm_dtype,
+                **aux_kw,
             )  # fmt: skip
             if ref is not None:
                 _log_check(i, live, (stream, attn_input), ref)
                 _log_kv_check(i, live, self._kv_rows(i, forward_batch, rows), kv_ref)
                 self._attn_check(i, rows, q_len, forward_batch, q_i)
-            if aux is not None and i in capture_set:  # set after attach: read per step
+            if (
+                GFX1250 and aux is not None and i in capture_slots
+            ):  # set after attach: read per step
                 # packed as the list's concatenation would be, rounded to bf16 by the copy
-                aux[
-                    :, captured * stream.shape[1] : (captured + 1) * stream.shape[1]
-                ].copy_(stream)
-                captured += 1
+                slot = capture_slots[i]
+                aux[:, slot * stream.shape[1] : (slot + 1) * stream.shape[1]].copy_(
+                    stream
+                )
             i += 1
         r.end_step()
         return attn_input, aux
@@ -774,7 +783,10 @@ SPEC = MonoSpec(
         frozenset({_VERIFY_SIDE_TABLES})
         if _VERIFY_SIDE_TABLES is not None
         and os.environ.get("SGLANG_AMD_MONO_MUSE_KERNELS", "1") == "1"
-        and os.environ.get("SGLANG_AMD_MONO_MUSE_BF16_K2", "1") == "1"
+        and (
+            os.environ.get("SGLANG_AMD_MONO_MUSE_BF16_K2", "1") == "1"
+            or os.environ.get("SGLANG_AMD_MONO_MUSE_BF16_MONO", "1") == "1"
+        )
         else frozenset()
     ),
 )

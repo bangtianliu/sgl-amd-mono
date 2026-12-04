@@ -133,9 +133,9 @@ PSHARD = os.environ.get("SGLANG_AMD_MONO_MUSE_PSHARD", "1") == "1"
 # the bf16-expert layers (0 and 61) on K1 / the attention / K2, then SGLang's bf16 experts and FFN boundary
 # (=0: SGLang's whole layer)
 BF16_K2 = os.environ.get("SGLANG_AMD_MONO_MUSE_BF16_K2", "1") == "1"
-# with BF16_K2 and TP experts, the bf16-expert layers' slices as FP8 with power-of-two group scales (a numerics
-# change; =0: bf16 slices)
-BF16_FP8 = os.environ.get("SGLANG_AMD_MONO_MUSE_BF16_FP8", "1") == "1"
+# Whole-layer pure-BF16 monokernel for layers 0 and 61 (zero-copy in-place EP weights,
+# S <= 16): fuses K-attn + K2 + bf16 EP experts + fin/AR + sharded unpooler + boundary + next K1.
+BF16_MONO = os.environ.get("SGLANG_AMD_MONO_MUSE_BF16_MONO", "1") == "1"
 
 
 def _ptr(t: torch.Tensor) -> int:
@@ -306,23 +306,33 @@ class MuseMonoRunner:
             self._k1[(rows, self.kv_rows, self.swa_rows)] = build_k1(K1Build(tokens=rows, fault_site=self.fault_site, fault_after=self.fault_after, trace=bool(TRACE_DIR), kv_rows=self.kv_rows, swa_rows=self.swa_rows))  # fmt: skip
         return self._k1[(rows, self.kv_rows, self.swa_rows)]
 
-    def kattn_kernel(self, rows: int, q_len: int):
-        if (rows, q_len, self.kv_rows, self.swa_rows) not in self._kattn:
+    def kattn_kernel(self, rows: int, q_len: int, kind: str = ""):
+        from sgl_amd_mono.muse_spark.gfx950.device import ATTN_FULL_NT
+
+        nt = (
+            1
+            if (kind == "sliding" and rows // q_len <= 2)
+            else (ATTN_FULL_NT if (kind == "full" and q_len == 8) else 2)
+        )
+        key = (rows, q_len, kind, nt, self.kv_rows, self.swa_rows)
+        if key not in self._kattn:
             from sgl_amd_mono.muse_spark.gfx950.layer import KAttnBuild, build_kattn
 
             no_capture(f"the {rows}-row K-attn first reached")
-            self._kattn[(rows, q_len, self.kv_rows, self.swa_rows)] = build_kattn(
+            self._kattn[key] = build_kattn(
                 KAttnBuild(
                     tokens=rows,
                     q_len=q_len,
+                    nt=nt,
                     fault_site=self.fault_site,
                     fault_after=self.fault_after,
                     trace=bool(TRACE_DIR),
+                    kind=kind,
                     kv_rows=self.kv_rows,
                     swa_rows=self.swa_rows,
                 )  # fmt: skip
             )
-        return self._kattn[(rows, q_len, self.kv_rows, self.swa_rows)]
+        return self._kattn[key]
 
     def k2_kernel(self, rows: int):
         if rows not in self._k2:
@@ -360,35 +370,50 @@ class MuseMonoRunner:
             )
         return self._k3[rows]
 
-    def layer_kernel(self, rows: int, q_len: int, next_k1: bool, kind: str = ""):
-        if (rows, q_len, next_k1, kind, self.kv_rows, self.swa_rows) not in self._layer:
+    def layer_kernel(
+        self,
+        rows: int,
+        q_len: int,
+        next_k1: bool,
+        kind: str = "",
+        bf16_exp: bool = False,
+    ):
+        key = (
+            rows,
+            q_len,
+            next_k1,
+            kind,
+            self.kv_rows,
+            self.swa_rows,
+            bf16_exp,
+        )
+        if key not in self._layer:
             from sgl_amd_mono.muse_spark.gfx950.layer import LayerBuild, build_layer
 
             no_capture(f"the {rows}-row layer launch first reached")
-            self._layer[(rows, q_len, next_k1, kind, self.kv_rows, self.swa_rows)] = (
-                build_layer(
-                    LayerBuild(
-                        tokens=rows,
-                        q_len=q_len,
-                        npes=self.npes,
-                        next_k1=next_k1,
-                        fault_site=self.fault_site,
-                        fault_after=self.fault_after,
-                        trace=bool(TRACE_DIR),
-                        fp8_dense=self.fp8_dense,
-                        tpx=self.tpx,
-                        defer_k1=DEFER_K1,
-                        xq_pre=XQ_PRE,
-                        ug_dyn=UG_DYN,
-                        pshard=self._pshard(rows),
-                        kind=kind,
-                        kv_rows=self.kv_rows,
-                        swa_rows=self.swa_rows,
-                        pf=CODE_PREFETCH,
-                    )  # fmt: skip
-                )
+            self._layer[key] = build_layer(
+                LayerBuild(
+                    tokens=rows,
+                    q_len=q_len,
+                    npes=self.npes,
+                    next_k1=next_k1,
+                    fault_site=self.fault_site,
+                    fault_after=self.fault_after,
+                    trace=bool(TRACE_DIR),
+                    fp8_dense=self.fp8_dense,
+                    tpx=False if bf16_exp else self.tpx,
+                    defer_k1=DEFER_K1 and not bf16_exp,
+                    xq_pre=XQ_PRE and not bf16_exp,
+                    ug_dyn=UG_DYN and not bf16_exp,
+                    pshard=self._pshard(rows),
+                    kind=kind,
+                    kv_rows=self.kv_rows,
+                    swa_rows=self.swa_rows,
+                    pf=CODE_PREFETCH,
+                    bf16_exp=bf16_exp,
+                )  # fmt: skip
             )
-        return self._layer[(rows, q_len, next_k1, kind, self.kv_rows, self.swa_rows)]
+        return self._layer[key]
 
     def _pf_note(self, i: int, rows: int, kernel) -> None:
         """After an EAGER merged launch of layer i (its kernel now loaded): if layer i - 1 was a merged launch, its
@@ -453,8 +478,8 @@ class MuseMonoRunner:
             self.rank,
             self.npes,
             group,
-            bf16=BF16_K2,
-            bf16_fp8=BF16_FP8,
+            bf16=BF16_K2 and not BF16_MONO,
+            bf16_fp8=False,
         )
         torch.cuda.synchronize(self.device)
         gb = sum(sum(t.numel() for t in w) for w in self.tpx_w if w is not None) / 2**30
@@ -479,10 +504,10 @@ class MuseMonoRunner:
         L = self.views[i]
         return L.gate_hi, L.gate_lo
 
-    def _experts(self, i: int) -> tuple:
+    def _experts(self, i: int, ep_only: bool = False) -> tuple:
         """Layer ``i``'s w13, s13, w2, s2 pointers: EP's whole local experts, or under TP
         experts the rank's slices of every expert."""
-        if self.tpx:
+        if self.tpx and not ep_only:
             w = self.tpx_w[i] if self.tpx_w is not None else None
             if w is None:
                 raise RuntimeError(
@@ -490,17 +515,31 @@ class MuseMonoRunner:
                 )
             return tuple(_ptr(t) for t in w)
         L = self.views[i]
-        return (_ptr(L.w13), _ptr(L.s13), _ptr(L.w2), _ptr(L.s2))
+        return (
+            _ptr(L.w13),
+            0 if L.s13 is None else _ptr(L.s13),
+            _ptr(L.w2),
+            0 if L.s2 is None else _ptr(L.s2),
+        )
 
     @staticmethod
     def _k2_layer(view) -> bool:
-        """Whether a layer's K2 runs as a launch (MXFP4 layers, and the bf16-expert ones under BF16_K2)."""
-        return view.kind == "mxfp4" or BF16_K2
+        """Whether a layer's K2 runs as a launch (MXFP4 layers, and the bf16-expert ones under BF16_K2/BF16_MONO)."""
+        return view.kind == "mxfp4" or BF16_K2 or BF16_MONO
+
+    def _is_bf16_exp(self, i: int, rows: int) -> bool:
+        """Whether layer ``i`` (L0 / L61 bf16-expert layer) runs as a fused pure-BF16
+        in-place EP whole-layer monokernel (``LayerBuild.bf16_exp=True``)."""
+        return BF16_MONO and self.views[i].kind == "bf16" and rows <= 16
 
     def merged(self, i: int, rows: int, q_len: int) -> bool:
         """Layer ``i`` runs as one launch (the attention, K2, K3 and, when the next
         layer takes the kernels too, its K1)."""
-        return self.use_layer and self.views[i].kind == "mxfp4" and rows % q_len == 0
+        return (
+            self.use_layer
+            and rows % q_len == 0
+            and (self.views[i].kind == "mxfp4" or self._is_bf16_exp(i, rows))
+        )
 
     def _next_k1(self, i: int) -> bool:
         return i + 1 < len(self.views) and self._k2_layer(self.views[i + 1])
@@ -514,16 +553,31 @@ class MuseMonoRunner:
         if rows % q_len == 0:
             compile_only(self.kattn_kernel(rows, q_len))
             if self.use_layer:
-                for next_k1, kind in {
-                    (self._next_k1(i), self._kind(i, rows, q_len))
+                for next_k1, kind, bf16_exp in {
+                    (
+                        self._next_k1(i),
+                        self._kind(i, rows, q_len),
+                        self._is_bf16_exp(i, rows),
+                    )
                     for i in range(len(self.views))
-                    if self.views[i].kind == "mxfp4"
+                    if self.views[i].kind == "mxfp4" or self._is_bf16_exp(i, rows)
                 }:
-                    compile_only(self.layer_kernel(rows, q_len, next_k1, kind))
+                    compile_only(
+                        self.layer_kernel(
+                            rows,
+                            q_len,
+                            next_k1,
+                            kind,
+                            bf16_exp=bf16_exp,
+                        )
+                    )
         if not (self.use_layer and rows % q_len == 0):
             compile_only(self.k2_kernel(rows))
             compile_only(self.k3_kernel(rows))
-        elif BF16_K2 and any(v.kind != "mxfp4" for v in self.views):
+        elif any(
+            not self.merged(i, rows, q_len) and self._k2_layer(self.views[i])
+            for i in range(len(self.views))
+        ):
             compile_only(self.k2_kernel(rows))
 
     # ---------------------------------------------------------------- caches
@@ -734,16 +788,22 @@ class MuseMonoRunner:
         stream,
         attn_input,
         pre_norm_dtype,
+        aux=None,
+        aux_slot: int = -1,
     ):
         """Layer ``i`` on ``rows`` rows (``q_len`` a request): (stream, next
-        layer's attention input)."""
+        layer's attention input). When ``aux`` is given and ``aux_slot >= 0``,
+        writes the layer's updated residual (bf16) into ``aux[:, slot*H:(slot+1)*H]``,
+        fused into ``build_layer``'s boundary stage when merged."""
         L = self.views[i]
         kernels = self.use_kernels and rows % q_len == 0
-        if not (kernels and (L.kind == "mxfp4" or BF16_K2)):
+        if not (kernels and self._k2_layer(L)):
             out = self.modules[i](
                 positions, stream, forward_batch, attn_input=attn_input,
                 ffn_boundary=self.boundaries[i], pre_norm_dtype=pre_norm_dtype,
             )  # fmt: skip
+            if aux is not None and aux_slot >= 0:
+                aux[:, aux_slot * HIDDEN : (aux_slot + 1) * HIDDEN].copy_(out[0])
             # newer SGLang layers also return an FP8 copy of the next attention input
             return out[0], out[1]
         if self.pool is None:
@@ -789,29 +849,36 @@ class MuseMonoRunner:
                 self.caches[i + 1] if next_k1 else self.caches[i]
             )
             cos_sin1 = L1.cos_sin if L1.cos_sin is not None else self.any_cos_sin
-            self.layer_kernel(rows, q_len, next_k1, self._kind(i, rows, q_len))(
+            bf16_exp = self._is_bf16_exp(i, rows)
+            kern = self.layer_kernel(
+                rows,
+                q_len,
+                next_k1,
+                self._kind(i, rows, q_len),
+                bf16_exp=bf16_exp,
+            )
+            aux_ptr = _ptr(aux) if (aux is not None and aux_slot >= 0) else 0
+            aux_stride = int(aux.shape[1]) if (aux is not None and aux_slot >= 0) else 0
+            kern(
                 _ptr(self.q), _ptr(self.o), *self._attn_args(i, rows, forward_batch, q_len),
                 _ptr(self.g), _ptr(stream), _ptr(L.w_o), _ptr(L.alpha), _ptr(L.beta), _ptr(L.pre_w),
                 *(_ptr(w) for w in self._router_w(i, rows)), _ptr(L.bias), _ptr(self._pool_w(i, rows)), _ptr(L.xn_w),
                 _ptr(self.ids), _ptr(self.scores), _ptr(self.xin), _ptr(self.scratch_k2),
-                int(self.modules[i].mlp.local_expert_start), *self._experts(i), _ptr(L.pen_w), _ptr(L.pfw), _ptr(L.alpha2), _ptr(L.beta2), _ptr(L.npw),
+                int(self.modules[i].mlp.local_expert_start), *self._experts(i, ep_only=bf16_exp), _ptr(L.pen_w), _ptr(L.pfw), _ptr(L.alpha2), _ptr(L.beta2), _ptr(L.npw),
                 _ptr(L.w_unpool_fp8 if self.fp8_dense else L.w_unpool), _ptr(self.attn_in), _ptr(self.scratch_k3),
                 _ptr(L1.w_qkvg), _ptr(cos_sin1), _ptr(positions), _ptr(slots), _ptr(m), k_cache1,
                 v_cache1, _ptr(self.k), _ptr(self.v), _ptr(self.scratch_k1), int(L1.use_rope),
                 int(is_swa1), int(slots.dtype == torch.int64), int(m.dtype == torch.int64),
                 self.peers.local, _ptr(self.peers.addresses), self.rank, _ptr(self.epoch), i,
-                int(last), stream=cur,
+                int(last), aux_ptr, aux_stride, int(aux_slot if aux is not None else -1),
+                stream=cur,
             )  # fmt: skip
             if next_k1:
                 self._k1_done = i + 1
             if CODE_PREFETCH:
-                self._pf_note(
-                    i,
-                    rows,
-                    self.layer_kernel(rows, q_len, next_k1, self._kind(i, rows, q_len)),
-                )
+                self._pf_note(i, rows, kern)
             return stream, self.attn_in[:rows]
-        self.kattn_kernel(rows, q_len)(
+        self.kattn_kernel(rows, q_len, kind=self._kind(i, rows, q_len))(
             _ptr(self.q), _ptr(self.o), *self._attn_args(i, rows, forward_batch, q_len),
             _ptr(self.epoch), i, stream=cur,
         )  # fmt: skip
@@ -822,7 +889,10 @@ class MuseMonoRunner:
             self.peers.local, _ptr(self.peers.addresses), self.rank, _ptr(self.epoch), i, stream=cur,
         )  # fmt: skip
         if L.kind != "mxfp4":
-            return self._bf16_experts(i, rows, stream, pre_norm_dtype)
+            stream_out, attn_out = self._bf16_experts(i, rows, stream, pre_norm_dtype)
+            if aux is not None and aux_slot >= 0:
+                aux[:, aux_slot * HIDDEN : (aux_slot + 1) * HIDDEN].copy_(stream_out)
+            return stream_out, attn_out
         self.k3_kernel(rows)(
             _ptr(self.xin), _ptr(self.ids), _ptr(self.scores), int(self.modules[i].mlp.local_expert_start),
             *self._experts(i), _ptr(L.pen_w), _ptr(stream), _ptr(L.pfw),
@@ -830,6 +900,8 @@ class MuseMonoRunner:
             _ptr(self.scratch_k3), self.peers.local, _ptr(self.peers.addresses), self.rank,
             _ptr(self.epoch), i, int(last), stream=cur,
         )  # fmt: skip
+        if aux is not None and aux_slot >= 0:
+            aux[:, aux_slot * HIDDEN : (aux_slot + 1) * HIDDEN].copy_(stream)
         return stream, self.attn_in[:rows]
 
     def _bf16_experts(self, i: int, rows: int, stream, pre_norm_dtype):
@@ -848,8 +920,8 @@ class MuseMonoRunner:
         from sgl_amd_mono.muse_spark.tpx_bf16 import tpx_moe
 
         moe, boundary = self.modules[i].mlp, self.boundaries[i]
-        if self.tpx:
-            w = self.tpx_w[i]
+        w = self.tpx_w[i] if (self.tpx and self.tpx_w is not None) else None
+        if w is not None:
             w13, s13, w2, s2 = w if len(w) == 4 else (w[0], None, w[1], None)
             group = get_tp_group()
             if s13 is not None and self.tpx_fused is not None and rows <= 16:

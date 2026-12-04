@@ -28,7 +28,7 @@ co-resident, so every wait makes progress.
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
 from sgl_amd_mono.common.mx import clamp_fp8
@@ -63,7 +63,11 @@ from sgl_amd_mono.muse_spark.gfx950.config import (
     RMS_EPS,
 )
 from sgl_amd_mono.muse_spark.gfx950.device import (
+    FLAG_STRIDE,
+    global_atomic,
+    lds_barrier,
     poll_flags,
+    release_stores,
     stamp,
     udiv,
     umod,
@@ -297,12 +301,12 @@ def stage_gemv(c, rg, kpart, first=None):
                     w[it][kc].bitcast(fx.BFloat16), xb[kc].bitcast(fx.BFloat16), acc
                 )
             fx.ptr_store(acc, red + red_at(it, wave, lane))
-        gpu.barrier()
+        lds_barrier()
         if const_expr(t == 0):
             stamp(c, 5)  # (trace) the first tile's MFMAs done (x landed)
         nt = min(TILE, S - t * TILE)
         put_quads(c, rg, kpart, t, nt)
-        gpu.barrier()  # ``red`` is reused; the unit waves poll past the partials
+        lds_barrier()  # ``red`` is reused; the unit waves poll past the partials
 
 
 @flyc.jit
@@ -368,7 +372,7 @@ def stage_gemv_deferred(c, rg, kpart, w):
                     w[it][kc].bitcast(fx.BFloat16), xb[kc].bitcast(fx.BFloat16), acc
                 )
             fx.ptr_store(acc, red + (it * RED_FLOATS + (wave * 64 + lane) * 4))
-        gpu.barrier()
+        lds_barrier()
         r1 = []
         for p in range_constexpr(rounds):
             idx = fx.min(tid + p * THREADS, n_out - 1)
@@ -379,7 +383,7 @@ def stage_gemv_deferred(c, rg, kpart, w):
                     idx // G_ROWS,
                 )
             )
-        gpu.barrier()
+        lds_barrier()
         # ---- c2 from the unpooled rows of this lane's token and steps
         # (two pairs a spec: a poll load is at most four dwords)
         got = d_poll(
@@ -410,7 +414,7 @@ def stage_gemv_deferred(c, rg, kpart, w):
                     w[it][kc].bitcast(fx.BFloat16), ub[kc].bitcast(fx.BFloat16), acc
                 )
             fx.ptr_store(acc, red + (it * RED_FLOATS + (wave * 64 + lane) * 4))
-        gpu.barrier()
+        lds_barrier()
         # ---- the token's scalars, the fold, the partials
         for p in range_constexpr(rounds):
             idx = tid + p * THREADS
@@ -421,7 +425,7 @@ def stage_gemv_deferred(c, rg, kpart, w):
                 sc = d_poll([(d_ns, 2 * tk, 2)])
                 rstd, rstd2 = sc[0][0].bitcast(fx.Float32), sc[0][1].bitcast(fx.Float32)
                 part_put(c, kpart, tk, rg * G_ROWS + r, rstd2 * (r1[p] + rstd * r2))
-        gpu.barrier()  # ``red`` is reused by the next token tile / task
+        lds_barrier()  # ``red`` is reused by the next token tile / task
 
 
 # The head / gate stage, spread over every CTA. A unit is one (task, token) pair:
@@ -512,7 +516,7 @@ def poll_part_zs(base, offs, gap=1):
 
 
 @flyc.jit
-def stage_unit(c, j, tk, pos, slot):
+def stage_unit(c, j, tk, pos, slot, dev_store: bool = False):
     """Unit (task ``j``, token ``tk``) on this wave, lane d = dim d: the token's row j
     HEAD_DIM + d from the parts' fp32 partials, summed in slot order and rounded once;
     q and k: the per-head RMSNorm without weight (q then scaled by qk_scale_factor and
@@ -589,21 +593,36 @@ def stage_unit(c, j, tk, pos, slot):
     # out (bf16): a lane pair a word; the K / V cache: a lane quad a word of fp8
     o1 = xshfl(out, 1)
     pair = fx.Vector.from_elements([out, o1], fx.Float32).to(fx.BFloat16)
+    store_cm = CM_DEV if const_expr(dev_store) else 0
     if (d % 2) == 0:
         if is_q:
-            bo.buffer_store(pair, rsrc(a["q_out"]), tk * Q_K + j * HEAD_DIM + d)
+            bo.buffer_store(
+                pair,
+                rsrc(a["q_out"]),
+                tk * Q_K + j * HEAD_DIM + d,
+                cache_modifier=store_cm,
+            )
         if is_g:
             bo.buffer_store(
-                pair, rsrc(a["g_out"]), tk * Q_K + (j - HEAD_TASKS) * HEAD_DIM + d
+                pair,
+                rsrc(a["g_out"]),
+                tk * Q_K + (j - HEAD_TASKS) * HEAD_DIM + d,
+                cache_modifier=store_cm,
             )
         if (j >= LOCAL_Q_HEADS) & (j < HEAD_TASKS):
             if is_k:
                 bo.buffer_store(
-                    pair, rsrc(a["k_out"]), tk * KV_K + kv_head * HEAD_DIM + d
+                    pair,
+                    rsrc(a["k_out"]),
+                    tk * KV_K + kv_head * HEAD_DIM + d,
+                    cache_modifier=store_cm,
                 )
             else:
                 bo.buffer_store(
-                    pair, rsrc(a["v_out"]), tk * KV_K + kv_head * HEAD_DIM + d
+                    pair,
+                    rsrc(a["v_out"]),
+                    tk * KV_K + kv_head * HEAD_DIM + d,
+                    cache_modifier=store_cm,
                 )
     o2 = xshfl(out, 2)
     o3 = xshfl(o1, 2)
@@ -625,9 +644,13 @@ def stage_unit(c, j, tk, pos, slot):
             if const_expr(KV_ROWS > 0 or SWA_ROWS > 0):
                 idx = (use_swa != 0).select(idx_swa, idx_full)
             if is_k:
-                bo.buffer_store(packed, rsrc(a["k_cache"]), idx)
+                bo.buffer_store(
+                    packed, rsrc(a["k_cache"]), idx, cache_modifier=store_cm
+                )
             else:
-                bo.buffer_store(packed, rsrc(a["v_cache"]), idx)
+                bo.buffer_store(
+                    packed, rsrc(a["v_cache"]), idx, cache_modifier=store_cm
+                )
     # re-arm the unit's words (after its outputs)
     r_p = rsrc(part.value)
     for o in offs:
@@ -635,17 +658,17 @@ def stage_unit(c, j, tk, pos, slot):
 
 
 @flyc.jit
-def stage_units(c, pre):
+def stage_units(c, pre, dev_store: bool = False):
     """This CTA's units (``unit_of``), a wave each a pass; ``pre``: each pass's
     (position, slot) from ``unit_pre``."""
     for ps in range_constexpr(-(-unit_waves(c["S"]) // WAVES)):
         live, j, tk = unit_of(c, ps)
         if live:
-            stage_unit(c, j, tk, pre[ps][0], pre[ps][1])
+            stage_unit(c, j, tk, pre[ps][0], pre[ps][1], dev_store=dev_store)
 
 
 @flyc.jit
-def run_k1(c, bid, x_flag=None):
+def run_k1(c, bid, x_flag=None, done_flag=None, done_cnt=None):
     """K1's stages on this CTA: its GEMV task, then its head / gate units. ``x_flag`` (a mailbox region): x was written earlier in this
     launch (the previous layer's boundary), flagged a token each; the first task's
     weights go out before the wait. In that launch the boundary CTAs (0 .. S) reach
@@ -716,8 +739,24 @@ def run_k1(c, bid, x_flag=None):
             q = BLOCKS + bid - QT0  # the tasks past one a CTA, on idle CTAs
             stage_gemv(c, q // K_PARTS, q % K_PARTS)
     stamp(c, 2)  # the GEMV task(s) done
-    stage_units(c, pre)
+    stage_units(c, pre, dev_store=done_flag is not None)
     stamp(c, 3)  # the units done (end)
+    if const_expr(done_flag is not None):
+        release_stores()
+        lds_barrier()
+        if c["tid"] == 0:
+            if const_expr(done_cnt is not None):
+                # 8-XCD 2-level reduction: 32 CTAs per group (bid & 7) atomically increment
+                # a dedicated 64B-aligned counter; the 32nd resets it and signals 1 of 8 flags.
+                grp = bid & fx.Int32(7)
+                cnt_addr = done_cnt + fx.Int64(grp) * fx.Int64(64)
+                old = global_atomic(cnt_addr, 1)
+                if old == fx.Int32(BLOCKS // 8 - 1):
+                    global_atomic(cnt_addr, 0, xchg=True)
+                    release_stores()
+                    c["put"](done_flag, grp * FLAG_STRIDE, fx.Int32(1))
+            else:
+                c["put"](done_flag, bid * FLAG_STRIDE, fx.Int32(1))
 
 
 def k1_lds(tokens: int):

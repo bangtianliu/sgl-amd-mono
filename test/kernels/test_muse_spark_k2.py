@@ -249,3 +249,217 @@ def test_a_fault_site_compiles():
     from sgl_amd_mono.muse_spark.gfx950.runner import compile_only
 
     compile_only(build_k2(K2Build(tokens=8, fault_site=1, fault_after=1)))
+
+
+def _reference_tp8(o_all, g_all, stream, w_o_all, w):
+    """TP8 reference: each rank computes its bf16 o_proj partial, summed in rank order
+    in fp32 and rounded once to bf16, followed by the replicated boundary/router/pooler."""
+    from sgl_amd_mono.muse_spark.gfx950.config import (
+        HEAD_DIM,
+        HIDDEN,
+        POST_EPS,
+        RMS_EPS,
+        ROUTE_EPS,
+        ROUTE_SCALE,
+        ROUTER_MULT,
+        TOP_K,
+    )
+
+    npes, rows = o_all.shape[0], o_all.shape[1]
+    bf = torch.bfloat16
+    ao_f = torch.zeros(rows, HIDDEN, device=stream.device, dtype=torch.float32)
+    for r in range(npes):
+        of = o_all[r].float().reshape(rows, -1, HEAD_DIM)
+        rstd = torch.rsqrt(of.pow(2).mean(-1, keepdim=True) + RMS_EPS)
+        og = (
+            of * rstd * torch.sigmoid(g_all[r].float().reshape(rows, -1, HEAD_DIM))
+        ).to(bf)
+        partial = (og.reshape(rows, -1).float() @ w_o_all[r].float().T).to(bf)
+        ao_f = ao_f + partial.float()
+    ao = ao_f.to(bf)
+    nb = _rms(ao, POST_EPS).float()
+    new = w["alpha"] * stream + w["beta"] * nb
+    x = _rms(new, RMS_EPS, w["pre_w"])
+    logits = x.float() @ w["w_hi"].float().T + x.float() @ w["w_lo"].float().T
+    sc = torch.sigmoid(logits * ROUTER_MULT)
+    biased = sc + w["bias"]
+    order = torch.argsort(biased, dim=-1, descending=True, stable=True)
+    ids = order[:, :TOP_K]
+    picks = sc.gather(1, ids)
+    scores = picks / (picks.sum(-1, keepdim=True) + ROUTE_EPS) * ROUTE_SCALE
+    pooled = (x.float() @ w["w_pool"].float().T).to(bf)
+    xn = _rms(pooled, RMS_EPS, w["xn_w"])
+    return new, ids.to(torch.int32), scores, xn, biased
+
+
+def _tp8_width_transition_worker(rank, port, q):
+    import os
+    import traceback
+
+    import torch.distributed as dist
+
+    from sgl_amd_mono.common import guard
+    from sgl_amd_mono.common.peer import PeerBuffer
+    from sgl_amd_mono.muse_spark.gfx950.build_k2 import (
+        K2Build,
+        auto_pshard,
+        build_k2,
+    )
+    from sgl_amd_mono.muse_spark.gfx950.config import (
+        EXPERTS,
+        HIDDEN,
+        MAX_TOKENS,
+        MOE_HIDDEN,
+        Q_K,
+        TOP_K,
+    )
+    from sgl_amd_mono.muse_spark.gfx950.layout import scratch_bytes
+    from sgl_amd_mono.muse_spark.gfx950.runner import compile_only
+    from sgl_amd_mono.muse_spark.gfx950.stages.post_attn import (
+        k2_scratch_layout,
+        sym_bytes,
+    )
+
+    npes = 8
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    torch.cuda.set_device(rank)
+    dist.init_process_group("gloo", rank=rank, world_size=npes)
+    dev = torch.device("cuda", rank)
+    peers = None
+    try:
+        key8 = K2Build(tokens=8, npes=npes)
+        key16 = K2Build(tokens=16, npes=npes)
+        assert auto_pshard(key8) and auto_pshard(key16)
+        launches = {8: build_k2(key8), 16: build_k2(key16)}
+        for lnch in launches.values():
+            compile_only(lnch)
+
+        scratch = torch.zeros(
+            scratch_bytes(k2_scratch_layout()), dtype=torch.uint8, device=dev
+        )
+        peers = PeerBuffer(
+            sym_bytes(npes) + guard.FLAG_BYTES, dist.group.WORLD, rank, npes, dev
+        )
+        torch.cuda.synchronize()
+        dist.barrier()
+        epoch = _epoch(dev, deadline_s=30.0)
+        bf = torch.bfloat16
+
+        for step_idx, rows in enumerate((8, 16, 8)):
+            gen = torch.Generator(device=dev).manual_seed(700 + step_idx * 31 + rows)
+            o_all = torch.randn(npes, rows, Q_K, device=dev, generator=gen).to(bf)
+            g_all = torch.randn(npes, rows, Q_K, device=dev, generator=gen).to(bf)
+            stream = torch.randn(rows, HIDDEN, device=dev, generator=gen)
+            w_o_all = (
+                torch.randn(npes, HIDDEN, Q_K, device=dev, generator=gen) * 0.02
+            ).to(bf)
+            router = torch.randn(HIDDEN, EXPERTS, device=dev, generator=gen) * 0.02
+            w_hi = router.T.to(bf).contiguous()
+            w_lo = (router.T - w_hi.float()).to(bf).contiguous()
+            w = {
+                "alpha": torch.rand(HIDDEN, device=dev, generator=gen) * 0.5 + 0.5,
+                "beta": torch.rand(HIDDEN, device=dev, generator=gen) * 0.5,
+                "pre_w": (
+                    1.0 + 0.1 * torch.randn(HIDDEN, device=dev, generator=gen)
+                ).to(bf),
+                "w_hi": w_hi,
+                "w_lo": w_lo,
+                "bias": torch.randn(EXPERTS, device=dev, generator=gen) * 0.01,
+                "w_pool": (
+                    torch.randn(MOE_HIDDEN, HIDDEN, device=dev, generator=gen) * 0.02
+                ).to(bf),
+                "xn_w": (
+                    1.0 + 0.1 * torch.randn(MOE_HIDDEN, device=dev, generator=gen)
+                ).to(bf),
+            }
+            o = o_all[rank].contiguous()
+            g = g_all[rank].contiguous()
+            w_o = w_o_all[rank].contiguous()
+            ids = torch.full((MAX_TOKENS, TOP_K), -7, dtype=torch.int32, device=dev)
+            scores = torch.full((MAX_TOKENS, TOP_K), float("nan"), device=dev)
+            xn = torch.full(
+                (MAX_TOKENS, MOE_HIDDEN), float("nan"), device=dev, dtype=bf
+            )
+            got_stream = stream.clone()
+
+            launches[rows](
+                o.data_ptr(), g.data_ptr(), got_stream.data_ptr(), w_o.data_ptr(),
+                w["alpha"].data_ptr(), w["beta"].data_ptr(), w["pre_w"].data_ptr(),
+                w["w_hi"].data_ptr(), w["w_lo"].data_ptr(), w["bias"].data_ptr(),
+                w["w_pool"].data_ptr(), w["xn_w"].data_ptr(), ids.data_ptr(),
+                scores.data_ptr(), xn.data_ptr(), scratch.data_ptr(), peers.local,
+                peers.addresses.data_ptr(), rank, epoch.data_ptr(), LAYER,
+                stream=torch.cuda.current_stream(),
+            )  # fmt: skip
+            epoch[0] += 1
+            torch.cuda.synchronize()
+            assert epoch[list(guard.ERROR_WORDS)].eq(0).all(), (
+                f"rank {rank} step {step_idx} S={rows}: wait failed"
+            )
+            assert torch.isfinite(got_stream).all(), (
+                f"rank {rank} step {step_idx} S={rows}: non-finite stream"
+            )
+            assert torch.isfinite(scores[:rows]).all(), (
+                f"rank {rank} step {step_idx} S={rows}: non-finite scores"
+            )
+            assert torch.isfinite(xn[:rows].float()).all(), (
+                f"rank {rank} step {step_idx} S={rows}: non-finite expert input"
+            )
+            new_ref, ids_ref, scores_ref, xn_ref, biased = _reference_tp8(
+                o_all, g_all, stream, w_o_all, w
+            )
+            _close(
+                got_stream,
+                new_ref,
+                1 / 64,
+                1e-2,
+                f"rank {rank} step {step_idx} S={rows} stream",
+            )
+            _close(
+                xn[:rows],
+                xn_ref,
+                1 / 32,
+                2e-2,
+                f"rank {rank} step {step_idx} S={rows} xn",
+            )
+            _check_routing(ids[:rows], scores[:rows], ids_ref, scores_ref, biased)
+            assert (
+                (ids[rows:] == -7).all()
+                and scores[rows:].isnan().all()
+                and xn[rows:].isnan().all()
+            )
+        q.put((rank, None))
+    except Exception:
+        q.put((rank, traceback.format_exc()))
+    finally:
+        if peers is not None:
+            peers.close()
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and torch.cuda.device_count() >= 8),
+    reason="needs eight GPUs",
+)
+def test_k2_tp8_width_transition_shared_peer_buffer():
+    """TP8 K2 sharing one PeerBuffer across S=8 -> S=16 -> S=8: S=16 writes 8B tagged
+    pairs into ``attn`` while S=8 uses 4B zero-sentinel words in ``attn_zs``."""
+    import multiprocessing as mp
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    procs = [
+        ctx.Process(target=_tp8_width_transition_worker, args=(r, port, q))
+        for r in range(8)
+    ]
+    for p in procs:
+        p.start()
+    results = [q.get(timeout=900) for _ in range(8)]
+    for p in procs:
+        p.join(timeout=120)
+    for rank, err in sorted(results):
+        assert err is None, f"rank {rank} failed:\n{err}"

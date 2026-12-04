@@ -302,10 +302,13 @@ def run_split(K, L, B, epoch, stream):
     )
 
 
-def run_merged(K, L, B, epoch, stream):
+def run_merged(K, L, B, epoch, stream, aux=None, aux_slot=-1):
+    aux_ptr = aux.data_ptr() if (aux is not None and aux_slot >= 0) else 0
+    aux_stride = int(aux.shape[1]) if (aux is not None and aux_slot >= 0) else 0
     K["layer"](
         *_attn_args(L, B), *_k2_args(L, B), *_k3_args(L, B), *_k1_next_args(L, B),
-        B.peers.local, B.peers.addresses.data_ptr(), 0, epoch.data_ptr(), LAYER, 0, stream=stream,
+        B.peers.local, B.peers.addresses.data_ptr(), 0, epoch.data_ptr(), LAYER, 0,
+        aux_ptr, aux_stride, int(aux_slot if aux is not None else -1), stream=stream,
     )  # fmt: skip
 
 
@@ -461,6 +464,38 @@ def test_the_deferred_k1_matches_the_four(S, ql):
             f"{name}: row cosine {cos:.5f}"
         )
     print("deferred K1 vs four, least row cosine:", ", ".join(report))
+
+
+@pytest.mark.parametrize("S,ql", [(8, 8), (16, 8)])
+def test_merged_layer_fused_aux(S, ql):
+    """Fused DFlash2 aux write-back in ``build_layer`` matches ``res.to(bfloat16)``
+    bit-for-bit without touching other capture slots."""
+    from sgl_amd_mono.common import guard
+
+    dev = torch.device("cuda")
+    L = Layer(S, ql, dev, seed=80 + S)
+    K = _kernels(S, ql)
+    B = Buffers(S, ql, dev)
+    epoch = _epoch(dev)
+    stream = torch.cuda.current_stream()
+    try:
+        aux = torch.full((S, 5 * 8192), -123.0, dtype=torch.bfloat16, device=dev)
+        B.res.copy_(L.res0)
+        _k1(
+            K["k1"], L, B, L.x0, L.w_qkvg, L.k_cache, L.v_cache, epoch, LAYER, 0, stream
+        )
+        run_merged(K, L, B, epoch, stream, aux=aux, aux_slot=2)
+        torch.cuda.synchronize()
+        assert (epoch[guard.ERR_DEADLINE : guard.ERR_FAULT + 1] == 0).all()
+        got = aux[:, 2 * 8192 : 3 * 8192]
+        ref = B.res.to(torch.bfloat16)
+        assert torch.equal(got, ref), (
+            f"aux max_diff={(got.float() - ref.float()).abs().max().item()}"
+        )
+        assert (aux[:, : 2 * 8192] == -123.0).all()
+        assert (aux[:, 3 * 8192 :] == -123.0).all()
+    finally:
+        B.close()
 
 
 def _time(fn, iters=20):

@@ -57,7 +57,7 @@ and the unpooled rows to ``unp``), so the K3 port imports it from here.
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T, as_ir_value
 
 from sgl_amd_mono.common.ops import (
@@ -73,12 +73,18 @@ from sgl_amd_mono.common.ops import (
     hw_rsq,
     mfma_bf16,
     permlane_swap,
-    row_sum,
     rsrc,
     uniform,
     xshfl,
 )
-from sgl_amd_mono.common.plan import BLOCKS, PAIR_BYTES, THREADS, WAVES, pair_layout
+from sgl_amd_mono.common.plan import (
+    BLOCKS,
+    PAIR_BYTES,
+    THREADS,
+    WAVES,
+    cdiv,
+    pair_layout,
+)
 from sgl_amd_mono.common.sync import MASK_OOB, SENT, _spin_masked, preg, sent_word
 from sgl_amd_mono.muse_spark.gfx950.config import (
     EXPERTS,
@@ -98,6 +104,7 @@ from sgl_amd_mono.muse_spark.gfx950.config import (
 )
 from sgl_amd_mono.muse_spark.gfx950.device import (
     acquire_loads,
+    lds_barrier,
     poll_flags,
     release_stores,
     stamp,
@@ -141,7 +148,12 @@ P_NS = 10  # 24 x 10 = 240 row tiles
 P_NC = 2  # 8 x 2 = 16
 assert 24 * P_NS + 8 * P_NC == MOE_HIDDEN // ROWS and P_NS <= P_SUB + 2
 P_PARTS = R_PARTS  # the pooler's K split is the router's: a CTA's two tasks share a K eighth of x
-from sgl_amd_mono.muse_spark.gfx950.stages.ffn import POOL_PARTS  # noqa: E402
+from sgl_amd_mono.muse_spark.gfx950.stages.ffn import (  # noqa: E402
+    POOL_PARTS,
+    poll_zs,
+    zs_enc,
+    zs_store,
+)
 
 assert POOL_PARTS == P_PARTS
 P_STEPS = (
@@ -268,6 +280,52 @@ def ob_task(s: int, rank, j):
 # re-arms its tasks' words (SENT) before its partials go out, so a word is pushed only
 # after its re-arm landed (the push follows the owner's reduce of those partials), and
 # a reader takes any word off SENT as this launch's
+def o_rs_zs(c) -> bool:
+    """4B zero-sentinel Hop-1 ``attn_zs`` RS (halves Hop-1 XGMI egress and
+    ``stage_o_reduce`` / ``stage_ob_stats`` ``CM_SYS`` poll traffic at ``S <= 8, W == 8``)."""
+    return c["pshard"] and o_rs(c) and ob(c) and ob_g(c["S"]) == 1 and c["S"] <= 8
+
+
+def o_zs_word(src, t, col):
+    """The 4B zero-sentinel word of (source rank ``src``, token ``t``, columns ``col, col+1``)
+    in the dedicated ``own_attn_zs`` / ``attn_zs`` region (sized for ``S <= 8``)."""
+    return ((src * 8 + t) * HIDDEN + col) // 2
+
+
+@flyc.jit
+def o_rs_zs_rearm(c, part):
+    """Re-arm this rank's owned Hop-1 ``own_attn_zs`` 4B zero-sentinel words right after
+    ``stage_passes`` (when ``x_poll_ob`` has confirmed every local ``stage_o_reduce`` and
+    ``stage_ob_stats`` CTA finished reading ``own_attn_zs``) and before ``stage_pool_reduce``
+    pushes ``poolx`` (whose cross-rank wait in ``stage_xn`` fences the next launch's
+    Hop-1 pushes). Runs only on the 32 CTAs with ``part == rank``, using waves 0..3 so
+    waves 4..7 stay clean for ``stage_route_poll``."""
+    S, tid, bid, W, rank = c["S"], c["tid"], c["bid"], c["W"], c["rank"]
+    assert S <= 8, S
+    if part == rank:
+        idx = (
+            bid // P_PARTS
+        )  # 0 .. 31 (since CHAIN0 = 192 is a multiple of P_PARTS = 8)
+        rows_per_cta = (W * S + 31) // 32  # 2 at S=8, 1 at S<=4
+        n_chunks = (
+            rows_per_cta * 128
+        )  # 128 i32x4 chunks = 512 words = 1024 bf16 cols/row
+        assert n_chunks <= 256, (S, W)
+        if tid < n_chunks:
+            r_idx = idx * rows_per_cta + (tid // 128)
+            if r_idx < W * S:
+                src = r_idx // S
+                t = r_idx % S
+                c4 = (tid % 128) * 4
+                z4 = [fx.Int32(0), fx.Int32(0), fx.Int32(0), fx.Int32(0)]
+                zs_store(
+                    c["own_attn_zs"].value,
+                    o_zs_word(src, t, rank * (HIDDEN // W)) + c4,
+                    z4,
+                )
+        release_stores()
+
+
 def ag_word(t, col):
     """The all-gather word of token ``t``'s columns ``col``, ``col`` + 1 (``ob``)."""
     return ((AG_T0 + t) * HIDDEN + col) // 2
@@ -480,6 +538,33 @@ def _sort8_bitonic(v):
     return v
 
 
+def top8_extract(keys):
+    """The wave's 8 largest of its 4 keys a lane (distinct), descending, on every lane:
+    each lane sorts its 4 keys (5 compare-exchanges), then 8 rounds of wave64
+    butterfly max (32, 16, 8, 4, 2, 1) pop the winning lane's head, shifting in
+    INT32_MIN when a lane's 4 keys are exhausted. Bit-exact with top8_sorted."""
+    assert len(keys) == 4 and TOP_K == 8
+    a, b = _cs(keys[0], keys[1])
+    c, d = _cs(keys[2], keys[3])
+    a, c = _cs(a, c)
+    b, d = _cs(b, d)
+    b, c = _cs(b, c)
+    s = [a, b, c, d]
+    min_key = fx.Int32(-2147483648)
+    top = []
+    for p in range_constexpr(TOP_K):
+        m = butterfly(s[0], (32, 16, 8, 4, 2, 1), fx.max)
+        top.append(m)
+        if const_expr(p < TOP_K - 1):
+            hit = s[0] == m
+            n_keep = min(len(s), TOP_K - 1 - p)
+            s = [
+                hit.select(s[i + 1] if i + 1 < len(s) else min_key, s[i])
+                for i in range(n_keep)
+            ]
+    return top
+
+
 def top8_sorted(keys):
     """The wave's 8 largest of its 4 keys a lane (distinct), descending, on every lane:
     each lane sorts its 4, then six butterfly steps (xor 1 .. 32) each keep the top 8
@@ -524,7 +609,7 @@ def block_sum(c, v, slot):
     ws = butterfly(v, (32, 16, 8, 4, 2, 1))
     if lane == 0:
         fx.ptr_store(ws, red + (slot * WAVES + wave))
-    gpu.barrier()
+    lds_barrier()
     tot = fx.ptr_load(red + slot * WAVES)
     for w in range_constexpr(1, WAVES):
         tot = tot + fx.ptr_load(red + (slot * WAVES + w))
@@ -540,7 +625,7 @@ def block_sum4(c, v0, v1, v2, v3):
     if lane == 0:
         for k in range_constexpr(4):
             fx.ptr_store(ws[k], red + (k * WAVES + wave))
-    gpu.barrier()
+    lds_barrier()
     outs = []
     for k in range_constexpr(4):
         tot = fx.ptr_load(red + k * WAVES)
@@ -680,7 +765,9 @@ def stage_og_rows(c, o_flag=None, QL=8, g_pre=None, swz=False):
         o_cm = CM_DEV  # the attention's device-scope stores, earlier in this launch
         rocdl.sched_barrier(0)
         RT = (QL * GQA + 15) // 16  # the attention's row tiles a (request, KV head)
-        poll_flags(c, [(o_flag, (S // QL) * LOCAL_KV_HEADS * RT)])
+        poll_flags(
+            c, [(o_flag, (S // QL) * LOCAL_KV_HEADS * RT * c.get("merge_split", 1))]
+        )
         if const_expr(not tagged):
             acquire_loads()
     if const_expr(tagged):
@@ -719,7 +806,7 @@ def stage_og_rows(c, o_flag=None, QL=8, g_pre=None, swz=False):
                 fx.ptr_store(
                     bf16_pair(vals[2], vals[3]), xs + xs_word(t, e // 2 + 1, swz)
                 )
-    gpu.barrier()
+    lds_barrier()
 
 
 def og_elem(c):
@@ -741,7 +828,13 @@ def og_gate_pre(c):
     for r in range(NR):
         t = fx.min(r * TPR + tid // OG_THREADS, S - 1)
         out.append(
-            bo.buffer_load(rsrc(a["g"]), (t * Q_K + e) // 2, vec_width=2, dtype=T.i32)
+            bo.buffer_load(
+                rsrc(a["g"]),
+                (t * Q_K + e) // 2,
+                vec_width=2,
+                dtype=T.i32,
+                cache_modifier=CM_DEV,
+            )
         )
     return out
 
@@ -754,7 +847,7 @@ def og_round_loads(c, r0, r1, e, o_cm, gate=True):
     bf16 a round, two dwords), issued together: [(t0, t, o words, gate words)]."""
     S, tid, a = c["S"], c["tid"], c["args"]
     TPR = THREADS // OG_THREADS
-    srcs = [(a["o"], o_cm)] + ([(a["g"], 0)] if gate else [])
+    srcs = [(a["o"], o_cm)] + ([(a["g"], CM_DEV)] if gate else [])
     out = []
     for r in range(r0, r1):
         t0 = r * TPR
@@ -900,24 +993,38 @@ def stage_o(c, task, wts):
                 fx.ptr_load(xs + (tok * (Q_K // 2) + k0 // 2), result_type=V4F)
             )
             accs[t] = mfma_bf16(wa, xb.bitcast(fx.BFloat16), accs[t])
-    # each tile's accumulators through the one reduction row set in turn (LDS)
-    for t in range_constexpr(tiles):
-        fx.ptr_store(accs[t], red + (wave * 64 + lane) * 4)
-        gpu.barrier()
-        if tid < ROWS * TILE:
-            r = tid % ROWS
-            tk = t * TILE + tid // ROWS
-            if tk < S:
-                fx.ptr_store(
-                    bf16_round(row_sum(red, r, tid // ROWS)), misc + (tk * ROWS + r)
-                )
-        gpu.barrier()
+    # batch up to red_sets(S) token tiles per barrier so all 8 waves reduce in parallel
+    B = min(tiles, red_sets(S))
+    for t0 in range_constexpr(0, tiles, B):
+        bn = min(B, tiles - t0)
+        for b in range_constexpr(bn):
+            acc_store(red + b * RED_FLOATS, wave, lane, accs[t0 + b])
+        lds_barrier()
+        n_out = bn * ROWS * TILE
+        for q in range_constexpr(cdiv(n_out, THREADS)):
+            idx = tid + q * THREADS
+            if idx < n_out:
+                b = idx // (ROWS * TILE)
+                rem = idx % (ROWS * TILE)
+                r = rem % ROWS
+                tl = rem // ROWS
+                tk = (t0 + b) * TILE + tl
+                if tk < S:
+                    fx.ptr_store(
+                        bf16_round(acc_row_sum(red + uniform(b) * RED_FLOATS, r, tl)),
+                        misc + (tk * ROWS + r),
+                    )
+        lds_barrier()
     # pair i: token i / 8, rows 2 (i % 8), + 1; to every rank (itself too), or (``o_rs``)
     # to the rows' owner only
     rs = o_rs(c)
     g2 = ob(c) and ob_g(S) > 1
     if const_expr(rs and not g2):
-        dst_rs = preg(pick_base(c, task // RS_TASKS), sy_attn, "attn")
+        dst_rs = preg(
+            pick_base(c, task // RS_TASKS),
+            c["sy_attn_zs"] if o_rs_zs(c) else sy_attn,
+            "attn_zs" if o_rs_zs(c) else "attn",
+        )
     n_pairs = (ROWS // 2) * S
     if const_expr(g2):
         # (``ob``, two ranks a part) a token's owner by its parity: a wave pushes one
@@ -935,11 +1042,18 @@ def stage_o(c, task, wts):
             v0 = fx.ptr_load(misc + (tk * ROWS + rr))
             v1 = fx.ptr_load(misc + (tk * ROWS + rr + 1))
             if const_expr(rs):
-                put_bf(
-                    dst_rs,
-                    (rank * MAX_TOKENS + tk) * HIDDEN + task * ROWS + rr,
-                    [v0, v1],
-                )
+                if const_expr(o_rs_zs(c)):
+                    zs_store(
+                        dst_rs.value,
+                        o_zs_word(rank, tk, task * ROWS + rr),
+                        [zs_enc(bf16_pair(v0, v1).bitcast(fx.Int32))],
+                    )
+                else:
+                    put_bf(
+                        dst_rs,
+                        (rank * MAX_TOKENS + tk) * HIDDEN + task * ROWS + rr,
+                        [v0, v1],
+                    )
             else:
                 for p in range_constexpr(W):
                     put_bf(
@@ -947,7 +1061,7 @@ def stage_o(c, task, wts):
                         (rank * MAX_TOKENS + tk) * HIDDEN + task * ROWS + rr,
                         [v0, v1],
                     )
-    gpu.barrier()  # ``misc`` is reused by the CTA's next task
+    lds_barrier()  # ``misc`` is reused by the CTA's next task
 
 
 # ---------------------------------------------------------------- the o tasks, fused (S <= 16)
@@ -970,7 +1084,12 @@ def o_merge_ctas(c, o_flag, QL) -> int:
     ``mbid``), in a merged launch."""
     if o_flag is None or not o_fused(c):
         return 0
-    n = (c["S"] // QL) * LOCAL_KV_HEADS * ((QL * GQA + 15) // 16)
+    n = (
+        (c["S"] // QL)
+        * LOCAL_KV_HEADS
+        * ((QL * GQA + 15) // 16)
+        * c.get("merge_split", 1)
+    )
     h0 = o_help0(c)
     if h0 + 2 * n > BLOCKS - n or (h0 < CHAIN0 and h0 + 2 * n > CHAIN0):
         return 0
@@ -978,9 +1097,12 @@ def o_merge_ctas(c, o_flag, QL) -> int:
 
 
 def o_help0(c) -> int:
-    """The first helper CTA (a merge CTA's two tasks on two helpers): the chain CTAs past
-    the statistics tasks (``ob``: no boundary task there), else the stream CTAs past
-    the router tasks."""
+    """The first helper CTA (a merge CTA's two tasks on two helpers): when
+    ``merge_split >= 4`` (32 merge CTAs -> 64 helpers), place helpers on idle
+    stream CTAs ``0..63`` (disjoint from ROUTE0=64, RED_CTA0=128, XN0_OB=176,
+    AP0=192); otherwise chain CTAs past statistics tasks (``ob``) or ``RED_CTA0``."""
+    if c.get("merge_split", 1) >= 4:
+        return 0
     return AP0 + OB_TASKS if ob(c) else RED_CTA0
 
 
@@ -1037,16 +1159,25 @@ def stage_o_fused(c, tasks, wts, lives):
             )
     for k in range_constexpr(NT_):
         acc_store(red + k * RED_FLOATS, wave, lane, accs[k])
-    gpu.barrier()
-    if tid < ROWS * TILE:
-        r = tid % ROWS
-        tk = tid // ROWS
-        if tk < S:
-            for k in range_constexpr(NT_):
-                fx.ptr_store(
-                    bf16_round(acc_row_sum(red + k * RED_FLOATS, r, tk)), misc + (k * ROWS * S + tk * ROWS + r)
-                )  # fmt: skip
-    gpu.barrier()
+    lds_barrier()
+    n_out = NT_ * S * ROWS
+    for q in range_constexpr(cdiv(n_out, THREADS)):
+        idx = tid + q * THREADS
+        if idx < n_out:
+            k_ = idx // (S * ROWS)
+            rem = idx % (S * ROWS)
+            tk = rem // ROWS
+            r = rem % ROWS
+            k_off = (
+                uniform(k_) * RED_FLOATS
+                if const_expr((S * ROWS) % 64 == 0)
+                else k_ * RED_FLOATS
+            )
+            fx.ptr_store(
+                bf16_round(acc_row_sum(red + k_off, r, tk)),
+                misc + idx,
+            )
+    lds_barrier()
     rs = o_rs(c)
     g2 = ob(c) and ob_g(S) > 1
     n_pairs = (ROWS // 2) * S
@@ -1054,7 +1185,11 @@ def stage_o_fused(c, tasks, wts, lives):
     for k in range_constexpr(NT_):
         task = tasks[k]
         if const_expr(rs and not g2):
-            dst_rs = preg(pick_base(c, task // RS_TASKS), sy_attn, "attn")
+            dst_rs = preg(
+                pick_base(c, task // RS_TASKS),
+                c["sy_attn_zs"] if o_rs_zs(c) else sy_attn,
+                "attn_zs" if o_rs_zs(c) else "attn",
+            )
         if const_expr(g2):
             assert n_pairs == 2 * 64 and ob_g(S) == 2
             q = task * ROWS // (HIDDEN // a_parts(S))
@@ -1071,11 +1206,18 @@ def stage_o_fused(c, tasks, wts, lives):
             v0 = fx.ptr_load(misc + (k * ROWS * S + tk * ROWS + rr))
             v1 = fx.ptr_load(misc + (k * ROWS * S + tk * ROWS + rr + 1))
             if const_expr(rs):
-                put_bf(
-                    dst_rs,
-                    (rank * MAX_TOKENS + tk) * HIDDEN + task * ROWS + rr,
-                    [v0, v1],
-                )
+                if const_expr(o_rs_zs(c)):
+                    zs_store(
+                        dst_rs.value,
+                        o_zs_word(rank, tk, task * ROWS + rr),
+                        [zs_enc(bf16_pair(v0, v1).bitcast(fx.Int32))],
+                    )
+                else:
+                    put_bf(
+                        dst_rs,
+                        (rank * MAX_TOKENS + tk) * HIDDEN + task * ROWS + rr,
+                        [v0, v1],
+                    )
             else:
                 for p in range_constexpr(W):
                     put_bf(
@@ -1083,7 +1225,7 @@ def stage_o_fused(c, tasks, wts, lives):
                         (rank * MAX_TOKENS + tk) * HIDDEN + task * ROWS + rr,
                         [v0, v1],
                     )
-    gpu.barrier()  # ``misc`` is reused by the CTA's next stage
+    lds_barrier()  # ``misc`` is reused by the CTA's next stage
 
 
 @flyc.jit
@@ -1092,9 +1234,7 @@ def run_o_split(c, o_flag, QL):
     bid = c["bid"]
     if const_expr(ob(c)):
         ag_rearm(c)
-    g_pre = og_gate_pre(
-        c
-    )  # the gate words first: the sigmoids need not wait for the weights
+    g_pre = og_gate_pre(c)
     rocdl.sched_barrier(0)
     w_first = o_w_loads(c, bid)
     w_second = o_w_loads(c, bid + BLOCKS)
@@ -1111,9 +1251,7 @@ def run_o_fused(c, o_flag, QL, tasks, wtasks, lives):
     """The og rows and the o tasks ``tasks`` (weights of ``wtasks``) in one fused pass."""
     if const_expr(ob(c)):
         ag_rearm_tasks(c, tasks, lives)
-    g_pre = og_gate_pre(
-        c
-    )  # the gate words first: the sigmoids need not wait for the weights
+    g_pre = og_gate_pre(c)
     rocdl.sched_barrier(0)
     wts = [o_w_loads(c, t) for t in wtasks]
     stage_og_rows(c, o_flag, QL, g_pre, swz=True)
@@ -1184,34 +1322,111 @@ def stage_o_reduce(c, j):
     partials summed in fp32 in rank order from rank 0's, one bf16 rounding (what the
     boundary formed from the one-shot push, bit for bit), pushed to every rank's
     all-gather rows (``attn`` [0][AG_T0 + token]) in a rotated rank order."""
-    S, tid, W, rank = c["S"], c["tid"], c["W"], c["rank"]
-    own, poll, put_bf = c["own_attn"], c["poll"], c["put_bf"]
+    S, tid, lane, wave, W, rank = (
+        c["S"],
+        c["tid"],
+        c["lane"],
+        c["wave"],
+        c["W"],
+        c["rank"],
+    )
+    own, poll, put_bf, red = c["own_attn"], c["poll"], c["put_bf"], c["red"]
     NQ = ROWS // (2 * RED_PW)  # threads a token: 4
-    i = tid - RED_T0
-    if (tid >= RED_T0) & (tid < RED_T0 + NQ * S):
-        tk = i // NQ
-        col = (rank * RS_TASKS + j) * ROWS + (i % NQ) * (2 * RED_PW)
-        ws = poll(
-            [
-                (own, ((src * MAX_TOKENS + tk) * HIDDEN + col) // 2, RED_PW)
-                for src in range(W)
-            ],
-            batch=W,
-        )
+    if const_expr(W == WAVES and NQ * S <= 64 and RED_T0 == 4 * 64):
+        # 4 clean waves (4..7, zero prior o pushes) each poll 2 source ranks via
+        # poll_masked into LDS ``red``, then all 8 waves reduce in strict rank order
+        # 0..7 and push 1 rotated peer (rank + 1 + wave) % W in parallel (wave 7 local).
+        if (wave >= 4) & (lane < NQ * S):
+            tk = lane // NQ
+            col = (rank * RS_TASKS + j) * ROWS + (lane % NQ) * (2 * RED_PW)
+            src0 = (wave - 4) * 2
+            if const_expr(o_rs_zs(c)):
+                ws2 = poll_zs(
+                    c["own_attn_zs"].value,
+                    [o_zs_word(src0, tk, col), o_zs_word(src0 + 1, tk, col)],
+                    RED_PW,
+                )
+            else:
+                ws2 = c["poll_masked"](
+                    [
+                        (own, ((src0 * MAX_TOKENS + tk) * HIDDEN + col) // 2, RED_PW),
+                        (
+                            own,
+                            (((src0 + 1) * MAX_TOKENS + tk) * HIDDEN + col) // 2,
+                            RED_PW,
+                        ),
+                    ]
+                )
+            for s_k in range_constexpr(2):
+                for q_k in range_constexpr(RED_PW):
+                    fx.ptr_store(
+                        ws2[s_k][q_k].bitcast(fx.Float32),
+                        red + (((src0 + s_k) * 64 + lane) * RED_PW + q_k),
+                    )
+        lds_barrier()
         stamp(c, 14, RED_T0)  # the ranks' partials of the reduce arrived
-        sums = rs_partial_sums(c, ws, RED_PW, RED_PW)  # (bf16 values: pushed as bf16)
-        for k in range_constexpr(W):
-            dst = preg(pick_base(c, (rank + 1 + k) % W), c["sy_attn"], "attn")
+        if lane < NQ * S:
+            tk = lane // NQ
+            col = (rank * RS_TASKS + j) * ROWS + (lane % NQ) * (2 * RED_PW)
+            ws_all = [
+                [
+                    fx.ptr_load(red + ((src * 64 + lane) * RED_PW + q_k)).bitcast(
+                        fx.Int32
+                    )
+                    for q_k in range(RED_PW)
+                ]
+                for src in range(W)
+            ]
+            sums = rs_partial_sums(
+                c, ws_all, RED_PW, RED_PW
+            )  # (bf16 values: pushed as bf16)
+            dst = preg(pick_base(c, (rank + 1 + wave) % W), c["sy_attn"], "attn")
             if const_expr(ob(c)):
                 ag_put(c, dst, tk, col, sums)
             else:
                 put_bf(dst, (AG_T0 + tk) * HIDDEN + col, sums)
-        stamp(c, 15, RED_T0)  # the sums pushed
+        stamp(c, 15, (WAVES - 1) * 64)  # the sums pushed
+    else:
+        i = tid - RED_T0
+        if (tid >= RED_T0) & (tid < RED_T0 + NQ * S):
+            tk = i // NQ
+            col = (rank * RS_TASKS + j) * ROWS + (i % NQ) * (2 * RED_PW)
+            if const_expr(o_rs_zs(c)):
+                ws = poll_zs(
+                    c["own_attn_zs"].value,
+                    [o_zs_word(src, tk, col) for src in range(W)],
+                    RED_PW,
+                )
+            else:
+                ws = poll(
+                    [
+                        (own, ((src * MAX_TOKENS + tk) * HIDDEN + col) // 2, RED_PW)
+                        for src in range(W)
+                    ],
+                    batch=W,
+                )
+            stamp(c, 14, RED_T0)  # the ranks' partials of the reduce arrived
+            sums = rs_partial_sums(
+                c, ws, RED_PW, RED_PW
+            )  # (bf16 values: pushed as bf16)
+            for k in range_constexpr(W):
+                dst = preg(pick_base(c, (rank + 1 + k) % W), c["sy_attn"], "attn")
+                if const_expr(ob(c)):
+                    ag_put(c, dst, tk, col, sums)
+                else:
+                    put_bf(dst, (AG_T0 + tk) * HIDDEN + col, sums)
+            stamp(c, 15, RED_T0)  # the sums pushed
 
 
 def ob_poll(c, t, col, NC):
     """The 8 ranks' o partial pairs of token ``t``'s columns ``col`` .. + NC (pushed here
     by ``stage_o``: this rank owns the token's part), re-polling only the late ones."""
+    if const_expr(o_rs_zs(c)):
+        return poll_zs(
+            c["own_attn_zs"].value,
+            [o_zs_word(src, t, col) for src in range(c["W"])],
+            NC // 2,
+        )
     return c["poll_masked"](
         [(c["own_attn"], ((src * MAX_TOKENS + t) * HIDDEN + col) // 2, NC // 2) for src in range(c["W"])],
     )  # fmt: skip
@@ -1270,7 +1485,7 @@ def stage_ob_stats(c, j):
     # the operands first: issued after the poll, each would be a round trip
     al = ld_f32(a["alpha"], col, NC)
     be = ld_f32(a["beta"], col, NC)
-    st = ld_f32(a["res"], t * HIDDEN + col, NC)
+    st = ld_f32(a["res"], t * HIDDEN + col, NC, CM_DEV)
     rocdl.sched_barrier(0)
     ws = ob_poll(c, t, col, NC)
     stamp(c, 8)  # the part's partials arrived (thread 0's)
@@ -1282,12 +1497,24 @@ def stage_ob_stats(c, j):
         B_ = B_ + al[k] * be[k] * st[k] * v[k]
         C_ = C_ + (be[k] * v[k]) * (be[k] * v[k])
     ssp, A_, B_, C_ = block_sum4(c, ssp, A_, B_, C_)  # one barrier for the four
-    if tid < 4:
-        val = (tid == 0).select(ssp, (tid == 1).select(A_, (tid == 2).select(B_, C_)))
-        for k in range_constexpr(W):
-            dst = preg(pick_base(c, (rank + 1 + k) % W), c["sy_attn"], "attn")
-            c["put"](dst, XST0 + (t * A_PARTS_MAX + q) * 4 + tid, val)
-    stamp(c, 9)  # the statistics pushed
+    if const_expr(W == WAVES):
+        lane, wave = c["lane"], c["wave"]
+        if lane < 4:
+            val = (lane == 0).select(
+                ssp, (lane == 1).select(A_, (lane == 2).select(B_, C_))
+            )
+            dst = preg(pick_base(c, (rank + 1 + wave) % W), c["sy_attn"], "attn")
+            c["put"](dst, XST0 + (t * A_PARTS_MAX + q) * 4 + lane, val)
+        stamp(c, 9, (WAVES - 1) * 64)  # the statistics pushed
+    else:
+        if tid < 4:
+            val = (tid == 0).select(
+                ssp, (tid == 1).select(A_, (tid == 2).select(B_, C_))
+            )
+            for k in range_constexpr(W):
+                dst = preg(pick_base(c, (rank + 1 + k) % W), c["sy_attn"], "attn")
+                c["put"](dst, XST0 + (t * A_PARTS_MAX + q) * 4 + tid, val)
+        stamp(c, 9)  # the statistics pushed
 
 
 def b1_loads(c, part):
@@ -1299,7 +1526,7 @@ def b1_loads(c, part):
     prw = ld_bf(a["pre_w"], col, 2)
     al = ld_f32(a["alpha"], col, 2)
     be = ld_f32(a["beta"], col, 2)
-    sts = [ld_f32(a["res"], t * HIDDEN + col, 2) for t in range(S)]
+    sts = [ld_f32(a["res"], t * HIDDEN + col, 2, CM_DEV) for t in range(S)]
     return prw, al, be, sts
 
 
@@ -1320,7 +1547,7 @@ def b1_store(c, ops):
         fx.Vector.from_elements([prw[0] * be[0], prw[1] * be[1]], fx.Float32),
         c["red"] + (OB_PB * RED_FLOATS + 2 * tid),
     )
-    gpu.barrier()
+    lds_barrier()
     if tid == 0:
         c["put"](c["ss"], c["bid"], fx.Int32(1))  # (its loads are in: no release)
 
@@ -1336,7 +1563,7 @@ def x_rstd_ob(c, sw, mid=None):
     if tid < 2 * NP:
         fx.ptr_store(sw[0].bitcast(fx.Float32), misc + (SUMS0 + 2 * tid))
         fx.ptr_store(sw[1].bitcast(fx.Float32), misc + (SUMS0 + 2 * tid + 1))
-    gpu.barrier()
+    lds_barrier()
     acquire_loads()
     first = mid() if const_expr(mid is not None) else None
     if tid < S:
@@ -1358,11 +1585,11 @@ def x_rstd_ob(c, sw, mid=None):
         fx.ptr_store(
             hw_rsq(tot2 / float(HIDDEN) + RMS_EPS), misc + (SCAL0 + 2 * tid + 1)
         )
-    gpu.barrier()
+    lds_barrier()
     return first
 
 
-def x_poll_ob(c, v_offs, gap=1, pre=None):
+def x_poll_ob(c, v_offs, gap=1, pre=None, live_v=None):
     """(``ob``) on threads 0 .. 2 S A_PARTS, ``wait_x``'s two statistics words (a tagged
     spec) first, then ``x_rstd_ob``, then this lane's all-gathered sum words (``v_offs``:
     4 sentinel words each), re-polling only what is still pending. Returns the sum words.
@@ -1421,6 +1648,8 @@ def x_poll_ob(c, v_offs, gap=1, pre=None):
         d = v[4 * e] != fx.Int32(SENT)
         for q in range_constexpr(1, 4):
             d = d & (v[4 * e + q] != fx.Int32(SENT))
+        if const_expr(live_v is not None):
+            d = (~live_v) | d
         return d
 
     def load(prev):
@@ -1429,6 +1658,8 @@ def x_poll_ob(c, v_offs, gap=1, pre=None):
         ws, ds = [], []
         for e in range_constexpr(N):
             off = fx.Int32(v_offs[e])
+            if const_expr(live_v is not None):
+                off = live_v.select(off, OOB)
             if const_expr(prev is not None):
                 d = v_done(prev, e)
                 off = d.select(OOB, off)
@@ -1453,6 +1684,8 @@ def x_poll_ob(c, v_offs, gap=1, pre=None):
         bad = v[0] == fx.Int32(SENT)
         for e in range_constexpr(1, NV):
             bad = bad | (v[e] == fx.Int32(SENT))
+        if const_expr(live_v is not None):
+            bad = live_v & bad
         return bad
 
     # the sum words' first loads go out once every thread's statistics are in (past the
@@ -1472,11 +1705,12 @@ def x_loads_ob(c, part, t0, pre=None):
     l16, g4 = lane % 16, lane // 16
     assert t0 == 0 and S <= TILE
     tl = fx.min(t0 + l16, S - 1)
+    live_v = (t0 + l16) < S if const_expr(S < TILE) else None
     xs, pbr = c["xs"], c["red"] + OB_PB * RED_FLOATS
     V4F = fx.Vector.make_type(4, fx.Float32)
     cls = [(wave * P_STEPS + kc) * K_STEP + 8 * g4 for kc in range(P_STEPS)]
     v_offs = [ag_word(tl, part * K_PER_WAVE + cl) for cl in cls]
-    got4, pre_out = x_poll_ob(c, v_offs, pre=pre)
+    got4, pre_out = x_poll_ob(c, v_offs, pre=pre, live_v=live_v)
     rstd = fx.ptr_load(misc + (SCAL0 + 2 * tl))
     rstd2 = fx.ptr_load(misc + (SCAL0 + 2 * tl + 1))
     got = [
@@ -1563,7 +1797,7 @@ def stage_a_part(c, t, part):
     prw = ld_bf(a["pre_w"], e0, NC)
     al = ld_f32(a["alpha"], e0, NC)
     be = ld_f32(a["beta"], e0, NC)
-    st = ld_f32(a["res"], t * HIDDEN + e0, NC)
+    st = ld_f32(a["res"], t * HIDDEN + e0, NC, CM_DEV)
     rocdl.sched_barrier(0)
     # the all-reduce: this thread's PAIRS pairs from every rank in one poll round (two
     # adjacent pairs a spec), each pair summed in rank order, one bf16 rounding
@@ -1595,7 +1829,7 @@ def stage_a_part(c, t, part):
         C_ = C_ + (be[k] * v[k]) * (be[k] * v[k])
     ssp, A_, B_, C_ = block_sum4(c, ssp, A_, B_, C_)  # one barrier for the four
     release_stores()  # this wave's halves out ...
-    gpu.barrier()  # ... every wave's, before the sums that flag them
+    lds_barrier()  # ... every wave's, before the sums that flag them
     if tid < 4:
         put(
             ss_mb,
@@ -1648,7 +1882,7 @@ def stage_a_part_res(c, t, part):
         # every CTA's ``b1_loads`` have read it (a flag a CTA, one round)
         al = ld_f32(a["alpha"], e0, NC)
         be = ld_f32(a["beta"], e0, NC)
-        st = ld_f32(a["res"], t * HIDDEN + e0, NC)
+        st = ld_f32(a["res"], t * HIDDEN + e0, NC, CM_DEV)
         ws = poll_sent_vec(c["own_attn"].value, [ag_word(t, e0)], PAIRS, CM_SYS)[0]
         v = []
         for k in range_constexpr(PAIRS):
@@ -1657,7 +1891,7 @@ def stage_a_part_res(c, t, part):
         rstd = fx.ptr_load(c["misc"] + (SCAL0 + 2 * t))
         if tid < BLOCKS:
             poll([(c["ss"], tid, 1)])
-        gpu.barrier()
+        lds_barrier()
     elif const_expr(keep_sums(S)):
         # the o sums and operands ``stage_a_part`` kept, and the token's post-norm rstd
         # that ``wait_x`` formed from the same parts' sums in the same order (``misc``)
@@ -1669,7 +1903,7 @@ def stage_a_part_res(c, t, part):
     else:
         al = ld_f32(a["alpha"], e0, NC)
         be = ld_f32(a["beta"], e0, NC)
-        st = ld_f32(a["res"], t * HIDDEN + e0, NC)
+        st = ld_f32(a["res"], t * HIDDEN + e0, NC, CM_DEV)
         v = o_sum(c, t, e0, PAIRS)
         rstd = a_part_rstd(c, t, v)
     n = [bf16_round(v[k] * rstd) for k in range(NC)]
@@ -1679,7 +1913,7 @@ def stage_a_part_res(c, t, part):
         c1w = [bf16_pair(npw1[2 * k] * al2[2 * k] * new[2 * k], npw1[2 * k + 1] * al2[2 * k + 1] * new[2 * k + 1]).bitcast(fx.Int32) for k in range(PAIRS)]  # fmt: skip
         st_words(c["c1"], (t * HIDDEN + e0) // 2, c1w, CM_DEV)
     release_stores()
-    gpu.barrier()
+    lds_barrier()
     if tid == 0:
         put(
             resflag, t * A_PARTS + part, fx.Int32(1)
@@ -1744,13 +1978,20 @@ def w_transpose(c, ws):
     return out
 
 
-def w_transpose_all(c, pool_w, router_w):
+@flyc.jit
+def w_transpose_all(c, pool_w, router_w, is_router=None):
     """``w_transpose`` of every row tile's loads (``wcontig``): (pool_w, router_w)."""
     pw = [w_transpose(c, ws) for ws in pool_w]
-    rw = None
-    if router_w is not None:
-        rw = (w_transpose(c, router_w[0]), w_transpose(c, router_w[1]))
-    return pw, rw
+    if const_expr(router_w is not None):
+        if const_expr(is_router is not None):
+            r0 = [fx.Vector.filled(4, 0, fx.Int32) for _ in range(4)]
+            r1 = [fx.Vector.filled(4, 0, fx.Int32) for _ in range(4)]
+            if is_router:
+                r0 = w_transpose(c, router_w[0])
+                r1 = w_transpose(c, router_w[1])
+            return pw, (r0, r1)
+        return pw, (w_transpose(c, router_w[0]), w_transpose(c, router_w[1]))
+    return pw, None
 
 
 def pool_w_loads(c, rt0, part, nsub):
@@ -1941,7 +2182,10 @@ def stage_passes(c, rt0, part, pool_w, router_w, r_tile, is_router, nsub):
             # the weights' transposes while the x words are in flight (one token tile)
             assert token_tiles(S) == 1
             xb, (pool_w, router_w) = x_loads_ob(
-                c, part, t0, pre=lambda: w_transpose_all(c, pool_w, router_w)
+                c,
+                part,
+                t0,
+                pre=lambda: w_transpose_all(c, pool_w, router_w, is_router),
             )
         else:
             xb = x_loads_ob(c, part, t0) if ob(c) else x_loads(c, part, t0)
@@ -1956,24 +2200,29 @@ def stage_passes(c, rt0, part, pool_w, router_w, r_tile, is_router, nsub):
             tiles.append(acc)
         if const_expr(router_w is not None):
             racc = fx.Vector.filled(4, 0.0, fx.Float32)
-            for kc in range_constexpr(P_STEPS):
-                racc = mfma_bf16(
-                    router_w[0][kc].bitcast(fx.BFloat16),
-                    xb[kc].bitcast(fx.BFloat16),
-                    racc,
-                )
-                racc = mfma_bf16(
-                    router_w[1][kc].bitcast(fx.BFloat16),
-                    xb[kc].bitcast(fx.BFloat16),
-                    racc,
-                )
+            if is_router:
+                for kc in range_constexpr(P_STEPS):
+                    racc = mfma_bf16(
+                        router_w[0][kc].bitcast(fx.BFloat16),
+                        xb[kc].bitcast(fx.BFloat16),
+                        racc,
+                    )
+                    racc = mfma_bf16(
+                        router_w[1][kc].bitcast(fx.BFloat16),
+                        xb[kc].bitcast(fx.BFloat16),
+                        racc,
+                    )
             tiles.append(racc)
         # the row sums over the waves (wave order), RS row tiles a round
         for r0 in range_constexpr(0, NT_, RS):
             n = min(RS, NT_ - r0)
             for j in range_constexpr(n):
-                acc_store(red + j * RED_FLOATS, wave, lane, tiles[r0 + j])
-            gpu.barrier()
+                if const_expr(r0 + j >= nsub):
+                    if is_router:
+                        acc_store(red + j * RED_FLOATS, wave, lane, tiles[r0 + j])
+                else:
+                    acc_store(red + j * RED_FLOATS, wave, lane, tiles[r0 + j])
+            lds_barrier()
             # (sharded) the router tile's logits first: the stores and the loads after
             # them complete in issue order, so the pooled rows' stores go after
             order = list(range(n))
@@ -2026,49 +2275,115 @@ def stage_passes(c, rt0, part, pool_w, router_w, r_tile, is_router, nsub):
                                 + r,
                                 acc_row_sum(rb, r, tk),
                             )
-            gpu.barrier()  # ``red`` is reused by the next round
+            lds_barrier()  # ``red`` is reused by the next round
 
 
 PR_WAVE = WAVES - 2  # the pool reduce's wave (the route takes the last)
 
 
 @flyc.jit
-def stage_pool_reduce(c, rt, part):
+def stage_pool_reduce(c, rt, part, push_waves: int = WAVES):
     """The sharded pooler's K parts summed on this GPU (a row tile's eight part CTAs
     share its tokens: tokens ``part + 8 k``): a thread a (token, row pair) polls the
     parts' bf16 partials (``pool``), sums them in part order in fp32 from 0 -- the
     sum ``stage_xn`` formed from the eight partials, bit for bit -- and pushes the two
-    fp32 sums to every rank's ``poolx`` [token][row] (a pair a row: a quarter of the
-    eight parts' bytes on the links, which bound the push)."""
-    S, tid, poll, pool = c["S"], c["tid"], c["poll"], c["pool"]
+    fp32 sums to every rank's ``poolx`` [token][row]. When ``push_waves == 4`` (on
+    ``stage_xn`` / ``stage_route`` CTAs), waves 0..3 push 2 rotated peers each while
+    waves 4..7 stay completely free of in-flight remote XGMI stores."""
+    S, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
+    poll, pool, red = c["poll"], c["pool"], c["red"]
     put_words = c["put_words"]
+    W = c["W"]
     NK = -(-S // P_PARTS)  # tokens a share
-    # on wave PR_WAVE: the passes' stores went out on waves 0 .. 3 (a poll returns in
-    # order behind its own wave's stores)
-    i = tid - PR_WAVE * 64
     assert NK * (ROWS // 2) <= 64
-    if (i >= 0) & (i < NK * (ROWS // 2)):
-        k = i // (ROWS // 2)
-        rp = (i % (ROWS // 2)) * 2
-        t = part + P_PARTS * k
-        if t < S:
-            prow = rt * ROWS + rp
-            got = poll(
-                [
-                    (pool, ((p * MAX_TOKENS + t) * MOE_HIDDEN + prow) // 2, 1)
-                    for p in range(P_PARTS)
-                ],
-                batch=P_PARTS,
-            )
-            v0, v1 = fx.Float32(0.0), fx.Float32(0.0)
-            for p in range_constexpr(P_PARTS):
-                lo, hi = bf2_f32(got[p][0])
-                v0 = v0 + lo
-                v1 = v1 + hi
-            grow = c["rank"] * (MOE_HIDDEN // c["W"]) + prow
-            words = [v0.bitcast(fx.Int32), v1.bitcast(fx.Int32)]
-            for dst in rot_poolx(c):
-                put_words(dst, t * MOE_HIDDEN + grow, words)
+    if const_expr(W == WAVES and P_PARTS == WAVES):
+        # All-waves pred_push_all: wave p polls ONLY K-part p (1 spec vs 8 specs, 8x fewer
+        # device-scope L2 polls/lane) into LDS ``red[0..511]``, then pushes rotated peers.
+        if lane < NK * (ROWS // 2):
+            k_p = lane // (ROWS // 2)
+            rp_p = (lane % (ROWS // 2)) * 2
+            t_p = part + P_PARTS * k_p
+            if t_p < S:
+                prow_p = rt * ROWS + rp_p
+                got_p = poll(
+                    [(pool, ((wave * MAX_TOKENS + t_p) * MOE_HIDDEN + prow_p) // 2, 1)],
+                    batch=1,
+                )
+                fx.ptr_store(got_p[0][0].bitcast(fx.Float32), red + (wave * 64 + lane))
+        lds_barrier()
+        bases = c["bases"]
+        if const_expr(push_waves == 4):
+            if (wave < 4) & (lane < NK * (ROWS // 2)):
+                k_q = lane // (ROWS // 2)
+                rp_q = (lane % (ROWS // 2)) * 2
+                t_q = part + P_PARTS * k_q
+                if t_q < S:
+                    prow_q = rt * ROWS + rp_q
+                    v0, v1 = fx.Float32(0.0), fx.Float32(0.0)
+                    for p_s in range_constexpr(P_PARTS):
+                        w_s = fx.ptr_load(red + (p_s * 64 + lane)).bitcast(fx.Int32)
+                        lo_s, hi_s = bf2_f32(w_s)
+                        v0 = v0 + lo_s
+                        v1 = v1 + hi_s
+                    grow_q = c["rank"] * (MOE_HIDDEN // W) + prow_q
+                    enc2 = [zs_enc(v0.bitcast(fx.Int32)), zs_enc(v1.bitcast(fx.Int32))]
+                    for sub_p in range_constexpr(2):
+                        pe_p = (c["rank"] + 1 + wave + 4 * sub_p) % W
+                        b_p = bases[W - 1]
+                        for p_i in range_constexpr(W - 2, -1, -1):
+                            b_p = (pe_p == p_i).select(bases[p_i], b_p)
+                        dst_p = preg(b_p, c["sy_poolx"], "poolx")
+                        zs_store(dst_p.value, t_q * MOE_HIDDEN + grow_q, enc2)
+        else:
+            pe_p = (c["rank"] + 1 + wave) % W
+            b_p = bases[W - 1]
+            for p_i in range_constexpr(W - 2, -1, -1):
+                b_p = (pe_p == p_i).select(bases[p_i], b_p)
+            dst_p = preg(b_p, c["sy_poolx"], "poolx")
+            if lane < NK * (ROWS // 2):
+                k_q = lane // (ROWS // 2)
+                rp_q = (lane % (ROWS // 2)) * 2
+                t_q = part + P_PARTS * k_q
+                if t_q < S:
+                    prow_q = rt * ROWS + rp_q
+                    v0, v1 = fx.Float32(0.0), fx.Float32(0.0)
+                    for p_s in range_constexpr(P_PARTS):
+                        w_s = fx.ptr_load(red + (p_s * 64 + lane)).bitcast(fx.Int32)
+                        lo_s, hi_s = bf2_f32(w_s)
+                        v0 = v0 + lo_s
+                        v1 = v1 + hi_s
+                    grow_q = c["rank"] * (MOE_HIDDEN // W) + prow_q
+                    zs_store(
+                        dst_p.value,
+                        t_q * MOE_HIDDEN + grow_q,
+                        [zs_enc(v0.bitcast(fx.Int32)), zs_enc(v1.bitcast(fx.Int32))],
+                    )
+    else:
+        # on wave PR_WAVE: the passes' stores went out on waves 0 .. 3 (a poll returns in
+        # order behind its own wave's stores)
+        i = tid - PR_WAVE * 64
+        if (i >= 0) & (i < NK * (ROWS // 2)):
+            k = i // (ROWS // 2)
+            rp = (i % (ROWS // 2)) * 2
+            t = part + P_PARTS * k
+            if t < S:
+                prow = rt * ROWS + rp
+                got = poll(
+                    [
+                        (pool, ((p * MAX_TOKENS + t) * MOE_HIDDEN + prow) // 2, 1)
+                        for p in range(P_PARTS)
+                    ],
+                    batch=P_PARTS,
+                )
+                v0, v1 = fx.Float32(0.0), fx.Float32(0.0)
+                for p in range_constexpr(P_PARTS):
+                    lo, hi = bf2_f32(got[p][0])
+                    v0 = v0 + lo
+                    v1 = v1 + hi
+                grow = c["rank"] * (MOE_HIDDEN // W) + prow
+                words = [v0.bitcast(fx.Int32), v1.bitcast(fx.Int32)]
+                for dst in rot_poolx(c):
+                    put_words(dst, t * MOE_HIDDEN + grow, words)
 
 
 def rot_poolx(c):
@@ -2100,124 +2415,315 @@ def wait_x(c):
     NP = S * A_PARTS
     assert 2 * NP <= THREADS and SUMS0 + 4 * NP <= ROWS * MAX_TOKENS
     rocdl.sched_barrier(0)
-    if tid < 2 * NP:
-        tq = tid // 2
-        got = poll(
-            [
-                (
-                    ss_mb,
-                    ((tq // A_PARTS) * A_PARTS_MAX + tq % A_PARTS) * 4 + 2 * (tid % 2),
-                    2,
-                )
-            ]
-        )
-        fx.ptr_store(got[0][0].bitcast(fx.Float32), misc + (SUMS0 + 2 * tid))
-        fx.ptr_store(got[0][1].bitcast(fx.Float32), misc + (SUMS0 + 2 * tid + 1))
-    gpu.barrier()
-    acquire_loads()
-    if tid < S:
-        tot, At, Bt, Ct = (
-            fx.Float32(0.0),
-            fx.Float32(0.0),
-            fx.Float32(0.0),
-            fx.Float32(0.0),
-        )
-        for q in range_constexpr(A_PARTS):
-            b = misc + (SUMS0 + (tid * A_PARTS + q) * 4)
-            tot = tot + fx.ptr_load(b)
-            At = At + fx.ptr_load(b + 1)
-            Bt = Bt + fx.ptr_load(b + 2)
-            Ct = Ct + fx.ptr_load(b + 3)
-        rstd = hw_rsq(tot / float(HIDDEN) + POST_EPS)
-        tot2 = At + fx.Float32(2.0) * rstd * Bt + rstd * rstd * Ct
-        fx.ptr_store(rstd, misc + (SCAL0 + 2 * tid))
-        fx.ptr_store(
-            hw_rsq(tot2 / float(HIDDEN) + RMS_EPS), misc + (SCAL0 + 2 * tid + 1)
-        )
-    gpu.barrier()
+    if const_expr(NP <= 64):
+        # Single-wave fast path (e.g. S <= 8): wave 0 polls all 4 norm-sum words per
+        # (token, part) as two 2-pair specs, writes misc, and immediately reduces
+        # (rstd, rstd2) within the same wave without an intermediate workgroup barrier.
+        if tid < NP:
+            base = ((tid // A_PARTS) * A_PARTS_MAX + tid % A_PARTS) * 4
+            got = poll([(ss_mb, base, 2), (ss_mb, base + 2, 2)], batch=2)
+            fx.ptr_store(got[0][0].bitcast(fx.Float32), misc + (SUMS0 + 4 * tid))
+            fx.ptr_store(got[0][1].bitcast(fx.Float32), misc + (SUMS0 + 4 * tid + 1))
+            fx.ptr_store(got[1][0].bitcast(fx.Float32), misc + (SUMS0 + 4 * tid + 2))
+            fx.ptr_store(got[1][1].bitcast(fx.Float32), misc + (SUMS0 + 4 * tid + 3))
+        if tid < S:
+            tot, At, Bt, Ct = (
+                fx.Float32(0.0),
+                fx.Float32(0.0),
+                fx.Float32(0.0),
+                fx.Float32(0.0),
+            )
+            for q in range_constexpr(A_PARTS):
+                b = misc + (SUMS0 + (tid * A_PARTS + q) * 4)
+                tot = tot + fx.ptr_load(b)
+                At = At + fx.ptr_load(b + 1)
+                Bt = Bt + fx.ptr_load(b + 2)
+                Ct = Ct + fx.ptr_load(b + 3)
+            rstd = hw_rsq(tot / float(HIDDEN) + POST_EPS)
+            tot2 = At + fx.Float32(2.0) * rstd * Bt + rstd * rstd * Ct
+            fx.ptr_store(rstd, misc + (SCAL0 + 2 * tid))
+            fx.ptr_store(
+                hw_rsq(tot2 / float(HIDDEN) + RMS_EPS), misc + (SCAL0 + 2 * tid + 1)
+            )
+        lds_barrier()
+        acquire_loads()
+    else:
+        if tid < 2 * NP:
+            tq = tid // 2
+            got = poll(
+                [
+                    (
+                        ss_mb,
+                        ((tq // A_PARTS) * A_PARTS_MAX + tq % A_PARTS) * 4
+                        + 2 * (tid % 2),
+                        2,
+                    )
+                ]
+            )
+            fx.ptr_store(got[0][0].bitcast(fx.Float32), misc + (SUMS0 + 2 * tid))
+            fx.ptr_store(got[0][1].bitcast(fx.Float32), misc + (SUMS0 + 2 * tid + 1))
+        lds_barrier()
+        acquire_loads()
+        if tid < S:
+            tot, At, Bt, Ct = (
+                fx.Float32(0.0),
+                fx.Float32(0.0),
+                fx.Float32(0.0),
+                fx.Float32(0.0),
+            )
+            for q in range_constexpr(A_PARTS):
+                b = misc + (SUMS0 + (tid * A_PARTS + q) * 4)
+                tot = tot + fx.ptr_load(b)
+                At = At + fx.ptr_load(b + 1)
+                Bt = Bt + fx.ptr_load(b + 2)
+                Ct = Ct + fx.ptr_load(b + 3)
+            rstd = hw_rsq(tot / float(HIDDEN) + POST_EPS)
+            tot2 = At + fx.Float32(2.0) * rstd * Bt + rstd * rstd * Ct
+            fx.ptr_store(rstd, misc + (SCAL0 + 2 * tid))
+            fx.ptr_store(
+                hw_rsq(tot2 / float(HIDDEN) + RMS_EPS), misc + (SCAL0 + 2 * tid + 1)
+            )
+        lds_barrier()
 
 
 # ---------------------------------------------------------------- route and xn tasks
 @flyc.jit
-def stage_route(c, t, route_flag=None):
+def stage_route_poll(c, t, clean_half: bool = False):
+    """Poll token ``t``'s partial logits into ``red[512..]``. When ``clean_half=True``,
+    only waves 4..7 (zero in-flight XGMI stores after ``stage_pool_reduce(..., push_waves=4)``)
+    poll 2 K-parts each concurrently with waves 0..3 pushing ``poolx``, followed by a barrier."""
+    lane, wave, red = c["lane"], c["wave"], c["red"]
+    poll, logits = c["poll"], c["logits"]
+    assert 512 + R_PARTS * EXPERTS <= red_sets(c["S"]) * RED_FLOATS
+    if const_expr(clean_half):
+        if wave >= 4:
+            p0 = wave - 4
+            p1 = wave
+            got_w = poll(
+                [
+                    (logits, (p0 * MAX_TOKENS + t) * EXPERTS + lane + 64 * h_s, 1)
+                    for h_s in range(4)
+                ]
+                + [
+                    (logits, (p1 * MAX_TOKENS + t) * EXPERTS + lane + 64 * h_s, 1)
+                    for h_s in range(4)
+                ],
+                batch=8,
+            )
+            for h_s in range_constexpr(4):
+                fx.ptr_store(
+                    got_w[h_s][0].bitcast(fx.Float32),
+                    red + (512 + p0 * EXPERTS + lane + 64 * h_s),
+                )
+                fx.ptr_store(
+                    got_w[4 + h_s][0].bitcast(fx.Float32),
+                    red + (512 + p1 * EXPERTS + lane + 64 * h_s),
+                )
+        lds_barrier()
+    else:
+        got_w = poll(
+            [
+                (logits, (wave * MAX_TOKENS + t) * EXPERTS + lane + 64 * h_s, 1)
+                for h_s in range(4)
+            ],
+            batch=4,
+        )
+        for h_s in range_constexpr(4):
+            fx.ptr_store(
+                got_w[h_s][0].bitcast(fx.Float32),
+                red + (512 + wave * EXPERTS + lane + 64 * h_s),
+            )
+
+
+@flyc.jit
+def stage_route(c, t, route_flag=None, pre_polled=False):
     """route task: token ``t``'s top-8 on wave 0 (lane l holds experts l, l + 64,
     ..): the parts' partial logits summed in part order, sigmoid(logit x
     ROUTER_MULT), + bias, a pick an integer max over ``route_key`` (a tie to the
     lower expert), the picks' sigmoids / (sum + ROUTE_EPS) x ROUTE_SCALE."""
-    tid, lane, wave, sig = c["tid"], c["lane"], c["wave"], c["sig"]
+    tid, lane, wave, sig, red = c["tid"], c["lane"], c["wave"], c["sig"], c["red"]
     put, poll, logits = c["put"], c["poll"], c["logits"]
     a = c["args"]
     pre = c["pshard"]  # (the replicated pooler's route keeps its order)
-    # (sharded) the route on the last wave: wave 0 pushed the CTA's pool-reduce share to
-    # every rank just before, and a poll returns in order behind its own wave's stores
-    # (the remote acks); the flag goes out from this wave alone, after its own stores
-    # drained (no barrier: the other waves' pushes are nothing the flag publishes)
     RW = WAVES - 1 if pre else 0
-    if wave == RW:
-        if const_expr(pre):
-            # the bias first: issued after the poll, its round trip followed the logits'
-            bias = [
+    if const_expr(pre and R_PARTS == WAVES and pre_polled):
+        # Logits were already polled into red[512..] before stage_pool_reduce's
+        # lds_barrier() and remote XGMI pushes; wave RW reduces directly with zero polls.
+        if wave == RW:
+            bias_sw = [
                 fx.Float32(
                     bo.buffer_load(
-                        rsrc(a["bias"]), lane + 64 * h, vec_width=1, dtype=T.f32
+                        rsrc(a["bias"]), lane + 64 * h_s, vec_width=1, dtype=T.f32
                     )
                 )
-                for h in range(4)
+                for h_s in range(4)
             ]
-        got = poll(
-            [
-                (logits, (p * MAX_TOKENS + t) * EXPERTS + lane + 64 * h, 1)
-                for p in range(R_PARTS)
-                for h in range(4)
-            ],
-            batch=4 * R_PARTS,  # one round trip for the parts' logits
-        )
-        stamp(c, 10, RW * 64)  # the parts' logits arrived (route CTAs)
-        keys = []
-        for h in range_constexpr(4):
-            e = lane + 64 * h
-            logit = got[h][0].bitcast(fx.Float32)
-            for p in range_constexpr(1, R_PARTS):
-                logit = logit + got[p * 4 + h][0].bitcast(fx.Float32)
-            sc = sigmoid(logit * fx.Float32(ROUTER_MULT))
-            fx.ptr_store(sc, sig + e)
-            if const_expr(pre):
-                b = bias[h]
-            else:
-                b = fx.Float32(
-                    bo.buffer_load(rsrc(a["bias"]), e, vec_width=1, dtype=T.f32)
+            stamp(c, 10, RW * 64)  # the parts' logits arrived (route CTAs)
+            keys_sw = []
+            for h_s in range_constexpr(4):
+                e_s = lane + 64 * h_s
+                logit_s = fx.ptr_load(red + (512 + e_s))
+                for p_s in range_constexpr(1, R_PARTS):
+                    logit_s = logit_s + fx.ptr_load(red + (512 + p_s * EXPERTS + e_s))
+                sc_s = sigmoid(logit_s * fx.Float32(ROUTER_MULT))
+                fx.ptr_store(sc_s, sig + e_s)
+                keys_sw.append(route_key(sc_s + bias_sw[h_s], e_s))
+            top_sw = top8_extract(keys_sw)
+            pid_sw = fx.Int32(0)
+            packed_sw = [fx.Int32(0), fx.Int32(0)]
+            for p_s in range_constexpr(TOP_K):
+                pk_s = 255 - (top_sw[p_s] & 255)
+                pid_sw = (lane == p_s).select(pk_s, pid_sw)
+                packed_sw[p_s // 4] = packed_sw[p_s // 4] | (pk_s << (8 * (p_s % 4)))
+            if lane < TOP_K:
+                w_sw = fx.ptr_load(sig + pid_sw)
+                tot_sw = butterfly(w_sw, (1, 2, 4))
+                bo.buffer_store(
+                    pid_sw, rsrc(a["ids"]), t * TOP_K + lane, cache_modifier=CM_DEV
                 )
-            keys.append(route_key(sc + b, e))
-        # (#142) the picks: the wave's top 8 keys, sorted (``top8_sorted``); the same
-        # picks in the same order as 8 rounds of wave maxima
-        top = top8_sorted(keys)
-        pid = fx.Int32(0)
-        packed = [fx.Int32(0), fx.Int32(0)]  # the picks as bytes (``route_flag``)
-        for p in range_constexpr(TOP_K):
-            pk = 255 - (top[p] & 255)
-            pid = (lane == p).select(pk, pid)
-            packed[p // 4] = packed[p // 4] | (pk << (8 * (p % 4)))
-        if lane < TOP_K:
-            w = fx.ptr_load(sig + pid)
-            tot = butterfly(w, (1, 2, 4))
-            bo.buffer_store(
-                pid, rsrc(a["ids"]), t * TOP_K + lane, cache_modifier=CM_DEV
+                bo.buffer_store(
+                    (
+                        w_sw
+                        / (tot_sw + fx.Float32(ROUTE_EPS))
+                        * fx.Float32(ROUTE_SCALE)
+                    ).bitcast(fx.Int32),
+                    rsrc(a["scores"]),
+                    t * TOP_K + lane,
+                    cache_modifier=CM_DEV,
+                )
+            if const_expr(route_flag is not None):
+                release_stores()
+                if lane == 0:
+                    c["put_words"](route_flag, 2 * t, packed_sw)
+    elif const_expr(pre and R_PARTS == WAVES):
+        lds_barrier()  # ensure stage_pool_reduce finished reading ``red``
+        bias_sw = [fx.Float32(0.0) for _ in range(4)]
+        if wave == RW:
+            bias_sw = [
+                fx.Float32(
+                    bo.buffer_load(
+                        rsrc(a["bias"]), lane + 64 * h_s, vec_width=1, dtype=T.f32
+                    )
+                )
+                for h_s in range(4)
+            ]
+        got_w = poll(
+            [
+                (logits, (wave * MAX_TOKENS + t) * EXPERTS + lane + 64 * h_s, 1)
+                for h_s in range(4)
+            ],
+            batch=4,
+        )
+        for h_s in range_constexpr(4):
+            fx.ptr_store(
+                got_w[h_s][0].bitcast(fx.Float32),
+                red + (wave * EXPERTS + lane + 64 * h_s),
             )
-            bo.buffer_store(
-                (w / (tot + fx.Float32(ROUTE_EPS)) * fx.Float32(ROUTE_SCALE)).bitcast(
-                    fx.Int32
-                ),
-                rsrc(a["scores"]),
-                t * TOP_K + lane,
-                cache_modifier=CM_DEV,
+        lds_barrier()
+        if wave == RW:
+            stamp(c, 10, RW * 64)  # the parts' logits arrived (route CTAs)
+            keys_sw = []
+            for h_s in range_constexpr(4):
+                e_s = lane + 64 * h_s
+                logit_s = fx.ptr_load(red + e_s)
+                for p_s in range_constexpr(1, R_PARTS):
+                    logit_s = logit_s + fx.ptr_load(red + (p_s * EXPERTS + e_s))
+                sc_s = sigmoid(logit_s * fx.Float32(ROUTER_MULT))
+                fx.ptr_store(sc_s, sig + e_s)
+                keys_sw.append(route_key(sc_s + bias_sw[h_s], e_s))
+            top_sw = top8_extract(keys_sw)
+            pid_sw = fx.Int32(0)
+            packed_sw = [fx.Int32(0), fx.Int32(0)]
+            for p_s in range_constexpr(TOP_K):
+                pk_s = 255 - (top_sw[p_s] & 255)
+                pid_sw = (lane == p_s).select(pk_s, pid_sw)
+                packed_sw[p_s // 4] = packed_sw[p_s // 4] | (pk_s << (8 * (p_s % 4)))
+            if lane < TOP_K:
+                w_sw = fx.ptr_load(sig + pid_sw)
+                tot_sw = butterfly(w_sw, (1, 2, 4))
+                bo.buffer_store(
+                    pid_sw, rsrc(a["ids"]), t * TOP_K + lane, cache_modifier=CM_DEV
+                )
+                bo.buffer_store(
+                    (
+                        w_sw
+                        / (tot_sw + fx.Float32(ROUTE_EPS))
+                        * fx.Float32(ROUTE_SCALE)
+                    ).bitcast(fx.Int32),
+                    rsrc(a["scores"]),
+                    t * TOP_K + lane,
+                    cache_modifier=CM_DEV,
+                )
+            if const_expr(route_flag is not None):
+                release_stores()
+                if lane == 0:
+                    c["put_words"](route_flag, 2 * t, packed_sw)
+    else:
+        if wave == RW:
+            if const_expr(pre):
+                # the bias first: issued after the poll, its round trip followed the logits'
+                bias = [
+                    fx.Float32(
+                        bo.buffer_load(
+                            rsrc(a["bias"]), lane + 64 * h, vec_width=1, dtype=T.f32
+                        )
+                    )
+                    for h in range(4)
+                ]
+            got = poll(
+                [
+                    (logits, (p * MAX_TOKENS + t) * EXPERTS + lane + 64 * h, 1)
+                    for p in range(R_PARTS)
+                    for h in range(4)
+                ],
+                batch=4 * R_PARTS,  # one round trip for the parts' logits
             )
-        if const_expr(route_flag is not None):
-            # the token's routing for the experts' plan: its ids as tagged words (data
-            # and flag in one; K3 polls them), after this wave's ids / scores stores
-            # drained, so a CTA that saw the words reads those too
-            release_stores()
-            if lane == 0:
-                c["put_words"](route_flag, 2 * t, packed)
+            stamp(c, 10, RW * 64)  # the parts' logits arrived (route CTAs)
+            keys = []
+            for h in range_constexpr(4):
+                e = lane + 64 * h
+                logit = got[h][0].bitcast(fx.Float32)
+                for p in range_constexpr(1, R_PARTS):
+                    logit = logit + got[p * 4 + h][0].bitcast(fx.Float32)
+                sc = sigmoid(logit * fx.Float32(ROUTER_MULT))
+                fx.ptr_store(sc, sig + e)
+                if const_expr(pre):
+                    b = bias[h]
+                else:
+                    b = fx.Float32(
+                        bo.buffer_load(rsrc(a["bias"]), e, vec_width=1, dtype=T.f32)
+                    )
+                keys.append(route_key(sc + b, e))
+            # (#142) the picks: the wave's top 8 keys, sorted (``top8_sorted``); the same
+            # picks in the same order as 8 rounds of wave maxima
+            top = top8_extract(keys)
+            pid = fx.Int32(0)
+            packed = [fx.Int32(0), fx.Int32(0)]  # the picks as bytes (``route_flag``)
+            for p in range_constexpr(TOP_K):
+                pk = 255 - (top[p] & 255)
+                pid = (lane == p).select(pk, pid)
+                packed[p // 4] = packed[p // 4] | (pk << (8 * (p % 4)))
+            if lane < TOP_K:
+                w = fx.ptr_load(sig + pid)
+                tot = butterfly(w, (1, 2, 4))
+                bo.buffer_store(
+                    pid, rsrc(a["ids"]), t * TOP_K + lane, cache_modifier=CM_DEV
+                )
+                bo.buffer_store(
+                    (
+                        w / (tot + fx.Float32(ROUTE_EPS)) * fx.Float32(ROUTE_SCALE)
+                    ).bitcast(fx.Int32),
+                    rsrc(a["scores"]),
+                    t * TOP_K + lane,
+                    cache_modifier=CM_DEV,
+                )
+            if const_expr(route_flag is not None):
+                # the token's routing for the experts' plan: its ids as tagged words (data
+                # and flag in one; K3 polls them), after this wave's ids / scores stores
+                # drained, so a CTA that saw the words reads those too
+                release_stores()
+                if lane == 0:
+                    c["put_words"](route_flag, 2 * t, packed)
 
 
 @flyc.jit
@@ -2230,14 +2736,25 @@ def stage_xn(c, t, xin_flag=None):
         pool = c["own_poolx"]  # every rank's row slice, pushed here
     a = c["args"]
     e0 = tid * 8
+    poolx_zs = c["pshard"] and c["W"] == WAVES and P_PARTS == WAVES
     if const_expr(c["pshard"]):
         xw = ld_bf(
             a["xn_w"], e0, 8
         )  # before the poll: its round trip overlaps the wait
-        # the ranks' summed rows (``stage_pool_reduce``): a pair a row, fp32
-        got = poll([(pool, t * MOE_HIDDEN + e0 + 2 * j, 2) for j in range(4)], batch=4)
-        stamp(c, 11)  # the pooled rows arrived (xn CTAs)
-        v = [got[j // 2][j % 2].bitcast(fx.Float32) for j in range(8)]
+        if const_expr(poolx_zs):
+            # 4B zero-sentinel fp32 rows (halves Hop 3 XGMI & stage_xn CM_SYS poll traffic, bit-exact!)
+            got_z = poll_zs(
+                pool.value, [t * MOE_HIDDEN + e0, t * MOE_HIDDEN + e0 + 4], 4
+            )
+            stamp(c, 11)  # the pooled rows arrived (xn CTAs)
+            v = [got_z[j // 4][j % 4].bitcast(fx.Float32) for j in range(8)]
+        else:
+            # the ranks' summed rows (``stage_pool_reduce``): a pair a row, fp32
+            got = poll(
+                [(pool, t * MOE_HIDDEN + e0 + 2 * j, 2) for j in range(4)], batch=4
+            )
+            stamp(c, 11)  # the pooled rows arrived (xn CTAs)
+            v = [got[j // 2][j % 2].bitcast(fx.Float32) for j in range(8)]
     else:
         # the P_PARTS K-eighths' pooled rows (bf16 pairs), summed in part order, one round
         got = poll(
@@ -2263,7 +2780,9 @@ def stage_xn(c, t, xin_flag=None):
     if const_expr(not c["pshard"]):
         xw = ld_bf(a["xn_w"], e0, 8)
     out = [v[j] * rstd * xw[j] for j in range(8)]
-    st_bf(a["xin"], t * MOE_HIDDEN + e0, out, CM_DEV)
+    defer_xin = c["xq_pre"] and xin_flag is not None
+    if const_expr(not defer_xin):
+        st_bf(a["xin"], t * MOE_HIDDEN + e0, out, CM_DEV)
     if const_expr(c["xq_pre"]):
         # the same blocks K3 would quantize from the bf16 row (``ffn.stage_xq_cols``): a
         # thread's eight values one code word, four threads a 32-value block
@@ -2299,9 +2818,15 @@ def stage_xn(c, t, xin_flag=None):
             )
     if const_expr(xin_flag is not None):
         release_stores()
-        gpu.barrier()
+        lds_barrier()
         if tid == 0:
             put(xin_flag, t, fx.Int32(1))
+    if const_expr(defer_xin):
+        st_bf(a["xin"], t * MOE_HIDDEN + e0, out, CM_DEV)
+    if const_expr(poolx_zs):
+        z4 = [fx.Int32(0), fx.Int32(0), fx.Int32(0), fx.Int32(0)]
+        zs_store(pool.value, t * MOE_HIDDEN + e0, z4)
+        zs_store(pool.value, t * MOE_HIDDEN + e0 + 4, z4)
 
 
 # ---------------------------------------------------------------- the CTAs' roles
@@ -2355,6 +2880,8 @@ def run_chain(c, route_flag=None, xin_flag=None, o_flag=None, QL=8):
         c, rt0, part, pool_w, None, fx.Int32(0), fx.Int32(0) == fx.Int32(1), nsub
     )
     stamp(c, 5)  # the pooler passes done
+    if const_expr(o_rs_zs(c)):
+        o_rs_zs_rearm(c, part)
     if const_expr(c["pshard"]):
         stage_pool_reduce(c, rt0, part)
         stamp(c, 13, PR_WAVE * 64)  # the reduce share pushed
@@ -2421,20 +2948,33 @@ def run_stream(c, o_flag=None, QL=8, xin_flag=None, route_flag=None):
         c, rt0, part, pool_w, router_w, r_tile, (bid >= R0) & (bid < R0 + R_TASKS), nsub
     )
     stamp(c, 5)  # the router / pooler passes done
-    if const_expr(c["pshard"]):
-        stage_pool_reduce(c, rt0, part)
-        stamp(c, 6, PR_WAVE * 64)  # the reduce share pushed
-    else:
-        stamp(c, 6)  # the pooled rows out (with the passes)
+    if const_expr(o_rs_zs(c)):
+        o_rs_zs_rearm(c, part)
     X0 = xn_cta0(c)
-    if (bid >= X0) & (bid < X0 + S):
-        stage_xn(c, bid - X0, xin_flag)  # token bid - X0's expert input
-    if const_expr(c["pshard"]):
-        if (bid >= ROUTE0) & (bid < ROUTE0 + S):
-            # token bid - ROUTE0's routing: on a stream CTA past the xn tasks, right
-            # after its passes (on a chain CTA it waited behind the boundary's stream
-            # update, itself behind the CTA's pushes)
-            stage_route(c, bid - ROUTE0, route_flag)
+    split_rt = c["pshard"] and R_PARTS == WAVES and c["W"] == WAVES and P_PARTS == WAVES
+    if const_expr(split_rt):
+        is_rt = (bid >= ROUTE0) & (bid < ROUTE0 + S)
+        if is_rt:
+            stage_pool_reduce(c, rt0, part, push_waves=4)
+        else:
+            stage_pool_reduce(c, rt0, part, push_waves=8)
+        stamp(c, 6, PR_WAVE * 64)  # the reduce share pushed
+        if (bid >= X0) & (bid < X0 + S):
+            stage_xn(c, bid - X0, xin_flag)
+        if is_rt:
+            stage_route_poll(c, bid - ROUTE0, clean_half=True)
+            stage_route(c, bid - ROUTE0, route_flag, pre_polled=True)
+    else:
+        if const_expr(c["pshard"]):
+            stage_pool_reduce(c, rt0, part)
+            stamp(c, 6, PR_WAVE * 64)  # the reduce share pushed
+        else:
+            stamp(c, 6)  # the pooled rows out (with the passes)
+        if (bid >= X0) & (bid < X0 + S):
+            stage_xn(c, bid - X0, xin_flag)  # token bid - X0's expert input
+        if const_expr(c["pshard"]):
+            if (bid >= ROUTE0) & (bid < ROUTE0 + S):
+                stage_route(c, bid - ROUTE0, route_flag, pre_polled=False)
 
 
 @flyc.jit
@@ -2454,11 +2994,13 @@ def run_k2(c, route_flag=None, xin_flag=None, o_flag=None, QL=8):
         # a CTA without a route / xn task waits for the last token's flags here, one
         # thread each, before K3's poll of every token's flags (a thread a flag): the
         # ~200 CTAs done early would spin on them all, slowing the hand-offs still due
+        # Poll on wave 7 (tid == 448), whose stage_pool_reduce push targeted local rank
+        # so it never stalls behind a remote XGMI ack.
         S, tid = c["S"], c["tid"]
         X0 = xn_cta0(c)
         if ((bid < X0) | (bid >= X0 + S)) & ((bid < ROUTE0) | (bid >= ROUTE0 + S)):
             # (the route flag only: K3 starts its plan on the routing, before xin)
-            if tid == 64:
+            if tid == (WAVES - 1) * 64:
                 c["poll"]([(route_flag, 2 * (S - 1), 1)])
-            gpu.barrier()
+            lds_barrier()
     stamp(c, 7)  # end

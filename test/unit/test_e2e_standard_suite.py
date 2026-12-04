@@ -34,7 +34,6 @@ NOT_MIGRATED = (
     "test_glm53_flash_server.py",
     "test_glm53_server.py",
     "test_minimax_m31_server.py",
-    "test_minimax_m3_server.py",
     "test_qwen35_a17b_fp8_mtp_server.py",
     "test_qwen35_a17b_fp8_server.py",
     "test_qwen38_a95b_mxfp4_server.py",

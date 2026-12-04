@@ -150,7 +150,9 @@ def launch(
     that does not start raises with the end of its log, and the log is kept."""
     from sglang.test.test_utils import popen_launch_server
 
-    env = {**os.environ, **recipe.env, **(extra_env or {})}
+    # dumps off for every test server: a GPU fault otherwise writes a core of each
+    # rank's device memory into the working directory (hundreds of GB a rank)
+    env = {**os.environ, **CRASH_DUMPS_OFF, **recipe.env, **(extra_env or {})}
     if recipe.prepare_env is not None:
         recipe.prepare_env(env)
     log_dir = os.environ.get(LOG_DIR_ENV)
@@ -470,7 +472,7 @@ def assert_fault_stops(test, recipe: Recipe, fault: FaultInject) -> None:
     )
     server = launch(
         recipe,
-        extra_env={FAULT_ENV: fault.spec, **CRASH_DUMPS_OFF},
+        extra_env={FAULT_ENV: fault.spec},
         extra_args=[str(arg) for arg in watchdog],
     )
     texts = []

@@ -58,7 +58,7 @@ class TestMonokernelKimiK31Fault(std.Fault, CustomTestCase):
     # startup, and the request's 1024 tokens take 171 steps or more (6 a step at
     # most). The epoch counts steps here, not launches (see test_kimi_k3_server).
     # At the deadline, half the watchdog, it stops, and its peers stop on its flag.
-    fault = std.FaultInject("1:1:100", watchdog_s=120)
+    fault = std.FaultInject("1:1:100", watchdog_s=120, kernel=r"k3_mono_")
 
 
 if __name__ == "__main__":

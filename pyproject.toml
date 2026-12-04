@@ -22,3 +22,5 @@ include = ["sgl_amd_mono*"]
 # HIP sources a model's glue builds at first use (sgl_amd_mono.common.hip_ext)
 [tool.setuptools.package-data]
 "*" = ["*.hip", "*.h"]
+# the TLX kernels' LLVM IR and their MIT licence (muse_spark/muse_tlx/kernels/README.md)
+"sgl_amd_mono.muse_spark.muse_tlx.kernels" = ["*.ll", "LICENSE-tokenspeed"]

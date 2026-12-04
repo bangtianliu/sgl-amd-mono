@@ -7,12 +7,10 @@ mixture-of-experts block and both tensor-parallel all-reduces) in one or two
 launches, instead of op by op.
 
 The package is an SGLang
-[general plugin](https://github.com/sgl-project/sglang/blob/main/docs/docs/hardware-platforms/plugin.mdx)
-that implements the monokernel interface
-([RFC #43949](https://github.com/sgl-project/sglang/issues/43949)). Start SGLang
-with `--enable-amd-monokernel` and it checks the setup at startup, builds the
-kernels after the model loads, and runs the covered steps with them; every other
-step runs SGLang's own code. Without the flag, SGLang runs untouched.
+[general plugin](https://github.com/sgl-project/sglang/blob/main/docs/docs/hardware-platforms/plugin.mdx).
+Start SGLang with `--enable-amd-monokernel` and it checks the setup at startup,
+builds the kernels after the model loads, and runs the covered steps with them;
+every other step runs SGLang's own code. Without the flag, SGLang runs untouched.
 
 > **Experimental:** the kernels, the models and setups they cover, and the switch
 > may change.

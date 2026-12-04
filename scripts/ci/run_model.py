@@ -327,9 +327,7 @@ class Run:
             for st in state.values():
                 counts[st] += 1
             counts["ran"] = sorted(state)
-            # every failure by id and how it failed, so the report can tell the
-            # PR's own from the base branch's (a run that failed whole has none:
-            # it judges by count)
+            # every failure by id and how it failed: the report quotes the first
             counts["failed_ids"] = sorted(sigs)
             counts["failed_msgs"] = sigs
         elif rc:
@@ -777,8 +775,8 @@ class Run:
 
     def unit_tests(self, why):
         """Every test under test/unit, in the real image on a GPU node: `common` of
-        the nightly and weekly, the complete run. A PR's run on the CPU job
-        (cpu_tests.py), which every push starts."""
+        the nightly and weekly, the complete run. A PR's unit tests run on the
+        CPU job instead (cpu_tests.py), on every push."""
         self.install(self.args.pr)
         self.pytest("unit-tests", ["test/unit"], 1800)
         return tests_result(self.result, "unit-tests")

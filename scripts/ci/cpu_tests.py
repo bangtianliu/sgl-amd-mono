@@ -5,8 +5,9 @@
 Runs ``pytest test/unit`` in the PR's checkout and, with ``--base``, in its base
 branch's, against the same SGLang and AITER sources, and fails on the PR's
 new failures only: a test that fails on the base branch too, with the same message
-(``_same_failure``), is the base branch's. Without ``--base`` (a push to
-main) every failure fails. Prints a markdown summary for the job summary.
+(``_same_failure``), is the base branch's. A push to main is compared with the
+commit before it. Without ``--base`` (a branch's first push) every failure fails.
+Prints a markdown summary for the job summary; pytest's own output goes to stderr.
 """
 
 import argparse
@@ -21,11 +22,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from run_model import failure_signature  # noqa: E402
 
 TIMEOUT = 1800
-# a failure that only says this runner lacks a GPU, a ROCm install or (if its
-# sources did not import) AITER: the nightly's `common` is the first to run it
+# a failure that only says this runner has no GPU or no ROCm install: the nightly's
+# `common` is the first to run such a test. (A missing aiter module is no excuse:
+# AITER's sources are on the path, so that is the PR's import.)
 NEEDS_GPU = re.compile(
-    r"No module named '(aiter|flydsl\._mlir)|No CUDA GPUs are available"
-    r"|Torch not compiled with CUDA enabled|Found no NVIDIA driver|no HIP GPUs"
+    r"No CUDA GPUs are available|Torch not compiled with CUDA enabled"
+    r"|Found no NVIDIA driver|no HIP GPUs|ROCm version file not found"
 )
 
 
@@ -51,8 +53,7 @@ def _same_failure(a, b):
 
 def _mask_tensors(msg):
     # A tensor's repr in an assertion message can show torch.empty or random
-    # values, which differ between two runs of the same failure; the cached base
-    # results were signed before this mask, so it applies here, not in run_model.py.
+    # values, which differ between two runs of the same failure.
     out, i = [], 0
     while (j := msg.find("tensor(", i)) >= 0:
         depth, k = 0, j + len("tensor")
@@ -88,6 +89,7 @@ def run_unit(src: Path, xml: Path) -> dict:
             ],
             cwd=src,
             timeout=TIMEOUT,
+            stdout=sys.stderr,  # stdout is the job summary
         ).returncode
     except subprocess.TimeoutExpired:
         rc = 124
@@ -139,11 +141,12 @@ def main():
     pr = run_unit(Path(args.pr), out / "unit-tests-pr.xml")
     base = run_unit(Path(args.base), out / "unit-tests-base.xml") if args.base else None
     sglang = os.environ.get("SGLANG_SHA", "?")
+    aiter = os.environ.get("AITER_SHA", "?")
 
     lines = [
         "## unit-tests (CPU)",
         "",
-        f"`test/unit` on CPU against SGLang `{sglang}`: "
+        f"`test/unit` on CPU against SGLang `{sglang}` and AITER `{aiter}`: "
         f"{pr['passed']} passed, {pr['failed']} failed, {pr['skipped']} skipped "
         f"(pytest exit {pr['rc']}).",
         "",

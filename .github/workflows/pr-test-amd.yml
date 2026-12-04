@@ -247,7 +247,7 @@ jobs:
               exit 1
             fi
             if [[ "$status" == none ]] && (( i >= 20 )); then
-              echo "::error::No CPU Tests run on ${SHA:0:12} after 20 minutes. A maintainer approves a first-time contributor's run in the Actions tab; a head older than cpu-tests.yml needs a new push."
+              echo "::error::No CPU Tests run on ${SHA:0:12} after 20 minutes. GitHub starts none for a PR with merge conflicts (rebase it); a first-time contributor's run waits for a maintainer's approval in the Actions tab; a head older than cpu-tests.yml needs a new push. Then run this test again."
               exit 1
             fi
             sleep 60

@@ -76,7 +76,7 @@ PR CI
         ├─ server-speed ................ no test file: load test against the base branch (code changed)
         └─ server-accuracy ............. no test file: GSM8K, monokernels on vs off (the model's own code changed)
 
-Nightly CI                   main + the newest SGLang image; runs everything
+Nightly CI                   main + the newest SGLang image; a failed check stops nothing
 ├─ nightly (common)
 │    ├─ image-baked-mono-contract-test . test/unit/test_contract.py of the sgl-amd-mono in the image
 │    ├─ unit-tests ..................... test/unit/*
@@ -88,7 +88,7 @@ Nightly CI                   main + the newest SGLang image; runs everything
      ├─ kernel-tests ................... test/kernels/test_<model>_*.py
      └─ kernel-speed
 
-Weekly CI (Saturdays) = nightly + every model + server-speed + server-accuracy
+Weekly CI (Saturdays) = nightly + the models marked weekly + server-speed + server-accuracy
 ```
 
 | Test folder | Check | Job |
@@ -173,10 +173,13 @@ instead of holding both GPU runners for hours:
    PR's head. `cpu-tests.yml` runs that job on every push, with no label (a
    `pull_request` run: no secret, a read-only token). It tests against what is
    inside the newest ROCm image: its SGLang commit (`image_sglang.py`;
-   `SGLANG_FALLBACK_REF` if Docker Hub cannot be read), the AITER commit and torch
-   version that SGLang's `docker/rocm.Dockerfile` builds, and the FlyDSL version
-   that AITER pins. A first-time contributor's run waits for a maintainer's
-   approval in the Actions tab, and so does the PR test.
+   `SGLANG_FALLBACK_REF` if Docker Hub cannot be read), the AITER commit that
+   SGLang's `docker/rocm.Dockerfile` builds, and the FlyDSL version that AITER
+   pins. Its torch is the CPU build of the version SGLang's metadata pins, not the
+   image's ROCm build. The job fails when AITER's sources do not import. With no
+   run on the head after 20 minutes the wait fails: GitHub starts none for a PR
+   with merge conflicts, and a first-time contributor's run waits for a
+   maintainer's approval in the Actions tab; run the PR test again afterwards.
 2. `test (common)` runs the common `kernel-tests`, less the TP4 fault sweep
    (`PR_COMMON_KERNEL_DESELECT`, ~9 minutes), which the nightly runs. A cluster
    job of `common` that never ran (Slurm, the node) does not stop the models: the

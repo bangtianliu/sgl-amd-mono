@@ -3,7 +3,6 @@ for the CPU job to test against the same sources.
 
     python scripts/ci/image_sglang.py [TAG]             # prints "<tag> <sglang commit>"
     python scripts/ci/image_sglang.py aiter DOCKERFILE  # the AITER commit it builds
-    python scripts/ci/image_sglang.py torch DOCKERFILE  # its torch version
     python scripts/ci/image_sglang.py flydsl REQUIREMENTS  # the FlyDSL AITER pins
 
 TAG defaults to the newest ``rocm/sgl-dev:v*-rocm10-mi35x-YYYYMMDD``, the image the
@@ -66,28 +65,30 @@ def sglang_commit(tag):
     raise SystemExit(f"no SGL_BRANCH=<sha> in {REPO}:{tag}'s history")
 
 
-# The stage of docker/rocm.Dockerfile that builds the mi35x rocm10 image, and what
-# to read: (where, pattern). The torch version is an ARG of the file, not the stage's.
+# The stage of docker/rocm.Dockerfile that builds the mi35x rocm10 image.
 STAGE = "gfx950-rocm1000"
+# What to read: (in the stage, pattern).
 PINS = {
-    "aiter": (True, r'^ENV AITER_COMMIT_DEFAULT="?([0-9a-f]{40})"?\s*$'),
-    "torch": (False, r'^ARG ROCM1000_TORCH_VERSION="?([0-9]+\.[0-9]+\.[0-9]+)"?\s*$'),
-    "flydsl": (False, r"^flydsl==([0-9][0-9A-Za-z.]*)"),
+    "aiter": (True, r'^ENV\s+AITER_COMMIT_DEFAULT[=\s]"?([0-9a-f]{40})"?\s*$'),
+    "flydsl": (False, r"^flydsl==([0-9]+(?:\.[0-9A-Za-z]+)*)\s*(?:[;#]|$)"),
 }
 
 
 def pin(what, path):
     """The version ``what`` (a key of PINS) is pinned to in the file ``path``."""
     in_stage, pattern = PINS[what]
-    text = Path(path).read_text()
+    text = Path(path).read_text(encoding="utf-8")
     if in_stage:
         # from the stage's FROM line to the next FROM
         stage = re.search(
-            rf"^FROM \S+ AS {re.escape(STAGE)}\s*$(.*?)(?=^FROM |\Z)", text, re.M | re.S
+            rf"^FROM\s.*\sAS\s+{re.escape(STAGE)}\s*$(.*?)(?=^FROM\s|\Z)",
+            text,
+            re.M | re.S | re.I,
         )
         text = stage[1] if stage else ""
-    if hit := re.search(pattern, text, re.M):
-        return hit[1]
+    # the last one wins, as in a Dockerfile
+    if hits := re.findall(pattern, text, re.M):
+        return hits[-1]
     raise SystemExit(f"no {what} pin in {path}")
 
 

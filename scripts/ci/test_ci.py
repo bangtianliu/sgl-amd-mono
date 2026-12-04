@@ -12,6 +12,8 @@ import re
 import types
 from pathlib import Path
 
+import cpu_tests
+import image_sglang
 import pytest
 import report
 import run_model
@@ -281,6 +283,31 @@ def test_a_speed_loss_fails_a_pr_at_a_gate_concurrency_alone():
     assert report.best_gain(
         MODEL, {"perf": {"base": {str(outside): slow}, "on": {str(outside): fast}}}
     ) == (1.0, outside)
+
+
+def test_the_cpu_job_reads_the_images_pins(tmp_path):
+    dockerfile, requirements = (
+        tmp_path / "rocm.Dockerfile",
+        tmp_path / "requirements.txt",
+    )
+    dockerfile.write_text(
+        f'FROM base AS gfx950\nENV AITER_COMMIT_DEFAULT="{"a" * 40}"\n'
+        f'FROM $BASE AS gfx950-rocm1000\nENV BUILD_TRITON="1"\n'
+        f'ENV AITER_COMMIT_DEFAULT="{"b" * 40}"\n'
+        f'FROM $BASE AS gfx1250-rocm1000\nENV AITER_COMMIT_DEFAULT="{"c" * 40}"\n'
+    )
+    requirements.write_text('pytest==9.0.3\nflydsl==0.4.2; sys_platform != "win32"\n')
+    assert image_sglang.pin("aiter", dockerfile) == "b" * 40
+    assert image_sglang.pin("flydsl", requirements) == "0.4.2"
+    with pytest.raises(SystemExit):
+        image_sglang.pin("aiter", requirements)
+
+
+def test_only_a_missing_gpu_or_rocm_excuses_a_unit_test():
+    assert cpu_tests.NEEDS_GPU.search("RuntimeError: ROCm version file not found")
+    assert not cpu_tests.NEEDS_GPU.search("No module named 'aiter.ops.typo'")
+    assert cpu_tests._same_failure("x tensor([1., 2.]) y", "x tensor([3.]) y")
+    assert not cpu_tests._same_failure("hash 1f", "hash 2e")
 
 
 def test_a_job_reports_the_versions_it_ran_on(tmp_path, monkeypatch):

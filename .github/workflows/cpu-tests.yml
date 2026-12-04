@@ -116,41 +116,42 @@ jobs:
         with:
           python-version: "3.12"
 
-      # CPU torch first, at the image's version, so SGLang's install does not pull a
-      # CUDA build. SGLang's own package metadata brings the rest of what its modules
+      # CPU torch first: the newest on the CPU index is the version SGLang's metadata
+      # pins, so SGLang's install keeps it. It is not the image's torch (2.11, a ROCm
+      # build the image holds with a pip constraint): with that version here,
+      # SGLang's torchvision does not load and a quarter of the tests fail to
+      # import. SGLang's own package metadata brings the rest of what its modules
       # import; FlyDSL is the version AITER pins. The CUDA-only kernel libraries that
       # metadata adds are not in the ROCm image, and SGLang imports them when present:
       # FlashInfer loads the CUTLASS DSL, whose MLIR bindings abort next to FlyDSL's.
       - name: Install SGLang and the test dependencies
         env:
           SGLANG_BUILD_RUST_EXTS: none
-          TORCH_CPU: https://download.pytorch.org/whl/cpu
         run: |
           python -m pip install -q uv
-          if torch="$(python3 harness/scripts/ci/image_sglang.py torch sglang/docker/rocm.Dockerfile)" \
-              && uv pip install --system -q "torch==$torch" --index-url "$TORCH_CPU"; then
-            echo "torch $torch (the image's version, CPU build)"
-          else
-            echo "::warning::no CPU build of the image's torch (${torch:-version not read}); installing the newest"
-            uv pip install --system -q torch --index-url "$TORCH_CPU"
-          fi
+          uv pip install --system -q torch --index-url https://download.pytorch.org/whl/cpu
           if ! flydsl="$(python3 harness/scripts/ci/image_sglang.py flydsl aiter/requirements.txt)"; then
             flydsl="$FLYDSL_FALLBACK"
             echo "::warning::could not read FlyDSL's version from AITER's requirements.txt; using $flydsl"
           fi
-          uv pip install --system -q pytest pyyaml requests msgspec setuptools setuptools-rust setuptools-scm wheel packaging "flydsl==$flydsl"
+          uv pip install --system -q "flydsl==$flydsl" || {
+            echo "::warning::flydsl==$flydsl does not install; using $FLYDSL_FALLBACK"
+            uv pip install --system -q "flydsl==$FLYDSL_FALLBACK"
+          }
+          uv pip install --system -q pytest pyyaml requests msgspec setuptools setuptools-rust setuptools-scm wheel packaging
           uv pip install --system -q --no-build-isolation --prerelease allow ./sglang/python
           uv pip uninstall --system flashinfer-python flashinfer-cubin flashinfer-jit-cache nvidia-cutlass-dsl || true
           uv pip list --system 2>/dev/null | grep -iE "^(torch|flydsl|sglang|sgl-kernel|triton|transformers) " || true
-          echo "SGLANG_SHA=$(git -C sglang rev-parse --short=10 HEAD)" >> "$GITHUB_ENV"
           {
+            echo "SGLANG_SHA=$(git -C sglang rev-parse --short=10 HEAD)"
+            echo "AITER_SHA=$(git -C aiter rev-parse --short=10 HEAD)"
             echo "PYTHONPATH=$GITHUB_WORKSPACE/aiter"
             echo "AITER_TRITON_ONLY=1"
           } >> "$GITHUB_ENV"
-          # (a test that fails for want of AITER is excused, not failed: cpu_tests.py)
-          PYTHONPATH="$GITHUB_WORKSPACE/aiter" AITER_TRITON_ONLY=1 \
-            python -c "from aiter.ops.flydsl.kernels import buffer_ops; print('AITER imports')" \
-            || echo "::warning::AITER's sources do not import on this runner; the tests that need them are left to the nightly"
+
+      # Without it most of test/unit cannot import, and a green run would say nothing
+      - name: AITER's sources import
+        run: python -c "from aiter.ops.flydsl.kernels import buffer_ops; import torch; print('AITER imports; torch', torch.__version__)"
 
       # The CI's own logic, the GPU work mocked: which checks each job runs
       - name: Test the CI scripts

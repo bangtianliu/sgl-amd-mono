@@ -476,7 +476,7 @@ def main():
                     PASS if ok else FAIL,
                     "passed"
                     if ok
-                    else f"{args.cpu}: see the `unit-tests (CPU)` job's summary",
+                    else f"{args.cpu}: see the CPU Tests run of the PR's head, or this run's `wait for unit-tests (CPU)` job",
                 )
             )
         if not_run:

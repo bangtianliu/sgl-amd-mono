@@ -213,7 +213,7 @@ MODELS = {
         "packages": ["deepseek_v4"],
         "tp": 8,
         "paths": {"DEEPSEEK_V4_PRO_MODEL_PATH": f"{HF}/deepseek-ai/DeepSeek-V4-Pro"},
-        # the README's server: SGLang's two-pool fp8 unified KV
+        # SGLang's two-pool fp8 unified KV
         "model_env": "DEEPSEEK_V4_PRO_MODEL_PATH",
         "env": {
             "SGLANG_HACK_FLASHMLA_BACKEND": "unified_kv_triton",

@@ -7,7 +7,7 @@ Three rules name everything the AMD CI runs.
 | Workflow | Jobs |
 | --- | --- |
 | CPU Tests (`cpu-tests.yml`, every push) | `unit-tests (CPU)` |
-| PR Test (AMD) (`pr-test-amd.yml`, the `run-ci` label) | `gate`, `plan`, `wait for unit-tests (CPU)`, `test (common)`, `test (<model>)`, `report` |
+| PR Test (AMD) (`pr-test-amd.yml`, the `run-ci` label) | `gate`, `plan`, `test (common)`, `test (<model>)`, `report` |
 | Nightly (AMD) (`nightly-amd.yml`) | `plan`, `nightly (common)`, `nightly (<model>)`, `report`; on Saturdays `weekly (...)` |
 
 **2. A job runs checks, and there are seven.** A check has the same name in the job
@@ -166,25 +166,29 @@ cancelled this way.
 
 ## The PR test
 
-Its jobs start one after another, so a PR that breaks something fails in minutes
-instead of holding both GPU runners for hours:
+The CPU job and the GPU jobs are two workflows. `cpu-tests.yml` runs
+`unit-tests (CPU)` on every push to a PR, with no label (a `pull_request` run: no
+secret, a read-only token; a first-time contributor's run waits for a maintainer's
+approval in the Actions tab). It tests against what is inside the newest ROCm
+image: its SGLang commit (`image_sglang.py`; `SGLANG_FALLBACK_REF` if Docker Hub
+cannot be read), the AITER commit that SGLang's `docker/rocm.Dockerfile` builds,
+and the FlyDSL version that AITER pins. Its torch is the version SGLang's metadata
+pins, not the image's ROCm build. The job fails when AITER's sources do not import.
 
-1. `wait for unit-tests (CPU)` waits for the verdict of `unit-tests (CPU)` on the
-   PR's head. `cpu-tests.yml` runs that job on every push, with no label (a
-   `pull_request` run: no secret, a read-only token). It tests against what is
-   inside the newest ROCm image: its SGLang commit (`image_sglang.py`;
-   `SGLANG_FALLBACK_REF` if Docker Hub cannot be read), the AITER commit that
-   SGLang's `docker/rocm.Dockerfile` builds, and the FlyDSL version that AITER
-   pins. Its torch is the version SGLang's metadata pins, not the image's ROCm
-   build. The job fails when AITER's sources do not import. With no
-   run on the head after 20 minutes the wait fails: GitHub starts none for a PR
-   with merge conflicts, and a first-time contributor's run waits for a
-   maintainer's approval in the Actions tab; run the PR test again afterwards.
-2. `test (common)` runs the common `kernel-tests`, less the TP4 fault sweep
+The PR test does not wait for it. Each GPU job looks once, as it starts, at the
+`unit-tests (CPU)` check of the PR's head (`cpu_result.py`): if it has already
+failed, the job stops before it takes a node and says so. Any other state (passed,
+still running, waiting for approval, no run) lets the job run, so a PR's status
+is both checks: `unit-tests (CPU)` and `AMD PR test`.
+
+The GPU jobs start one after another, so a PR that breaks something fails without
+holding both GPU runners for hours:
+
+1. `test (common)` runs the common `kernel-tests`, less the TP4 fault sweep
    (`PR_COMMON_KERNEL_DESELECT`, ~9 minutes), which the nightly runs. A cluster
    job of `common` that never ran (Slurm, the node) does not stop the models: the
    job fails, and the model jobs still run.
-3. `test (<model>)`, one job a model. GitHub queues them when `common` ends, so on
+2. `test (<model>)`, one job a model. GitHub queues them when `common` ends, so on
    a busy day they wait behind jobs queued in the meantime.
 
 ### Which models
@@ -272,7 +276,7 @@ The PR test's status fails when a check fails:
   the monokernels on: of the questions the on and off runs answer differently, the
   on run gets more wrong, and an exact one-sided McNemar test gives p < 0.05;
 - a check raised an error, the job ended before its checks finished, or a job
-  never started because `unit-tests (CPU)` or `test (common)` failed;
+  never started because `test (common)` failed or the CPU unit tests had;
 - the PR changes existing lines of `.github/CODEOWNERS` (a new model's added
   owner line is a warning for the reviewer).
 

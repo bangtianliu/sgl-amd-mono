@@ -252,7 +252,7 @@ def job_section(key, r, why=""):
     why the PR runs the model, and what its check list leaves out (scope.py)."""
     title = f"### {r.get('name') or MODELS.get(key, {}).get('name', key)} (`{key}`)"
     if r.get("not_run"):
-        # an earlier job (the CPU unit-tests, `common`) failed: this one never started
+        # `common` failed, or the CPU unit tests had: this one never started
         return NOT_RUN, f"{title}\n\n⏭️ Not run: {r['not_run']}."
     checks = r.get("checks", {})
     lines = [title, ""]
@@ -414,11 +414,6 @@ def main():
         default="",
         help="PR test: why the jobs without a result never started (an earlier job failed)",
     )
-    ap.add_argument(
-        "--cpu",
-        default="",
-        help="PR test: the result of the `wait for unit-tests (CPU)` job (success, failure, ...)",
-    )
     args = ap.parse_args()
     global NOT_RUN_WHY
     NOT_RUN_WHY = args.not_run
@@ -468,17 +463,6 @@ def main():
                         (f"`test ({key})`: `{name}`", FAIL, c.get("detail", "")[:300])
                     )
                     break
-        if args.cpu:
-            ok = args.cpu == "success"
-            rule_rows.append(
-                (
-                    "`unit-tests (CPU)`",
-                    PASS if ok else FAIL,
-                    "passed"
-                    if ok
-                    else f"{args.cpu}: see the CPU Tests run of the PR's head, or this run's `wait for unit-tests (CPU)` job",
-                )
-            )
         if not_run:
             # they are no pass: nothing ran
             jobs = ", ".join(f"`test ({k})`" for k in not_run)

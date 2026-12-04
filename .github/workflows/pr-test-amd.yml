@@ -207,66 +207,25 @@ jobs:
             -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
             -f description="$(cut -c1-140 <<< "Running: $models")" > /dev/null
 
-  # Three steps, each starting only once the one before it passed, so a PR that
-  # breaks something fails in minutes instead of holding the two GPU runners for hours.
-  # 1. unit-tests on a CPU runner. cpu-tests.yml runs them on every push to the PR,
-  #    with no label (a pull_request run: no secret, a read-only token); this job
-  #    waits for that run's verdict on the PR's head. The PR's code does not run in
-  #    this pull_request_target run, whose artifacts the report trusts.
-  cpu:
-    name: wait for unit-tests (CPU)
-    needs: plan
-    if: ${{ !cancelled() && needs.plan.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    permissions:
-      checks: read
-    steps:
-      - name: Wait for the CPU Tests of the PR's head
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          SHA: ${{ needs.plan.outputs.pr_sha }}
-          CHECK: unit-tests (CPU)
-          # the job's name on a head pushed before the rename
-          OLD_CHECK: static-checks (unit + sglang contract)
-        run: |
-          # the newest run of the check on the head; none yet for 20 minutes means
-          # GitHub holds it (a first-time contributor's run waits for approval) or
-          # the head predates cpu-tests.yml
-          for i in $(seq 1 105); do
-            got="$(gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" \
-              --jq '[.check_runs[] | select(.name == env.CHECK or .name == env.OLD_CHECK)] | sort_by(.started_at) | last
-                    | if . == null then "none -" else "\(.status) \(.conclusion // "-") \(.html_url)" end' \
-              || echo "error -")"
-            read -r status conclusion url <<< "$got"
-            if [[ "$status" == completed ]]; then
-              echo "CPU Tests on ${SHA:0:12}: $conclusion ($url)"
-              echo "unit-tests (CPU): $conclusion, [CPU Tests run]($url)" >> "$GITHUB_STEP_SUMMARY"
-              [[ "$conclusion" == success ]] && exit 0
-              exit 1
-            fi
-            if [[ "$status" == none ]] && (( i >= 20 )); then
-              echo "::error::No CPU Tests run on ${SHA:0:12} after 20 minutes. GitHub starts none for a PR with merge conflicts (rebase it); a first-time contributor's run waits for a maintainer's approval in the Actions tab; a head older than cpu-tests.yml needs a new push. Then run this test again."
-              exit 1
-            fi
-            sleep 60
-          done
-          echo "::error::CPU Tests on ${SHA:0:12} did not finish in time"
-          exit 1
-
-  # 2. `common`: the common kernel-tests, on a GPU node. A cluster job that never
+  # Two steps, the second starting only once the first passed, so a PR that breaks
+  # something fails without holding both GPU runners for hours.
+  # 1. `common`: the common kernel-tests, on a GPU node. A cluster job that never
   #    ran (Slurm, the node) is no verdict on the PR: the job fails, and the model
   #    jobs still run.
   common:
-    needs: [plan, cpu]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.cpu.result == 'success' }}
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
     # The name a model's job has: `test (<model>)`.
     name: test (common)
     runs-on: [self-hosted, sgl-amd-mono-mi355x]
     timeout-minutes: 1200
+    permissions:
+      contents: read
+      checks: read
     outputs:
       infra: ${{ steps.infra.outputs.infra }}
+      # failure: the CPU unit tests had failed, and the job stopped before the node
+      cpu: ${{ steps.cpu.outcome }}
     env:
       CI_IMAGE: ${{ needs.plan.outputs.image }}
       CI_PR: ${{ needs.plan.outputs.pr }}
@@ -281,6 +240,16 @@ jobs:
           path: harness
           sparse-checkout: scripts/ci
           persist-credentials: false
+
+      # cpu-tests.yml runs the unit tests on every push, in a workflow of its own.
+      # One look, no waiting: a head whose CPU unit tests already failed does not
+      # take a GPU node; any other state (passed, running, waiting for a
+      # maintainer's approval, no run) lets the job go on.
+      - name: Stop if the CPU unit tests failed
+        id: cpu
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 harness/scripts/ci/cpu_result.py "$CI_PR_SHA"
 
       - name: Run on the CI node
         id: launch
@@ -329,7 +298,7 @@ jobs:
         if: always()
         run: rm -rf "$RESULTS/common"
 
-  # 3. Each model's job: its checks in order (run_model.py); the first that fails
+  # 2. Each model's job: its checks in order (run_model.py); the first that fails
   #    stops it.
   test:
     needs: [plan, common]
@@ -344,6 +313,9 @@ jobs:
     # each job takes one of the two CI nodes.
     runs-on: [self-hosted, sgl-amd-mono-mi355x]
     timeout-minutes: 1200
+    permissions:
+      contents: read
+      checks: read
     strategy:
       fail-fast: false
       matrix:
@@ -364,6 +336,15 @@ jobs:
           path: harness
           sparse-checkout: scripts/ci
           persist-credentials: false
+
+      # cpu-tests.yml runs the unit tests on every push, in a workflow of its own.
+      # One look, no waiting: a head whose CPU unit tests already failed does not
+      # take a GPU node; any other state (passed, running, waiting for a
+      # maintainer's approval, no run) lets the job go on.
+      - name: Stop if the CPU unit tests failed
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 harness/scripts/ci/cpu_result.py "$CI_PR_SHA"
 
       - name: Run on the CI node
         env:
@@ -395,7 +376,7 @@ jobs:
         run: rm -rf "$RESULTS/${{ matrix.model }}"
 
   report:
-    needs: [plan, cpu, common, test]
+    needs: [plan, common, test]
     # Not on a cancelled run: a newer run (a new label or push) has taken over the status.
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest
@@ -421,7 +402,7 @@ jobs:
           PR: ${{ needs.plan.outputs.pr }}
           SHA: ${{ needs.plan.outputs.pr_sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          CPU: ${{ needs.cpu.result }}
+          COMMON_CPU: ${{ needs.common.outputs.cpu }}
           COMMON: ${{ needs.common.result }}
           COMMON_INFRA: ${{ needs.common.outputs.infra }}
         run: |
@@ -430,13 +411,13 @@ jobs:
           rc=0
           # the jobs an earlier job's failure kept from starting
           not_run=""
-          if [[ "$CPU" != success ]]; then
-            not_run="unit-tests (CPU) did not pass"
+          if [[ "$COMMON_CPU" == failure ]]; then
+            not_run="the CPU unit tests failed on this commit (unit-tests (CPU))"
           elif [[ "$COMMON" != success && "$COMMON_INFRA" != true ]]; then
             not_run="test (common) did not pass"
           fi
           python3 harness/scripts/ci/report.py --scope artifacts/scope/scope.json --results results \
-            --run-url "$RUN_URL" --out report.md --cpu "$CPU" --not-run "$not_run" \
+            --run-url "$RUN_URL" --out report.md --not-run "$not_run" \
             > report.log 2>&1 || rc=$?
           # A crash of report.py itself must still end the pending status.
           if [[ ! -s report.md ]]; then

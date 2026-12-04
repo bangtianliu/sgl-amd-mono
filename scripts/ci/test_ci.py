@@ -12,6 +12,7 @@ import re
 import types
 from pathlib import Path
 
+import cpu_result
 import cpu_tests
 import image_sglang
 import pytest
@@ -285,6 +286,33 @@ def test_a_speed_loss_fails_a_pr_at_a_gate_concurrency_alone():
     ) == (1.0, outside)
 
 
+def test_a_gpu_job_stops_only_when_the_cpu_unit_tests_have_failed():
+    def run(conclusion, status="completed", started="2026-12-05T01:00:00Z"):
+        return {
+            "name": cpu_result.CHECK,
+            "status": status,
+            "conclusion": conclusion,
+            "started_at": started,
+        }
+
+    assert cpu_result.verdict([run("failure")])[0]
+    for runs in (
+        [],
+        [run("success")],
+        [run(None, "in_progress")],
+        [run(None, "queued")],
+        [run("cancelled")],
+        [run("failure"), run("success", started="2026-12-05T02:00:00Z")],
+        [{**run("failure"), "name": "lint"}],
+    ):
+        assert not cpu_result.verdict(runs)[0], runs
+    # the job that other workflows and this script look for
+    jobs = yaml.safe_load(
+        (REPO / ".github/workflows/cpu-tests.yml").read_text(encoding="utf-8")
+    )["jobs"]
+    assert [j["name"] for j in jobs.values()] == [cpu_result.CHECK]
+
+
 def test_the_cpu_job_reads_the_images_pins(tmp_path):
     dockerfile, requirements = (
         tmp_path / "rocm.Dockerfile",
@@ -354,9 +382,6 @@ OLD_NAMES = re.compile(
     "|(?<![a-z])(tiers?|smoke)(?![a-z])",
     re.I,
 )
-# the CPU job's name on a PR head pushed before the rename: pr-test-amd.yml still
-# waits for it
-OLD_CPU_CHECK = "static-checks (unit + sglang contract)"
 
 
 def test_no_old_name_is_left():
@@ -370,7 +395,7 @@ def test_no_old_name_is_left():
     for f in files:
         if f == Path(__file__).resolve():
             continue
-        text = f.read_text(encoding="utf-8").replace(OLD_CPU_CHECK, "")
+        text = f.read_text(encoding="utf-8")
         found = [x for x in text.splitlines() if OLD_NAMES.search(x)]
         assert not found, f"{f.name}: {found[:3]}"
 
@@ -386,7 +411,6 @@ def test_a_job_is_named_after_its_model_alone():
     assert names("pr-test-amd.yml") == {
         "gate",
         "plan",
-        "wait for unit-tests (CPU)",
         "test (common)",
         "test (${{ matrix.model }})",
         "report",

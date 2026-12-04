@@ -95,8 +95,9 @@ def checks_for(
     The nightly and weekly start with the sgl-amd-mono baked into the SGLang image."""
     main = run != "pr"
     if model == "common":
-        image = ["image-baked-mono-contract-test"] if main else []
-        return [*image, "unit-tests", "kernel-tests"]
+        # a PR's unit-tests run on the CPU job (cpu-tests.yml), on every push
+        on_main = ["image-baked-mono-contract-test", "unit-tests"] if main else []
+        return [*on_main, "kernel-tests"]
     checks = [
         *(["image-baked-mono-server-startup"] if main else []),
         "server-startup",

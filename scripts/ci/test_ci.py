@@ -1,7 +1,7 @@
 """Tests of the CI's own logic, with the GPU work mocked: the rule table of
 scripts/ci/README.md (which checks each job runs, from scope.py's list to what
-run_model.py starts), and that every name is a check's (models.CHECKS). No
-workflow runs them; run them before changing the CI's scripts:
+run_model.py starts), and that every name is a check's (models.CHECKS).
+cpu-tests.yml runs them on every push:
 
     python3 -m pytest scripts/ci/test_ci.py
 """
@@ -23,7 +23,9 @@ REPO = Path(__file__).resolve().parents[2]
 MODEL = "deepseek_v41"
 
 # The rule table: what every model job runs, and what each situation adds.
-COMMON = ["unit-tests", "kernel-tests"]
+# a PR's unit-tests run on the CPU job; the nightly's and weekly's in `common`
+COMMON = ["kernel-tests"]
+COMMON_ON_MAIN = ["image-baked-mono-contract-test", "unit-tests", "kernel-tests"]
 TESTS = ["server-startup", "server-tests", "kernel-tests", "kernel-speed"]
 MEASURED = ["server-speed", "server-accuracy"]
 
@@ -69,7 +71,8 @@ TABLE = [
         [*TESTS, *MEASURED],
     ),
     ("nightly", "nightly", None, MODEL, ["image-baked-mono-server-startup", *TESTS]),
-    ("nightly", "nightly", None, "common", ["image-baked-mono-contract-test", *COMMON]),
+    ("nightly", "nightly", None, "common", COMMON_ON_MAIN),
+    ("weekly", "weekly", None, "common", COMMON_ON_MAIN),
     (
         "weekly",
         "weekly",
@@ -147,9 +150,8 @@ class Mocked:
             self.cmds[name] = cmd
             if "pytest" not in cmd:
                 return 0
-            check = name.removeprefix("base-")
-            started(check)
-            bad = check in fail
+            started(name)
+            bad = name in fail
             (r.logs / f"{name}.xml").write_text(
                 '<testsuite><testcase classname="test.x.TestA" name="test_a">'
                 + ('<failure message="boom"/>' if bad else "")
@@ -244,15 +246,6 @@ def test_nightly_runs_every_check_after_a_failure(tmp_path, monkeypatch):
     assert " -x " not in m.cmds["server-tests"]
 
 
-def test_a_unit_failure_the_base_branch_has_too_is_not_the_prs(tmp_path, monkeypatch):
-    m = Mocked(tmp_path, monkeypatch, "common", "pr", COMMON, fail={"unit-tests"})
-    assert m.states() == {"unit-tests": report.WARN, "kernel-tests": report.PASS}
-    m = Mocked(
-        tmp_path / "n", monkeypatch, "common", "nightly", COMMON, fail={"unit-tests"}
-    )
-    assert m.states()["unit-tests"] == report.FAIL
-
-
 # -- the report ---------------------------------------------------------------------
 
 
@@ -330,10 +323,13 @@ def test_a_test_run_that_only_skips_is_not_a_failure():
 OLD_NAMES = re.compile(
     "static-checks|common-runtime|server-check|serving-tests|e2e-tests|e2e-gate"
     "|accuracy-and-perf|microbenchmark|pinned-|image[-_]mono|server-speed:gate"
-    r"|cpu-tests|cpu_tests|\b(gate_speed|image_sglang)\b"
+    r"|\bgate_speed\b"
     "|(?<![a-z])(tiers?|smoke)(?![a-z])",
     re.I,
 )
+# the CPU job's name on a PR head pushed before the rename: pr-test-amd.yml still
+# waits for it
+OLD_CPU_CHECK = "static-checks (unit + sglang contract)"
 
 
 def test_no_old_name_is_left():
@@ -347,7 +343,7 @@ def test_no_old_name_is_left():
     for f in files:
         if f == Path(__file__).resolve():
             continue
-        text = f.read_text(encoding="utf-8")
+        text = f.read_text(encoding="utf-8").replace(OLD_CPU_CHECK, "")
         found = [x for x in text.splitlines() if OLD_NAMES.search(x)]
         assert not found, f"{f.name}: {found[:3]}"
 
@@ -359,9 +355,11 @@ def test_a_job_is_named_after_its_model_alone():
         )["jobs"]
         return {j.get("name", key) for key, j in jobs.items()}
 
+    assert names("cpu-tests.yml") == {"unit-tests (CPU)"}
     assert names("pr-test-amd.yml") == {
         "gate",
         "plan",
+        "wait for unit-tests (CPU)",
         "test (common)",
         "test (${{ matrix.model }})",
         "report",

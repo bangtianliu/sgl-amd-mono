@@ -6,7 +6,8 @@ Three rules name everything the AMD CI runs.
 
 | Workflow | Jobs |
 | --- | --- |
-| PR Test (AMD) (`pr-test-amd.yml`, the `run-ci` label) | `gate`, `plan`, `test (common)`, `test (<model>)`, `report` |
+| CPU Tests (`cpu-tests.yml`, every push) | `unit-tests (CPU)` |
+| PR Test (AMD) (`pr-test-amd.yml`, the `run-ci` label) | `gate`, `plan`, `wait for unit-tests (CPU)`, `test (common)`, `test (<model>)`, `report` |
 | Nightly (AMD) (`nightly-amd.yml`) | `plan`, `nightly (common)`, `nightly (<model>)`, `report`; on Saturdays `weekly (...)` |
 
 **2. A job runs checks, and there are seven.** A check has the same name in the job
@@ -30,18 +31,22 @@ a model's job).
 
 | Job | unit-tests | kernel-tests | kernel-speed | server-startup | server-tests | server-speed | server-accuracy |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `common` | ✓ | ✓ | | | | | |
+| `unit-tests (CPU)`, every push | ✓ | | | | | | |
+| `common` in a PR | | ✓ | | | | | |
+| `common` in the nightly and weekly | ✓ | ✓ | | | | | |
 | PR: only the model's tests changed | | ✓ | ✓ | ✓ | ✓ | | |
 | PR: shared code changed, or code in more than 3 models | | ✓ | ✓ | ✓ | ✓ | ✓ | |
 | PR: the model's own code changed | | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | nightly | | ✓ | ✓ | ✓ | ✓ | | |
 | weekly | | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 
-- `unit-tests` runs once in a run, whole, on a GPU node: in `common`. There is no
-  CPU job (one ran them on every push to a PR and to main, in about 6 minutes).
-  The cost: a PR without the `run-ci` label gets no unit tests at all, a unit
-  failure shows only once a GPU runner picks up `test (common)`, and main gets
-  them from the nightly alone.
+- `unit-tests` runs once in each kind of run. A PR: on the CPU job, on every push,
+  with no label, against the SGLang and AITER sources of the newest ROCm image
+  (AITER's Python sources on the path, nothing built: most modules import it,
+  none of these tests runs a kernel). The nightly and weekly: in `common`, in the
+  real image on a GPU node, which is the complete run. A test that needs a GPU or
+  a ROCm install at import time cannot run on the CPU job: it is excused there,
+  and the nightly's `common` is the first to run it.
 - A model's job runs them in this order: `[image-baked-mono-server-startup →] server-startup →
   server-tests → kernel-tests → kernel-speed → [server-speed → server-accuracy]`.
 - A PR test stops at its first failed check: the checks after it are not run (⏭️),
@@ -53,6 +58,45 @@ a model's job).
   `run_model.py --checks` runs it; `report.py` prints one check table a job, one
   row a check. A check that is not in a job's list is not in its table: in the PR
   comment, a sentence under the job's title says why.
+
+## The structure
+
+```
+PR CI
+├─ unit-tests (CPU)          every push, no label
+│    └─ unit-tests ..................... test/unit/*
+└─ with the run-ci label, on the GPU nodes
+   ├─ test (common)          shared code
+   │    └─ kernel-tests ................ test/kernels/test_guard_*.py, test_compiled_dispatch.py
+   └─ test (<model>)         one per model the PR touches; stops at the first failed check
+        ├─ server-startup .............. no test file: start the server, 8 requests
+        ├─ server-tests ................ test/e2e/test_<model>_server.py
+        ├─ kernel-tests ................ test/kernels/test_<model>_*.py
+        ├─ kernel-speed ................ test/kernels/<model>/ timing scripts
+        ├─ server-speed ................ no test file: load test against the base branch (code changed)
+        └─ server-accuracy ............. no test file: GSM8K, monokernels on vs off (the model's own code changed)
+
+Nightly CI                   main + the newest SGLang image; runs everything
+├─ nightly (common)
+│    ├─ image-baked-mono-contract-test . test/unit/test_contract.py of the sgl-amd-mono in the image
+│    ├─ unit-tests ..................... test/unit/*
+│    └─ kernel-tests ................... the shared-code kernel tests
+└─ nightly (<model>)         deepseek_v41, glm53, qwen38_flash_next
+     ├─ image-baked-mono-server-startup  the server on the sgl-amd-mono in the image
+     ├─ server-startup
+     ├─ server-tests ................... test/e2e/test_<model>_server.py
+     ├─ kernel-tests ................... test/kernels/test_<model>_*.py
+     └─ kernel-speed
+
+Weekly CI (Saturdays) = nightly + every model + server-speed + server-accuracy
+```
+
+| Test folder | Check | Job |
+| --- | --- | --- |
+| `test/unit` | `unit-tests` | PR: `unit-tests (CPU)`; nightly and weekly: `common` |
+| `test/kernels` | `kernel-tests`, `kernel-speed` | `common` (the 3 shared-code files) and each model's job |
+| `test/e2e` | `server-tests` | each model's job |
+| none | `server-startup`, `server-speed`, `server-accuracy` | each model's job |
 
 ## Running it
 
@@ -122,14 +166,22 @@ cancelled this way.
 
 ## The PR test
 
-Its jobs start one after another, so a PR that breaks something fails without
-holding both GPU runners for hours:
+Its jobs start one after another, so a PR that breaks something fails in minutes
+instead of holding both GPU runners for hours:
 
-1. `test (common)` runs `unit-tests` and the common `kernel-tests`, less the TP4
-   fault sweep (`PR_COMMON_KERNEL_DESELECT`, ~9 minutes), which the nightly runs.
-   A cluster job of `common` that never ran (Slurm, the node) does not stop the
-   models: the job fails, and the model jobs still run.
-2. `test (<model>)`, one job a model. GitHub queues them when `common` ends, so on
+1. `wait for unit-tests (CPU)` waits for the verdict of `unit-tests (CPU)` on the
+   PR's head. `cpu-tests.yml` runs that job on every push, with no label (a
+   `pull_request` run: no secret, a read-only token). It tests against what is
+   inside the newest ROCm image: its SGLang commit (`image_sglang.py`;
+   `SGLANG_FALLBACK_REF` if Docker Hub cannot be read), the AITER commit and torch
+   version that SGLang's `docker/rocm.Dockerfile` builds, and the FlyDSL version
+   that AITER pins. A first-time contributor's run waits for a maintainer's
+   approval in the Actions tab, and so does the PR test.
+2. `test (common)` runs the common `kernel-tests`, less the TP4 fault sweep
+   (`PR_COMMON_KERNEL_DESELECT`, ~9 minutes), which the nightly runs. A cluster
+   job of `common` that never ran (Slurm, the node) does not stop the models: the
+   job fails, and the model jobs still run.
+3. `test (<model>)`, one job a model. GitHub queues them when `common` ends, so on
    a busy day they wait behind jobs queued in the meantime.
 
 ### Which models
@@ -195,20 +247,14 @@ its `server-speed` is compared against the off side.
 
 The PR test's status fails when a check fails:
 
-- `unit-tests`, `kernel-tests`, `server-tests`: a test fails, or the run does not
-  finish. A unit test that fails on the base branch too (its merge-base, run the
-  same way) with the same message (paths and addresses masked) is the base
-  branch's: when every unit failure is one, the check warns and names them instead
-  of failing. A PR that makes a failing test fail differently (a new hash in a
-  drift test, a worse value) is held to it. The two sides are compared only when
-  pytest ran every test on both (exit code 0 or 1; a file that does not import
-  stops the run early), the base branch installed and its junit XML parsed;
-  otherwise the check says why and any failure fails, as in the nightly, which has
-  no base. The base run is kept per merge-base and image on shared storage
-  (`$CI_SHARED_DIR/base_tests`), so later PRs on the same merge-base run it once.
-  `common` runs it first, before any of the PR's code
-  (`run_model.py --base-tests-only`), and the container reads the kept runs
-  read-only, so a PR cannot write a result another PR is held to;
+- `unit-tests (CPU)`: a unit test fails that does not fail the same way on the
+  PR's merge-base. `cpu_tests.py` runs `test/unit` on both: a failure the base has
+  too, with the same message (paths and addresses masked), is the base branch's and
+  is named, not failed; a PR that makes a failing test fail differently (a new
+  hash in a drift test, a worse value) is held to it. A test that fails only for
+  want of a GPU or a ROCm install is named and left to the nightly's `common`;
+- `kernel-tests`, `server-tests` (and `unit-tests` in the nightly and weekly): a
+  test fails, or the run does not finish;
 - `server-startup`: the server does not start, a request fails, or it logs no
   routing (every step ran SGLang's own path);
 - `kernel-speed`: a timing script of the PR exits non-zero;
@@ -223,7 +269,7 @@ The PR test's status fails when a check fails:
   the monokernels on: of the questions the on and off runs answer differently, the
   on run gets more wrong, and an exact one-sided McNemar test gives p < 0.05;
 - a check raised an error, the job ended before its checks finished, or a job
-  never started because `test (common)` failed;
+  never started because `unit-tests (CPU)` or `test (common)` failed;
 - the PR changes existing lines of `.github/CODEOWNERS` (a new model's added
   owner line is a warning for the reviewer).
 
@@ -308,7 +354,7 @@ which check each field feeds.
 ## Testing the CI's scripts
 
 `python3 -m pytest scripts/ci/test_ci.py` checks the rule table and the names with
-the GPU work mocked. No workflow runs it: run it before changing these scripts.
+the GPU work mocked. `unit-tests (CPU)` runs it on every push.
 
 ## Trial runs
 

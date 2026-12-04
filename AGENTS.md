@@ -220,8 +220,8 @@ A reviewer checks each of these on every kernel PR:
 | --- | --- | --- | --- |
 | Location | `test/unit/` | `test/kernels/` | `test/e2e/` |
 | CI check | `unit-tests` | `kernel-tests` | `server-tests` |
-| Runs on | the CI's MI355X nodes, in the `common` job | the CI's MI355X nodes | the CI's MI355X nodes |
-| Started by | the `run-ci` label | the `run-ci` label | the `run-ci` label |
+| Runs on | a GitHub-hosted CPU runner (the nightly: a GPU node, in the `common` job) | the CI's MI355X nodes | the CI's MI355X nodes |
+| Started by | every push to a PR | the `run-ci` label | the `run-ci` label |
 | Checks | the specs' admission and refusals, the SGLang contract, the digests | each launch against SGLang's reference ops | routing, KL against prefill, GSM8K, the fault stop |
 
 [scripts/ci/README.md](scripts/ci/README.md) has the checks, the table of which

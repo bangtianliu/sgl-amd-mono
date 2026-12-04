@@ -107,25 +107,27 @@ sgl-eval run gsm8k --base-url http://127.0.0.1:30000/v1 \
 
 ## Results
 
-Against Meta's TLX stack alone: plain decode, no speculative decoding. 8 x MI350X, the stack
-above, `--mem-fraction-static 0.72` in both arms. Median TPOT in ms, median of 3 runs.
+Against Meta's TLX stack alone: plain decode, no speculative decoding. 8 x MI350X, Meta's 11
+TLX switches on in both arms, `--mem-fraction-static 0.72` in both arms, FP8 KV cache, the
+random 8K-in / 1K-out workload above. Median TPOT in ms and output tok/s per GPU, median of
+3 runs.
 
-| concurrency | Meta TLX (11 switches) | + TLX monokernel | speed-up |
-| --- | --- | --- | --- |
-| 1 | 8.47 | 3.83 | 2.21x |
-| 2 | 10.55 | 4.59 | 2.30x |
-| 4 | 11.54 | 6.23 | 1.85x |
-| 8 | 14.44 | 9.19 | 1.57x |
-
-<!-- TODO: the speed table above predates the vendored kernels. Replace it with the served numbers of the
-vendored kernels. -->
+| concurrency | Meta TLX TPOT | + TLX monokernel TPOT | TPOT change | Meta TLX tok/s/GPU | + TLX monokernel tok/s/GPU |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 8.46 | 3.81 | -55.0% | 14.4 | 30.9 |
+| 2 | 10.31 | 4.54 | -56.0% | 22.8 | 49.9 |
+| 4 | 11.70 | 6.04 | -48.4% | 40.6 | 73.2 |
+| 8 | 14.31 | 8.83 | -38.3% | 63.6 | 103.1 |
 
 GSM8K (sgl-eval 0.1.3, 200 examples, the settings above):
 
 | concurrency | Meta TLX | + TLX monokernel |
 | --- | --- | --- |
-| 1 | 0.980 | 0.985 |
-| 8 | 0.980 | 0.990 |
+| 1 | 0.980 | 0.985 (earlier build) |
+| 8 | 0.980 | 1.000 |
+
+The c=1 monokernel score was measured on an earlier build of these kernels, which ran one
+request a launch.
 
 ## Known limits
 

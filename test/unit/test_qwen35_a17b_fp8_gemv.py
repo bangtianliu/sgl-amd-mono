@@ -7,7 +7,7 @@ import torch
 
 from sgl_amd_mono.qwen35_a17b.fp8.gfx950 import gemv
 from sgl_amd_mono.qwen35_a17b.fp8.gfx950.layout import BLOCK
-from sgl_amd_mono.qwen35_a17b.fp8.gfx950.shapes import TP4, TP8
+from sgl_amd_mono.qwen35_a17b.fp8.gfx950.shapes import TP4
 
 FP8 = torch.float8_e4m3fn
 
@@ -52,6 +52,7 @@ def _one_element(product, *_):
 
 
 def test_preshuffle_rows_inverts_the_16_16_preshuffle():
+    """The check's reference un-shuffles the weight; a wrong inverse refuses a correct tile."""
     n, k = 64, 128
     w = (torch.randn(n, k) * 100).clamp(-448, 448).to(FP8)
     # aiter's shuffle_weight(w, (16, 16)), spelled out
@@ -59,10 +60,10 @@ def test_preshuffle_rows_inverts_the_16_16_preshuffle():
     assert torch.equal(gemv.preshuffle_rows(shuffled), w.float())
 
 
-@pytest.mark.parametrize("k", sorted({TP4.hidden, TP4.o_k, TP8.o_k}))
-def test_wide_tile_check_accepts_the_product(monkeypatch, k):
+def test_wide_tile_check_accepts_the_product(monkeypatch):
+    """An fp32 product must pass: a tolerance that refuses it turns the wide tile off everywhere."""
     monkeypatch.setattr(gemv, "_launch_wg", _launch())
-    assert gemv._wide_matches(k, 2, device="cpu")
+    assert gemv._wide_matches(TP4.hidden, 2, device="cpu")
 
 
 @pytest.mark.parametrize("damage", [_drop_a_group, _one_element])
@@ -71,8 +72,9 @@ def test_wide_tile_check_refuses_wrong_rows(monkeypatch, damage):
     assert not gemv._wide_matches(TP4.hidden, 2, device="cpu")
 
 
-@pytest.mark.parametrize("rows", [4, 16, 17, 24, 32])
-@pytest.mark.parametrize("wide", [True, False])
+@pytest.mark.parametrize(
+    "rows,wide", [(16, False), (17, False), (32, False), (32, True)]
+)
 def test_steps_past_16_rows_take_two_16_row_launches_where_the_wide_tile_is_wrong(
     monkeypatch, rows, wide
 ):

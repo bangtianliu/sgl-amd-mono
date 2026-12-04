@@ -175,8 +175,8 @@ instead of holding both GPU runners for hours:
    inside the newest ROCm image: its SGLang commit (`image_sglang.py`;
    `SGLANG_FALLBACK_REF` if Docker Hub cannot be read), the AITER commit that
    SGLang's `docker/rocm.Dockerfile` builds, and the FlyDSL version that AITER
-   pins. Its torch is the CPU build of the version SGLang's metadata pins, not the
-   image's ROCm build. The job fails when AITER's sources do not import. With no
+   pins. Its torch is the version SGLang's metadata pins, not the image's ROCm
+   build. The job fails when AITER's sources do not import. With no
    run on the head after 20 minutes the wait fails: GitHub starts none for a PR
    with merge conflicts, and a first-time contributor's run waits for a
    maintainer's approval in the Actions tab; run the PR test again afterwards.

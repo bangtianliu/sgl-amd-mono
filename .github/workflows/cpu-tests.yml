@@ -116,9 +116,9 @@ jobs:
         with:
           python-version: "3.12"
 
-      # CPU torch first: the newest on the CPU index is the version SGLang's metadata
-      # pins, so SGLang's install keeps it. It is not the image's torch (2.11, a ROCm
-      # build the image holds with a pip constraint): with that version here,
+      # The tests run on the torch SGLang's metadata pins, which SGLang's install
+      # brings (the PyPI wheel, used on CPU), not on the image's torch (2.11, a ROCm
+      # build the image holds with a pip constraint): held to that version here,
       # SGLang's torchvision does not load and a quarter of the tests fail to
       # import. SGLang's own package metadata brings the rest of what its modules
       # import; FlyDSL is the version AITER pins. The CUDA-only kernel libraries that

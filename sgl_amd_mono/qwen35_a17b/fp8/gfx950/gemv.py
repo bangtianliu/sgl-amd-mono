@@ -12,7 +12,9 @@ At decode widths that GEMM walks all of K in one workgroup, so a long K is
 bound by latency, not bandwidth. ``block_fp8_gemv_wg`` reads the same
 preshuffled weight but splits K into slices across the warps of a workgroup,
 one batched fp8 dot per 128-wide group scaled by its activation and weight
-scales as the GEMM does, and adds the slices in fp32 at the end.
+scales as the GEMM does, and adds the slices in fp32 at the end. Its row tile
+is 16 or 32; the 32-row tile is used only where ``wg_wide`` finds it right on
+the Triton build at hand.
 """
 
 from __future__ import annotations
@@ -47,6 +49,13 @@ WG_WARPS = 4
 # preshuffled-weight load), so ``wg_stages`` falls back to 1, the unpipelined loop.
 # 1 is only a fallback: some Triton builds compute it wrongly for M > 16.
 _wg_stages: int | None = None
+# K -> whether the 32-row tile reproduces the product on this Triton build
+# (``wg_wide``). A build can compile it at either ``num_stages`` and still compute
+# rows wrongly, so it is compared with torch once per K; where it is wrong, steps
+# of 17 to 32 rows take two launches of the 16-row tile.
+_wg_wide: dict[int, bool] = {}
+# weight rows of the ``wg_wide`` comparison: 64 workgroups
+WG_PROBE_N = 1024
 
 
 def _shuffled(weight: torch.Tensor) -> bool:
@@ -207,11 +216,28 @@ def block_fp8_gemv_wg(
     if not wg_fits(m, k, weight):
         return block_fp8_gemv_q(x, xq, weight, scale)
     q, q_scale = xq
-    return _launch_wg(q, q_scale, weight, scale, m, x.dtype, wg_stages())
+    stages = wg_stages()
+    if m <= WG_ROWS or wg_wide(k):
+        return _launch_wg(q, q_scale, weight, scale, m, x.dtype, stages)
+    out = torch.empty(m, weight.shape[0], dtype=x.dtype, device=q.device)
+    for lo in range(0, m, WG_ROWS):
+        hi = min(lo + WG_ROWS, m)
+        _launch_wg(
+            q[lo:hi],
+            q_scale[lo:hi],
+            weight,
+            scale,
+            hi - lo,
+            x.dtype,
+            stages,
+            out=out[lo:hi],
+        )
+    return out
 
 
-def _launch_wg(q, q_scale, weight, scale, m, dtype, stages):
-    out = torch.empty(m, weight.shape[0], dtype=dtype, device=q.device)
+def _launch_wg(q, q_scale, weight, scale, m, dtype, stages, out=None):
+    if out is None:
+        out = torch.empty(m, weight.shape[0], dtype=dtype, device=q.device)
     _wg_kernel[(weight.shape[0] // WG_BN,)](
         q,
         q.stride(0),
@@ -264,6 +290,61 @@ def wg_stages() -> int:
             )
             _wg_stages = 1
     return _wg_stages
+
+
+def preshuffle_rows(weight: torch.Tensor) -> torch.Tensor:
+    """fp32 row-major ``[N, K]`` of a (16, 16)-preshuffled FP8 weight."""
+    n, k = weight.shape
+    blocks = weight.float().view(n // 16, k // 32, 2, 16, 16)
+    return blocks.permute(0, 3, 1, 2, 4).reshape(n, k)
+
+
+def _wide_matches(k: int, stages: int, device="cuda") -> bool:
+    """Whether the 32-row tile at K ``k`` equals the product computed by torch:
+    every element within bf16 rounding (twice its half-ulp) of the fp64 sum."""
+    m, n, g = WG_MAX_ROWS, WG_PROBE_N, k // BLOCK
+    gen = torch.Generator().manual_seed(k)
+
+    def fp8(rows):
+        x = torch.randn(rows, k, generator=gen) * 100
+        return x.clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn).to(device)
+
+    q, weight = fp8(m), fp8(n)
+    # column-major, as norm.quant_buffers lays the activation scale out
+    q_scale = (torch.rand(g, m, generator=gen) + 0.5).to(device).t()
+    scale = (torch.rand(n // BLOCK, g, generator=gen) + 0.5).to(device)
+    got = _launch_wg(q, q_scale, weight, scale, m, torch.bfloat16, stages)
+    x = q.float().view(m, g, BLOCK) * q_scale[:, :, None]
+    w = preshuffle_rows(weight).view(n // BLOCK, BLOCK, g, BLOCK)
+    w = w * scale[:, None, :, None]
+    want = x.reshape(m, k).double() @ w.reshape(n, k).double().t()
+    tol = want.abs() * 2.0**-7 + want.square().mean().sqrt() * 1e-3
+    return bool(((got.double() - want).abs() <= tol).all())
+
+
+def wg_wide(k: int) -> bool:
+    """Whether steps of 17 to 32 rows at K ``k`` take the 32-row tile.
+
+    Decided once per process and K by ``_wide_matches``. Call it before CUDA
+    graph capture (the spec's ``_build`` does, for the K of its projections):
+    the comparison launches the kernel and reads the result back. A K first seen
+    under capture takes the 16-row tile.
+    """
+    ok = _wg_wide.get(k)
+    if ok is None:
+        stages = wg_stages()
+        capturing = torch.cuda.is_current_stream_capturing()
+        ok = _wg_wide[k] = not capturing and _wide_matches(k, stages)
+        if not ok:
+            logger.warning(
+                "wg_dot: the 32-row tile at K=%d %s on Triton %s (num_stages=%d); "
+                "steps of 17 to 32 rows take two launches of the 16-row tile",
+                k,
+                "was not checked before graph capture" if capturing else "is wrong",
+                triton.__version__,
+                stages,
+            )
+    return ok
 
 
 def _allow_block_fp8_linear() -> None:

@@ -502,7 +502,7 @@ def _build(model, hf_config, ctx):
     from sglang.srt.runtime_context import get_parallel
 
     from sgl_amd_mono.qwen35_a17b.fp8.gfx950.barrier import PhaseRuntime
-    from sgl_amd_mono.qwen35_a17b.fp8.gfx950.gemv import wg_stages
+    from sgl_amd_mono.qwen35_a17b.fp8.gfx950.gemv import wg_stages, wg_wide
 
     if ctx.isa != "gfx950":
         raise ValueError(f"Qwen3.5 block-FP8 monokernel is gfx950 only, got {ctx.isa}")
@@ -515,8 +515,11 @@ def _build(model, hf_config, ctx):
     _install_block_fp8_linear()
     layout = for_tp(tp)
     device = model.model.embed_tokens.weight.device
-    # Picks the GEMV loop now: its compile check cannot run under graph capture
+    # Picks the GEMV loop and, for each K a projection has, the row tile of steps
+    # past 16 rows now: neither check can run under graph capture
     wg_stages()
+    for k in (layout.hidden, layout.o_k):
+        wg_wide(k)
     runtime = PhaseRuntime(
         int(parallel.tp_rank),
         parallel.tp_group.cpu_group,

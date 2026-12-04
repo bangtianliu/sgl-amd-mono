@@ -171,7 +171,16 @@ class TestMonokernelFault(CustomTestCase):
             tempfile.NamedTemporaryFile("w+", suffix=".err") as err,
         ):
             process = _launch(
-                extra_env={"SGLANG_AMD_MONO_FAULT_INJECT": "1:1:100"},
+                extra_env={
+                    "SGLANG_AMD_MONO_FAULT_INJECT": "1:1:100",
+                    # the stop faults every GPU on purpose: no crash dumps (each
+                    # rank's VRAM to a core file, py-spy of each scheduler, SGLang's
+                    # 60 s core-dump wait), which hold the ranks up past the wait
+                    # for the stop below
+                    "HSA_DISABLE_COREDUMP_ON_EXCEPTION": "1",
+                    "SGLANG_PYSPY_DUMP_BEFORE_CRASH": "0",
+                    "SGLANG_CUDA_COREDUMP_BEFORE_CRASH": "0",
+                },
                 extra_args=["--watchdog-timeout", "600"],
                 log=(out, err),
             )

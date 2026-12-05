@@ -74,6 +74,13 @@ class G(tlx.layout):
     def attr(self, ctx):
         return self.g._to_ir(_Builders.gluon(ctx))
 
+    def to_ir(self, builder, shape=None, element_type=None):
+        """The Gluon attribute, for ``tlx.require_layout`` (uTLX's op builder is a ``GluonOpBuilder``)."""
+        del shape, element_type
+        if isinstance(builder, gluon_ir.GluonOpBuilder):
+            return self.g._to_ir(builder)
+        return self.attr(builder.get_context())
+
     # Methods, not module functions: the JIT dependency scanner does not follow a parameter's attributes.
     def bases(self, shape):
         return linear_bases(self.g, shape)
@@ -100,6 +107,9 @@ def pin(x, L, _semantic=None):
     """``x`` pinned to layout ``L``: a Gluon layout object (``G``) or a TLX layout (``tlx.require_layout``)."""
     L = tl.core._unwrap_if_constexpr(L)
     x = _semantic.to_tensor(x)
+    if not hasattr(_semantic.builder, "create_require_layout"):
+        # uTLX: no require-layout builder op; tlx.require_layout takes the same encoding, without the pin.
+        return tlx.require_layout(x, L, _semantic=_semantic)
     if isinstance(L, G):
         attr = L.attr(x.handle.get_context())
     elif isinstance(L, tlx.layout):
@@ -114,6 +124,9 @@ def pin(x, L, _semantic=None):
 def local_load(src, L, _semantic=None):
     """Load a TLX shared-memory buffer into Gluon layout object ``L`` (a ``G``)."""
     L = tl.core._unwrap_if_constexpr(L)
+    if not hasattr(_semantic.builder, "create_require_layout"):
+        # uTLX: its local_load(layout=) is a load and a conversion to ``L``.
+        return tlx.local_load(src, layout=L, _semantic=_semantic)
     enc = L.attr(src.handle.get_context())
     out = _semantic.builder.create_local_load(src.handle, None, layoutEncoding=enc, syncedViaAsyncWait=False,
                                               rematerializeCoordinates=False, rematerializeCoordinatesGroup=None)

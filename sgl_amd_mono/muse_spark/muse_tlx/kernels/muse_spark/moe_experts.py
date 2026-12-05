@@ -28,6 +28,7 @@ import triton.language.extra.tlx as tlx
 from triton.experimental.gluon.language.amd.cdna4 import get_mfma_scale_layout
 
 from .. import schedule
+from .._tlx import swizzled_linear
 from ..glayouts import G, local_load, pin
 
 TOP_K = tl.constexpr(8)
@@ -158,8 +159,9 @@ L_B_LD = tl.constexpr(G(gl.BlockedLayout([16, 1], [4, 16], [1, 8], [0, 1])))
 # have no __eq__ (a global would read as changed since the compile).
 @triton.constexpr_function
 def b_smem():
-    return tlx.swizzled_shared_layout_encoding(vectorSize=16, perPhase=1, maxPhase=1, order=[0, 1], numCTAs=[1, 1],
-                                               numCTAsPerCGA=[1, 1], numCTASplit=[1, 1], numCTAOrder=[0, 1])
+    """The ex1 prefetch buffer: ``vec = 16`` swizzled (no phases), as a shared-linear layout so that uTLX keeps it
+    and its copies stay direct to LDS."""
+    return swizzled_linear(16, 1, 1, [0, 1], [64, BLOCK_N])
 
 # A slot's 16 row picks in LDS (ex2, past one row): a row a wave.
 L_PICKS_ROW = tl.constexpr(G(gl.BlockedLayout([1, 1], [1, 64], [NW, 1], [1, 0])))

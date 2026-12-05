@@ -148,3 +148,15 @@ def asm_void(ASM: tl.constexpr):
 def shared(shape: tl.constexpr, dtype: tl.constexpr, layout: tl.constexpr):
     """One LDS buffer of ``shape`` and ``dtype`` in shared layout ``layout``."""
     return tlx.local_view(tlx.local_alloc(shape, dtype, 1, layout=layout), 0)
+
+
+@triton.constexpr_function
+def swizzled_linear(vec, per_phase, max_phase, order, shape):
+    """The shared layout ``SwizzledSharedLayout(vec, per_phase, max_phase, order)`` of a ``shape`` buffer, as a
+    ``tlx.shared_linear_layout_encoding`` with the same offset bases. uTLX's ``local_alloc(layout=)`` keeps only
+    padded and shared-linear encodings as given and lets its layout pass choose any other."""
+    import triton.experimental.gluon.language as gl
+    b = getattr(_GluonBuilder, "get")()
+    ll = b.to_linear_layout(gl.SwizzledSharedLayout(int(vec), int(per_phase), int(max_phase),
+                                                    [int(o) for o in order])._to_ir(b), [int(d) for d in shape])
+    return tlx.shared_linear_layout_encoding(ll.offset_bases, ll.block_bases, alignment=16)

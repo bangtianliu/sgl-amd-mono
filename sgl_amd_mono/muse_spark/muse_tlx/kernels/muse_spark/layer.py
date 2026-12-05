@@ -263,10 +263,11 @@ def launch_layer(scratch, step, layer, bases, attn_ops, moe_ops, tap, tap_slot, 
                 attn_splits(full, rows, multi_req), 0 if full else window, not full, tap is not None, whole_rows,
                 bf16_experts, kv_page, multi_req)
 
-    kernel = tlx_muse_spark_layer_gfx950.warmup(*kernel_args((0, 0)), num_warps=8, grid=(plan.grid, ),
-                                                **sched_compile_options())
+    # FP fusion is passed explicitly: both compilers fuse by default today, and upstream Triton turns that default
+    # off in 3.10, which would change the numerics silently on a Triton bump.
+    options = dict(num_warps=8, enable_fp_fusion=True, **sched_compile_options())
+    kernel = tlx_muse_spark_layer_gfx950.warmup(*kernel_args((0, 0)), grid=(plan.grid, ), **options)
     if compile_only:
         return kernel
-    tlx_muse_spark_layer_gfx950[(plan.grid, )](*kernel_args(code_warm.text_range(kernel)), num_warps=8,
-                                               **sched_compile_options())
+    tlx_muse_spark_layer_gfx950[(plan.grid, )](*kernel_args(code_warm.text_range(kernel)), **options)
     return kernel

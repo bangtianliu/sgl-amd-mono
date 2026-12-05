@@ -436,7 +436,9 @@ def _bf_once(t):
     cast rounds through FP32 (twice) in some builds and on some devices, and a value the
     two roundings part changes an e4m3 K element by up to 2 ULPs."""
     mag = t.abs()
-    assert ((mag == 0) | ((mag >= 2.0**-126) & (mag < 2.0**128))).all(), "not a BF16 normal"
+    assert ((mag == 0) | ((mag >= 2.0**-126) & (mag < 2.0**128))).all(), (
+        "not a BF16 normal"
+    )
     b = t.view(torch.int64)  # 45 of FP64's 52 mantissa bits past BF16's 7
     b = (b + ((1 << 44) - 1) + ((b >> 45) & 1)) & ~((1 << 45) - 1)
     return b.view(F64)

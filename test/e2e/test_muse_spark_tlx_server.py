@@ -33,9 +33,16 @@ from sglang.test.test_utils import (
 
 # The checkpoint is ~470 GB, and the build compiles every launch variant at startup.
 LAUNCH_TIMEOUT = 3600
-# Provisional, for gross failures only: set both from the first runs.
+# The normal path scores 0.980 at 1, 8 and 16 requests (Meta's stack, the same
+# sampling), the monokernel 0.985 to 1.000 (0.985 here at 20); 0.95 is three
+# standard errors (200 questions) under the normal path, for gross failures.
 GSM8K_BOUND = 0.95
-KL_BOUND = 0.06
+# Decode vs prefill mean KL at 1/3/8/9/16 rows (MI355X, fbtriton): normal path
+# 0.012/0.010/0.017/0.013/0.036, monokernel 0.005/0.011/0.013/0.010/0.031, each
+# the same in a second run. The 16-row figure is carried by one LongBench prompt
+# (the tenth) that scores 0.18 to 0.25 on either path, alone or batched. About
+# twice the normal path's worst batch.
+KL_BOUND = 0.07
 # The startup line that says the routing is live.
 RUNS = re.compile(
     r"monokernel muse_spark_tlx on gfx950 runs decode steps of batch size "

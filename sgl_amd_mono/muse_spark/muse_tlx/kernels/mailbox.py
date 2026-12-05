@@ -28,7 +28,7 @@ import triton.language as tl
 import triton.language.extra.tlx as tlx
 
 from . import schedule
-from ._tlx import aggregate, asm_in_layout, asm_multi, asm_void, barrier, lanes, utlx
+from ._tlx import aggregate, asm_in_layout, asm_multi, asm_void, barrier, lanes, utlx, where_in_layout
 from .glayouts import as_linear, blocked, elems, pin
 from .plan import LAYER_SLOTS as _SLOTS
 
@@ -415,7 +415,7 @@ class Peers:
         W: tl.constexpr = self.deltas.shape[0]
         delta = tl.zeros(ptrs.shape, tl.int64)
         for p in tl.static_range(W):
-            delta = tl.where(tl.minimum(peers, W - 1) == p, self._delta(p), delta)
+            delta = where_in_layout(tl.minimum(peers, W - 1) == p, self._delta(p), delta)
         return (ptrs.to(tl.int64) + delta).to(ptrs.dtype)
 
 
@@ -429,7 +429,7 @@ def load_peers(bases, rank: tl.constexpr, parity, WORLD: tl.constexpr):
     i = pin(tl.arange(0, WORLD), _peer_layout(WORLD, tlx.num_warps()))
     b = tl.zeros([WORLD], tl.int64)
     for k in tl.static_range(WORLD):
-        b = tl.where(i == k, tl.load(bases + k), b)
+        b = where_in_layout(i == k, tl.load(bases + k), b)
     return Peers(b - tl.load(bases + rank), rank, parity)
 
 

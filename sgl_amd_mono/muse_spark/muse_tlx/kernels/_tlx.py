@@ -250,6 +250,84 @@ def local_reshape(src, shape, _semantic=None):
     return tlx.buffered_tensor(handle, src.type.scalar, shape, src.type.num, src.type.storage, layout)
 
 
+# --- One layout for an elementwise op's operands on uTLX --------------------------------------------------------------
+# fbtriton's layout fixup gives every operand of an elementwise op the layout of the op's pinned operand. uTLX's
+# semantic only does so for a plain operand of the carrier's shape (a binary op, a select's arms and condition): a
+# scalar select arm is splatted without the layout, tl.fma's operands are left as they are, and two operands pinned in
+# different layouts (or one that matches only after a broadcast) stay apart, which the verifier rejects. The helpers
+# below put the operands in one layout on uTLX: the first pinned operand's, as fbtriton's fixup would convert them.
+# Under fbtriton they are the plain call and emit nothing more.
+
+
+def _encoding(v):
+    """The encoding part of a tensor's IR type (``#...``), without the shape and element type; None if it has none."""
+    t = str(v.handle.get_type())
+    i = t.find(", ")
+    return t[i + 2:-1] if t.startswith("tensor<") and i >= 0 else None
+
+
+def _same_layout(vals, _semantic):
+    """uTLX: each block tensor of ``vals`` of the shape of the first that carries a layout, in that one's layout (the
+    others, scalars and Python numbers, as they are)."""
+    from utlx_plugin.compiler.semantic import _has_layout, _promote_value
+    from utlx_plugin.layout_ops import _require
+    vals = [_promote_value(v) for v in vals]
+    carrier = next((v for v in vals if _has_layout(v)), None)
+    if carrier is None:
+        return vals
+    shape = list(carrier.type.shape)
+    out = []
+    for v in vals:
+        if (isinstance(getattr(v, "type", None), tl.block_type) and v is not carrier and list(v.type.shape) == shape
+                and (not _has_layout(v) or _encoding(v) != _encoding(carrier))):
+            v = _require(_semantic, v, carrier)
+        out.append(v)
+    return out
+
+
+@tl.core.builtin
+def where_in_layout(condition, x, y, _semantic=None):
+    """``tl.where(condition, x, y)``. On uTLX the condition and both arms are first broadcast to one shape and put in
+    the layout of the first of ``x``, ``y``, ``condition`` that carries one; a scalar arm (a Python number or a 0-d
+    tensor, such as a ``tl.sum``) is splatted in that layout."""
+    if not _utlx_host():
+        return tl.where(condition, x, y, _semantic=_semantic)
+    from utlx_plugin.compiler.semantic import _has_layout, _promote_value
+    from utlx_plugin.layout_ops import _require
+    uw = tl.core._unwrap_if_constexpr
+    condition = _semantic.to_tensor(uw(condition))
+    condition, x, y = (_promote_value(uw(v)) for v in (condition, x, y))
+    blocks = [v for v in (condition, x, y) if isinstance(v, tl.tensor) and v.type.is_block()]
+    if len(blocks) > 1 and any(_has_layout(v) for v in blocks):
+        shape = [int(d) for d in blocks[0].type.shape]
+        for v in blocks[1:]:
+            shape = [a if b == 1 else b for a, b in zip(shape, [int(d) for d in v.type.shape])]
+
+        def bcast(v):
+            if isinstance(v, tl.tensor) and v.type.is_block() and [int(d) for d in v.type.shape] != shape:
+                return _promote_value(_semantic.broadcast_impl_shape(v, shape))
+            return v
+
+        condition, x, y = bcast(condition), bcast(x), bcast(y)
+        tensors = [v if isinstance(v, tl.tensor) else None for v in (x, y, condition)]
+        unified = iter(_same_layout([v for v in tensors if v is not None], _semantic))
+        x, y, condition = [next(unified) if t is not None else v for t, v in zip(tensors, (x, y, condition))]
+    carrier = next((v for v in (x, y, condition) if _has_layout(v)), None)
+    if carrier is not None:
+        shape = list(carrier.type.shape)
+        if not isinstance(x, tl.tensor) and not isinstance(y, tl.tensor):
+            # Both arms Python numbers: typed as the select would type them.
+            x, y = _semantic.binary_op_type_checking_impl(_semantic.to_tensor(x), _semantic.to_tensor(y))
+
+        def splat(v):
+            if isinstance(v, tl.tensor) and not v.type.is_block():
+                return _require(_semantic, _semantic.splat(v, shape), carrier)
+            return v
+
+        x, y = splat(x), splat(y)
+    return tl.where(condition, x, y, _semantic=_semantic)
+
+
 @triton.constexpr_function
 def utlx():
     """Whether ``tlx`` is uTLX (upstream Triton's TLX plugin, which has the ``layout_ops`` module) rather than

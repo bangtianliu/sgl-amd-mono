@@ -46,7 +46,8 @@ import triton.language.extra.tlx as tlx
 from .. import mx, schedule
 from ..fp8 import e4m3_bits
 from .._scheduling import wave_uniform_i32
-from .._tlx import barrier, dot_operand, glayout, local_reshape, mfma, next_pow2, regs_per_thread, slice_of
+from .._tlx import (barrier, dot_operand, glayout, local_reshape, mfma, next_pow2, regs_per_thread, slice_of,
+                    where_in_layout)
 from ..plan import Stage, placement
 from .dims import GATE_ROW, HEAD_DIM, K_ROW, KV_HEADS, Q_HEADS, QKVG, V_ROW
 from .qkvg import PROJ_WORDS
@@ -201,8 +202,8 @@ def _pair_values(got, e, AX: tl.constexpr):
     """(even, odd) BF16-rounded values (FP32) from the polled partial sums of :func:`_pair_index`: half 0 plus half
     1."""
     x = got.to(tl.float32, bitcast=True)
-    lo = tl.sum(tl.where(e % 2 == 0, x, 0.0), axis=AX)
-    hi = tl.sum(tl.where(e % 2 == 1, x, 0.0), axis=AX)
+    lo = tl.sum(where_in_layout(e % 2 == 0, x, 0.0), axis=AX)
+    hi = tl.sum(where_in_layout(e % 2 == 1, x, 0.0), axis=AX)
     return lo.to(tl.bfloat16).to(tl.float32), hi.to(tl.bfloat16).to(tl.float32)
 
 
@@ -811,7 +812,7 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
         q_lo, q_hi = tl.fma(q_lo, cq, -(q_hi * sq)), tl.fma(q_hi, cq, q_lo * sq)
         k_lo, k_hi = tl.fma(k_lo, ck, -(k_hi * sk)), tl.fma(k_hi, ck, k_lo * sk)
     q = tl.reshape(tl.join(q_lo, q_hi), [QM, HEAD])
-    q = tl.where(tl.arange(0, QM)[:, None] < C * GROUP, q, 0.0)
+    q = where_in_layout(tl.arange(0, QM)[:, None] < C * GROUP, q, 0.0)
     q = tlx.require_layout(q.to(tl.bfloat16), q_layout)
     v_lo, v_hi = _pair_values(got_v, eq, 2)
     # The launch's k and v as the cache holds them: rounded once to its dtype.

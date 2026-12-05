@@ -28,7 +28,7 @@ import triton.language as tl
 import triton.language.extra.tlx as tlx
 
 from .. import bf16, mx, schedule
-from .._tlx import linear_layout
+from .._tlx import linear_layout, where_in_layout
 from ..glayouts import as_linear, blocked, convert, pin, sliced
 from ..plan import Stage, placement
 from .dims import HIDDEN, Q, WORLD
@@ -204,13 +204,13 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, RANK: tl.constexpr):
     bb_hi = beta_hi * hi
     lanes: tl.constexpr = blocked([1], [64], [nw], [0])
     q = pin(tl.arange(0, SUMS), lanes)
-    sums = tl.where(
+    sums = where_in_layout(
         q == 0,
         tl.sum(lo * lo + hi * hi, axis=0),
-        tl.where(
+        where_in_layout(
             q == 1,
             tl.sum(bb_lo * bb_lo + bb_hi * bb_hi, axis=0),
-            tl.where(
+            where_in_layout(
                 q == 2,
                 tl.sum(ah_lo * bb_lo + ah_hi * bb_hi, axis=0),
                 tl.sum(ah_lo * ah_lo + ah_hi * ah_hi, axis=0),

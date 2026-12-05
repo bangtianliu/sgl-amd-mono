@@ -28,7 +28,7 @@ import triton.language.extra.tlx as tlx
 from triton.experimental.gluon.language.amd.cdna4 import get_mfma_scale_layout
 
 from .. import schedule
-from .._tlx import asm_multi, swizzled_linear
+from .._tlx import asm_multi, swizzled_linear, where_in_layout
 from ..glayouts import G, local_load, pin
 
 TOP_K = tl.constexpr(8)
@@ -364,7 +364,7 @@ def _wide_slots(ids, RP: tl.constexpr):
     T2: tl.constexpr = _sl(2, L3)
     p2 = pin(tl.broadcast_to(ar(NP, _sl(1, T2))[:, None], [NP, RP]), T2)
     r2 = pin(tl.broadcast_to(ar(RP, _sl(0, T2))[None, :], [NP, RP]), T2)
-    seen = tl.max(pin(tl.where((r2 < p2 // TOP_K) & (table >= 0), 1, 0), T2), axis=1)
+    seen = tl.max(pin(where_in_layout((r2 < p2 // TOP_K) & (table >= 0), 1, 0), T2), axis=1)
     owner = cvt(1 - seen, L_LANES)
     PQ: tl.constexpr = L_WIDE_PQ
     pp = pin(tl.broadcast_to(ar(NP, _sl(1, PQ))[:, None], [NP, NP]), PQ)
@@ -632,7 +632,7 @@ def ex1_first_experts(mb, task, task2):
     ``lane``, so it is read from ``route`` without waiting for the slot table, and the first weight loads need not
     wait behind the slot-table stage."""
     i = ar(2, L_LANES)
-    first = tl.where(i == 0, task // (NB1 * KSPLIT), task2 // (NB2 // EX2_BLOCKS))
+    first = where_in_layout(i == 0, task // (NB1 * KSPLIT), task2 // (NB2 // EX2_BLOCKS))
     firsts = mb.poll_pinned("route", first, L_LANES)
     e1 = tl.max(tl.where(i == 0, firsts, -1), axis=0)
     e2 = tl.max(tl.where(i == 1, firsts, -1), axis=0)
@@ -740,7 +740,7 @@ def _ex1_slot(mb, task, a, tiles, union, expert):
     m = ar(M_DUP, _sl(1, L_P1_PUT))
     k = pin(tl.full([M_DUP], -1, tl.int32), _sl(1, L_P1_PUT))
     for r in tl.static_range(R):
-        k = tl.where(m == r, picks[r], k)
+        k = where_in_layout(m == r, picks[r], k)
     n = pin(tl.broadcast_to(ar(BLOCK_N, _sl(0, L_P1_PUT))[None, :], [M_DUP, BLOCK_N]), L_P1_PUT)
     kk = pin(tl.broadcast_to(k[:, None], [M_DUP, BLOCK_N]), L_P1_PUT)
     mm = pin(tl.broadcast_to(m[:, None], [M_DUP, BLOCK_N]), L_P1_PUT)
@@ -878,7 +878,7 @@ def _ex2_gather_lane(mb, union, lane, S: tl.constexpr, KEEP_PICKS: tl.constexpr,
     SH: tl.constexpr = [S, NP, RP]
     j = ar(S, _sl(1, _sl(2, L3)))[:, None, None]
     want = pin(tl.broadcast_to(lane + (K0 + j) * LANES, SH), L3)
-    want = pin(tl.where(want < count, want, lane), L3)
+    want = pin(where_in_layout(want < count, want, lane), L3)
     own = pin(tl.broadcast_to(cvt(owner, PLs)[None, :, None], SH), L3)
     mine = pin(tl.broadcast_to(cvt(slot, PLs)[None, :, None], SH), L3)
     t3 = pin(tl.broadcast_to(cvt(table, _sl(0, L3))[None, :, :], SH), L3)

@@ -3,6 +3,7 @@ in place of the FlyDSL one (and the FlyDSL one by default), the configurations i
 and refuses before load, and the runner's host glue (the rows' key counts and write
 slots, stage 0, the steps of several requests on the model's own forward)."""
 
+import importlib.util
 import os
 from types import SimpleNamespace
 from unittest import mock
@@ -124,6 +125,29 @@ def test_tlx_is_required():
     assert _config_reasons("fp8_e4m3", 16, has_tlx=False) == [
         "needs TLX (triton.language.extra.tlx: fbtriton or uTLX)"
     ]
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [object(), None],
+    ids=["fbtriton: a module with a spec", "uTLX: added at import, no spec"],
+)
+def test_tlx_is_found_by_importing_it(spec):
+    """fbtriton ships ``triton.language.extra.tlx`` as a module; uTLX (triton-ext) adds
+    it through Triton's extension hook, so ``find_spec`` finds nothing there. Either way
+    the import works, and that is what counts."""
+    with (
+        mock.patch.object(tlx.importlib, "import_module", return_value=object()),
+        mock.patch.object(importlib.util, "find_spec", return_value=spec),
+    ):
+        assert tlx._has_tlx()
+
+
+def test_no_tlx_without_the_import():
+    with mock.patch.object(
+        tlx.importlib, "import_module", side_effect=ModuleNotFoundError("tlx")
+    ):
+        assert not tlx._has_tlx()
 
 
 def test_another_draft_block_is_refused():

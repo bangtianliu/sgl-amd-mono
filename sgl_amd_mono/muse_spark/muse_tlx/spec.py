@@ -22,7 +22,7 @@ the first bind builds the expert slices (``experts``).
 
 from __future__ import annotations
 
-import importlib.util
+import importlib
 
 try:
     from sglang.kernels.plugin_kernels.amd.spec import (
@@ -111,10 +111,14 @@ _TLX_KV = frozenset(
 
 
 def _has_tlx() -> bool:
+    """Whether ``triton.language.extra.tlx`` imports. fbtriton ships it as a module; uTLX
+    (triton-ext) adds it at import through Triton's extension hook, so ``find_spec``
+    finds nothing there and only an import tells."""
     try:
-        return importlib.util.find_spec("triton.language.extra.tlx") is not None
-    except ModuleNotFoundError:
+        importlib.import_module("triton.language.extra.tlx")
+    except ImportError:
         return False
+    return True
 
 
 def _config_disable_reasons(cfg, hf_config) -> list[str]:

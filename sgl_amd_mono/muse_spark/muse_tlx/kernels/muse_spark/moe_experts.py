@@ -439,10 +439,11 @@ def _w_offset(w_expert_off, k_pack, n_col, n_phys):
     k_block = k_in_block // 64
     n_in_sub = n_in_block % 16
     n_block = n_in_block // 16
-    in_tile = (n_block.to(tl.int64) * 2048 + k_block.to(tl.int64) * 1024 + k_quad.to(tl.int64) * 256 +
-               n_in_sub.to(tl.int64) * 16 + k_within.to(tl.int64))
+    # In int32: the caller truncates to the 32-bit buffer offset, and upstream Triton's axis analysis loses the
+    # 16-byte contiguity of an offset built in int64 and truncated (a tile load becomes byte loads).
+    in_tile = n_block * 2048 + k_block * 1024 + k_quad * 256 + n_in_sub * 16 + k_within
     n_tiles = n_phys // 128
-    tile_id = (k_pack // 128).to(tl.int64) * n_tiles + (n_col // 128).to(tl.int64)
+    tile_id = (k_pack // 128) * n_tiles + (n_col // 128)
     return w_expert_off + tile_id * (128 * 128) + in_tile
 
 
@@ -465,7 +466,7 @@ def _load_b(w, ws, expert, stride_we, stride_se, stride_slin, stride_snb, n0, kt
     sk = ar(4, _sl(0, L_B_SCALE))[None, :]
     on = active & (expert >= 0)
     expert = tl.maximum(expert, 0)
-    w_off = expert.to(tl.int64) * stride_we
+    w_off = expert * stride_we  # int32, as in _w_offset
     s_off = expert.to(tl.int64) * stride_se
     tiles = ()
     for i in tl.static_range(KT):
@@ -660,7 +661,7 @@ def ex1_prefetch(mb, task, active, union, w13, stride_we):
         ks = task % KSPLIT
         expert = _slot_expert(union, lane + LANES)
         on = active & (expert >= 0)
-        w_off = tl.maximum(expert, 0).to(tl.int64) * stride_we
+        w_off = tl.maximum(expert, 0) * stride_we  # int32, as in _w_offset
         bk = ar(64, _sl(1, L_B_LD))[:, None]
         bn = blk * BLOCK_N + ar(BLOCK_N, _sl(0, L_B_LD))[None, :]
         mask = pin(tl.broadcast_to((bk >= 0) & on, [64, BLOCK_N]), L_B_LD)

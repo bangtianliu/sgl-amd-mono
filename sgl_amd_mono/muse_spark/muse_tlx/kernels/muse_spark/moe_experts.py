@@ -154,9 +154,13 @@ L_PAIRS4 = tl.constexpr(G(gl.BlockedLayout([1, 1, 2, 2], [1, 64, 1, 1], [NW, 1, 
 # layer, so the layer never takes it.
 EX1_PREFETCH_ROWS = tl.constexpr(16)
 L_B_LD = tl.constexpr(G(gl.BlockedLayout([16, 1], [4, 16], [1, 8], [0, 1])))
-B_SMEM = tl.constexpr(tlx.swizzled_shared_layout_encoding(vectorSize=16, perPhase=1, maxPhase=1, order=[0, 1],
-                                                          numCTAs=[1, 1], numCTAsPerCGA=[1, 1], numCTASplit=[1, 1],
-                                                          numCTAOrder=[0, 1]))
+# A function, not a module global: the JIT re-checks a global constexpr by equality, and uTLX's shared encodings
+# have no __eq__ (a global would read as changed since the compile).
+@triton.constexpr_function
+def b_smem():
+    return tlx.swizzled_shared_layout_encoding(vectorSize=16, perPhase=1, maxPhase=1, order=[0, 1], numCTAs=[1, 1],
+                                               numCTAsPerCGA=[1, 1], numCTASplit=[1, 1], numCTAOrder=[0, 1])
+
 # A slot's 16 row picks in LDS (ex2, past one row): a row a wave.
 L_PICKS_ROW = tl.constexpr(G(gl.BlockedLayout([1, 1], [1, 64], [NW, 1], [1, 0])))
 
@@ -665,7 +669,7 @@ def ex1_prefetch(mb, task, active, union, w13, stride_we):
         bk = ar(64, _sl(1, L_B_LD))[:, None]
         bn = blk * BLOCK_N + ar(BLOCK_N, _sl(0, L_B_LD))[None, :]
         mask = pin(tl.broadcast_to((bk >= 0) & on, [64, BLOCK_N]), L_B_LD)
-        pre = tlx.local_alloc((64, BLOCK_N), tl.uint8, KT, layout=B_SMEM)
+        pre = tlx.local_alloc((64, BLOCK_N), tl.uint8, KT, layout=b_smem())
         for t in tl.static_range(KT):
             offs = pin(_w_offset(w_off, (ks * KT + t) * 64 + bk, bn, W13_N).to(tl.int32), L_B_LD)
             tlx.buffer_load_to_local(tlx.local_view(pre, t), w13, offs, mask=mask, cache_modifier=".cg",

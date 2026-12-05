@@ -317,6 +317,63 @@ def test_a_launch_of_too_many_requests_is_refused():
         )  # fmt: skip
 
 
+# ------------------------------------------------------------------ fail-stop test hook
+@pytest.mark.parametrize(
+    "spec,rank,want",
+    [
+        ("", 1, None),
+        ("1:1:3", 1, (1, 3)),
+        ("1:1:3", 0, None),  # another rank's injection
+        ("2:1", 2, (1, 0)),  # ``after`` defaults to 0
+        ("3:1:", 3, (1, 0)),
+    ],
+)
+def test_the_fault_injection_parses_guards_format(monkeypatch, spec, rank, want):
+    monkeypatch.setenv("SGLANG_AMD_MONO_FAULT_INJECT", spec)
+    assert R.fault_injection(rank) == want
+    try:  # the FlyDSL runners' parse, where FlyDSL imports
+        from sgl_amd_mono.common.guard import fault_injection
+    except ImportError:
+        return
+    assert fault_injection(rank) == want
+
+
+def test_a_fault_site_the_tlx_runner_does_not_have_is_refused(monkeypatch):
+    monkeypatch.setenv("SGLANG_AMD_MONO_FAULT_INJECT", "1:2:3")
+    assert R.fault_injection(0) is None  # not this rank's: nothing to refuse
+    with pytest.raises(ValueError, match="one site is 1"):
+        R.fault_injection(1)
+
+
+@pytest.mark.parametrize("spec,skipped", [(None, []), ("1:1:2", [2]), ("0:1:2", []), ("1:1:0", [0])])  # fmt: skip
+def test_the_fault_armed_rank_skips_exactly_its_launch_after_after_launches(
+    monkeypatch, spec, skipped
+):
+    """The armed rank (``_kernel_runner``'s rank 1) enqueues no kernel for launch ``after``
+    (launches counted from 0 over steps and layers), then launches as before: its next
+    launch waits on peers that stopped at that one. Other ranks are not armed."""
+    if spec is None:
+        monkeypatch.delenv("SGLANG_AMD_MONO_FAULT_INJECT", raising=False)
+    else:
+        monkeypatch.setenv("SGLANG_AMD_MONO_FAULT_INJECT", spec)
+    r, _, batch = _kernel_runner(layers=4, rows=1)
+    for w in r.layers.values():
+        w.kernel_args = lambda **ops: (ops, None)
+    called = []
+    stream = torch.zeros(1, R.HIDDEN)
+    attn = torch.zeros(1, R.HIDDEN, dtype=torch.bfloat16)
+    with mock.patch.object(r, "_call", side_effect=lambda i, **kw: called.append(r.launches - 1)):  # fmt: skip
+        for _ in range(3):  # 3 steps of kernel layers 1 and 2: launches 0 .. 5
+            for i in (1, 2):
+                r.launch(
+                    i=i, rows=1, q_len=1, positions=None, forward_batch=batch,
+                    stream=stream, attn_input=attn, pre_norm_dtype=None,
+                )  # fmt: skip
+            r.end_step()
+    assert r.launches == 6
+    assert called == [n for n in range(6) if n not in skipped]
+
+
 def test_the_build_compiles_both_kinds_whole_and_owned_for_each_width():
     r, _, _ = _kernel_runner(layers=6)
     # decode: 1 to 16 one-token requests (chain 1); DFlash2 verify: one request of 8 rows

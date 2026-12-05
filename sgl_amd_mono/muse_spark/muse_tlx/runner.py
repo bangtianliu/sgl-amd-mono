@@ -55,6 +55,14 @@ kernel's compiled binaries grew (``jit_entries``).
 
 ``SGLANG_AMD_MONO_MUSE_KERNELS=0`` (stage 0) runs every layer on SGLang's modules
 through this runner.
+
+The fail-stop test hook (``SGLANG_AMD_MONO_FAULT_INJECT=rank:site[:after]``, the format
+of ``common/guard.fault_injection``) is host-side here, so the kernels compile the same
+with it or without it: at site ``FAULT_SKIP_LAUNCH`` the armed rank enqueues no kernel
+for its launch after ``after`` launches (``fault_skip``). Its peers' polls for that
+launch then trap at their deadline, and the armed rank's next launch traps waiting for
+them. The count is of ``_launch_layer`` calls, eager or captured: a graph captured
+around the skipped launch replays without it.
 """
 
 from __future__ import annotations
@@ -170,6 +178,27 @@ def sglang_reads_stored_experts() -> bool:
 
 CHECK = os.environ.get("SGLANG_AMD_MONO_CHECK", "0") == "1"
 
+# SGLANG_AMD_MONO_FAULT_INJECT's one site in the TLX runner: the armed rank skips a launch
+FAULT_SKIP_LAUNCH = 1
+
+
+def fault_injection(rank: int) -> tuple[int, int] | None:
+    """This rank's test fault injection from ``SGLANG_AMD_MONO_FAULT_INJECT``
+    (``rank:site[:after]``): (site, after), or None. ``common/guard.fault_injection``'s
+    parse, repeated here because guard imports FlyDSL, which a TLX image may not have."""
+    spec = os.environ.get("SGLANG_AMD_MONO_FAULT_INJECT", "")
+    if not spec:
+        return None
+    r, site, after = (spec.split(":") + ["0", "0"])[:3]
+    if int(r) != rank:
+        return None
+    if int(site or 0) != FAULT_SKIP_LAUNCH:
+        raise ValueError(
+            f"SGLANG_AMD_MONO_FAULT_INJECT={spec}: the TLX runner's one site is "
+            f"{FAULT_SKIP_LAUNCH} (skip a launch)"
+        )
+    return int(site), int(after or 0)
+
 
 def capturing() -> bool:
     return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
@@ -274,6 +303,9 @@ class MuseTlxRunner:
         self.kv = kv
         self.deadline_s = None
         self.retries = DEFAULT_RETRIES
+        # the fail-stop test hook (``fault_skip``) and the launches it counts
+        self.fault = fault_injection(rank)
+        self.launches = 0
         self.step = torch.zeros(1, dtype=torch.int32, device=self.device)
         # check mode's attention isolation reads q / o (``spec._Built._attn_check``,
         # a no-op for TLX: the launch keeps them in its mailboxes)
@@ -550,8 +582,22 @@ class MuseTlxRunner:
         self, i: int, *, rows: int, chain: int, whole: bool, **operands
     ) -> None:
         """Layer ``i``'s persistent launch on the current stream (graph capturable)."""
+        if self.fault_skip():
+            return
         w = self.layers[i]
         self._call(i, full=w.full, rows=rows, chain=chain, whole=whole, ops=w.kernel_args(**operands), compile_only=False)  # fmt: skip
+
+    def fault_skip(self) -> bool:
+        """Count a launch; whether the fail-stop test hook skips it: on the armed rank,
+        the launch after ``after`` launches (``SGLANG_AMD_MONO_FAULT_INJECT``)."""
+        n, self.launches = self.launches, self.launches + 1
+        if self.fault is None or n != self.fault[1]:
+            return False
+        logger.warning(
+            "Muse Spark TLX monokernels: rank %d skips launch %d (SGLANG_AMD_MONO_FAULT_INJECT)",
+            self.rank, n,
+        )  # fmt: skip
+        return True
 
     def set_deadline(self, seconds: float) -> None:
         """Every wait's deadline: the polls' retries (``retries_for``), compiled in."""

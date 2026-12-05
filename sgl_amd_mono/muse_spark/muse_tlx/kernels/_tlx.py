@@ -194,3 +194,10 @@ def local_reshape(src, shape, _semantic=None):
     handle = _semantic.builder.create_memdesc_reshape(src.handle, shape)
     layout = tlx.swizzled_shared_layout_encoding.make_default(len(shape))
     return tlx.buffered_tensor(handle, src.type.scalar, shape, src.type.num, src.type.storage, layout)
+
+
+@triton.constexpr_function
+def utlx():
+    """Whether ``tlx`` is uTLX (upstream Triton's TLX plugin, which has the ``layout_ops`` module) rather than
+    fbtriton's."""
+    return hasattr(tlx, "layout_ops")

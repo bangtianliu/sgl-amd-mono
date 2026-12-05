@@ -11,8 +11,12 @@ _SCHED_LIBRARY_PATH = str(Path(__file__).with_name("sched_barrier.ll"))
 
 
 def sched_compile_options() -> dict:
-    """Launch options for kernels that use :func:`wave_uniform_i32`."""
-    return {"extern_libs": {_SCHED_LIBRARY_NAME: _SCHED_LIBRARY_PATH}}
+    """Launch options for kernels that use :func:`wave_uniform_i32`.
+
+    ``amdgpu-agpr-alloc=0,0`` keeps the whole register file arch VGPRs. fbtriton infers it for these kernels (they use
+    no AGPRs); upstream Triton does not, and LLVM then splits the file 128 VGPRs / 128 AGPRs."""
+    return {"extern_libs": {_SCHED_LIBRARY_NAME: _SCHED_LIBRARY_PATH},
+            "llvm_fn_attrs": (("amdgpu-agpr-alloc", "0,0"), )}
 
 
 @tl.core.extern

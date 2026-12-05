@@ -22,7 +22,7 @@ import triton.language as tl
 import triton.language.extra.tlx as tlx
 
 from .. import schedule
-from .._tlx import asm_multi
+from .._tlx import asm_multi, fma_in_layout
 from ..glayouts import blocked, pin, sliced
 from ..plan import Stage, placement
 
@@ -332,14 +332,14 @@ def topk_stage(mb, task, bias):
     inv, s = norm_scales(ss)
     parts = pin(got.to(tl.float32, bitcast=True), ll)
     logit = pin(tl.zeros([EXPERTS], tl.float32), sliced(0, ll))
-    logit += tl.fma(tl.sum(tl.where(src[:, None] == 0, parts, 0.0), axis=0), inv, h0)
-    logit += tl.fma(tl.sum(tl.where(src[:, None] == 1, parts, 0.0), axis=0), inv, h1)
-    logit += tl.fma(tl.sum(tl.where(src[:, None] == 2, parts, 0.0), axis=0), inv, h2)
-    logit += tl.fma(tl.sum(tl.where(src[:, None] == 3, parts, 0.0), axis=0), inv, h3)
-    logit += tl.fma(tl.sum(tl.where(src[:, None] == 4, parts, 0.0), axis=0), inv, h4)
-    logit += tl.fma(tl.sum(tl.where(src[:, None] == 5, parts, 0.0), axis=0), inv, h5)
-    logit += tl.fma(tl.sum(tl.where(src[:, None] == 6, parts, 0.0), axis=0), inv, h6)
-    logit += tl.fma(tl.sum(tl.where(src[:, None] == 7, parts, 0.0), axis=0), inv, h7)
+    logit += fma_in_layout(tl.sum(tl.where(src[:, None] == 0, parts, 0.0), axis=0), inv, h0)
+    logit += fma_in_layout(tl.sum(tl.where(src[:, None] == 1, parts, 0.0), axis=0), inv, h1)
+    logit += fma_in_layout(tl.sum(tl.where(src[:, None] == 2, parts, 0.0), axis=0), inv, h2)
+    logit += fma_in_layout(tl.sum(tl.where(src[:, None] == 3, parts, 0.0), axis=0), inv, h3)
+    logit += fma_in_layout(tl.sum(tl.where(src[:, None] == 4, parts, 0.0), axis=0), inv, h4)
+    logit += fma_in_layout(tl.sum(tl.where(src[:, None] == 5, parts, 0.0), axis=0), inv, h5)
+    logit += fma_in_layout(tl.sum(tl.where(src[:, None] == 6, parts, 0.0), axis=0), inv, h6)
+    logit += fma_in_layout(tl.sum(tl.where(src[:, None] == 7, parts, 0.0), axis=0), inv, h7)
     logit = pin(logit * s, wl)
     score = pin(1.0 / (1.0 + tl.exp(-(logit * ROUTER_SCALE))), wl)
     # Non-finite low choices (NaN, -inf) clamp to -FLT_MAX, so the top-8 always picks 8

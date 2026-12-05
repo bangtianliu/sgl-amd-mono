@@ -34,7 +34,7 @@ import triton.language as tl
 import triton.language.extra.tlx as tlx
 
 from .. import bf16, schedule
-from .._tlx import barrier, lanes, next_pow2
+from .._tlx import barrier, fma_in_layout, lanes, next_pow2
 from ..glayouts import blocked, convert, pin, sliced
 from ..plan import Stage, placement
 from .attn_tail import OWNED
@@ -377,8 +377,8 @@ def out_stage(
     # y as unpool computed it: the BF16 projection times the gain.
     y_lo = (pw << 16).to(tl.float32, bitcast=True) * post_lo
     y_hi = (pw & -65536).to(tl.float32, bitcast=True) * post_hi
-    h_lo = tl.fma(b_lo, y_lo * inv, ah_lo.to(tl.float32, bitcast=True))
-    h_hi = tl.fma(b_hi, y_hi * inv, ah_hi.to(tl.float32, bitcast=True))
+    h_lo = fma_in_layout(b_lo, y_lo * inv, ah_lo.to(tl.float32, bitcast=True))
+    h_hi = fma_in_layout(b_hi, y_hi * inv, ah_hi.to(tl.float32, bitcast=True))
     word = _bf16_word(h_lo * inv2 * in_lo, h_hi * inv2 * in_hi)
     if PUBLISH:
         # First: raise_flag waits for every earlier store of the wave.

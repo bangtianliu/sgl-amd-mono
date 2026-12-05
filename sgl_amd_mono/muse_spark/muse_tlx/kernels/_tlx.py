@@ -328,6 +328,17 @@ def where_in_layout(condition, x, y, _semantic=None):
     return tl.where(condition, x, y, _semantic=_semantic)
 
 
+@tl.core.builtin
+def fma_in_layout(x, y, z, _semantic=None):
+    """``tl.fma(x, y, z)``. On uTLX its operands are first typed and broadcast as ``tl.fma`` does, then put in the
+    layout of the first that carries one."""
+    if _utlx_host():
+        uw = tl.core._unwrap_if_constexpr
+        x, y, z = _semantic.ternary_op_type_checking_impl(uw(x), uw(y), uw(z))
+        x, y, z = _same_layout([x, y, z], _semantic)
+    return tl.fma(x, y, z, _semantic=_semantic)
+
+
 @triton.constexpr_function
 def utlx():
     """Whether ``tlx`` is uTLX (upstream Triton's TLX plugin, which has the ``layout_ops`` module) rather than

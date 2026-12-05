@@ -28,7 +28,7 @@ import triton.language as tl
 import triton.language.extra.tlx as tlx
 
 from .. import bf16, mx, schedule
-from .._tlx import linear_layout, where_in_layout
+from .._tlx import fma_in_layout, linear_layout, where_in_layout
 from ..glayouts import as_linear, blocked, convert, pin, sliced
 from ..plan import Stage, placement
 from .dims import HIDDEN, Q, WORLD
@@ -223,8 +223,8 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, RANK: tl.constexpr):
 
     got = mb.poll_pinned("ss1", sums_index(nw), sums_layout(nw))
     inv, inv2 = norm_scales(got)
-    hp_lo = tl.fma(beta_lo, lo * inv, ah_lo)
-    hp_hi = tl.fma(beta_hi, hi * inv, ah_hi)
+    hp_lo = fma_in_layout(beta_lo, lo * inv, ah_lo)
+    hp_hi = fma_in_layout(beta_hi, hi * inv, ah_hi)
     # The MoE tail reads h' on other CTAs: through the mailbox, not memory.
     mb.put_pinned("hp", c, hp_lo.to(tl.int32, bitcast=True), cl)
     mb.put_pinned("hp", c + 1, hp_hi.to(tl.int32, bitcast=True), cl)

@@ -431,6 +431,17 @@ def _bf(t):
     return t.to(BF).to(F64)
 
 
+def _bf_once(t):
+    """FP64 ``t`` rounded once to the nearest-even BF16, as FP64. torch's FP64 to BF16
+    cast rounds through FP32 (twice) in some builds and on some devices, and a value the
+    two roundings part changes an e4m3 K element by up to 2 ULPs."""
+    mag = t.abs()
+    assert ((mag == 0) | ((mag >= 2.0**-126) & (mag < 2.0**128))).all(), "not a BF16 normal"
+    b = t.view(torch.int64)  # 45 of FP64's 52 mantissa bits past BF16's 7
+    b = (b + ((1 << 44) - 1) + ((b >> 45) & 1)) & ~((1 << 45) - 1)
+    return b.view(F64)
+
+
 def _rms(x, eps, w=None):
     """RMSNorm over the last dim (FP64), the weight after the scale; unrounded."""
     x = x.to(F64)
@@ -504,7 +515,7 @@ def exact_kv(w, a, positions):
     the FP32 table): the values SGLang's and the launch's BF16 k / v round, each its own
     way (the bound on their difference, ``kv_tolerance``)."""
     rows = a.shape[0]
-    y = _bf(
+    y = _bf_once(
         a.to(F64) @ w.qkvg.to(F64).T
     )  # the projection's one rounding, both round it
     k = y[:, KV_OFF:V_OFF].reshape(rows, LOCAL_KV_HEADS, HEAD_DIM)

@@ -167,6 +167,11 @@ _KV_DTYPES = {
 USE_KERNELS = os.environ.get("SGLANG_AMD_MONO_MUSE_KERNELS", "1") == "1"
 # SGLANG_AMD_MONO_MUSE_BF16_MONO=0: layers 0 and 61 on SGLang's modules (FlyDSL's switch, the same default)
 BF16_MONO = os.environ.get("SGLANG_AMD_MONO_MUSE_BF16_MONO", "1") == "1"
+# [QN-TS probe, local] the runner's ``qnext`` (``projection``): past one row, a launch whose next layer is an MXFP4
+# kernel layer hands that layer's q | k | v on (the kernel's qnext stage); off by default (the served path)
+QNEXT = os.environ.get("SGLANG_AMD_MONO_MUSE_TLX_QNEXT", "0") == "1"
+# int32 words of one row's hand-off: FP32 partial sums of two K halves of q | k | v's 1280 rows (qkvg.PROJ_WORDS)
+PROJ_WORDS = 2560
 
 # F1a: a step's row lengths, write slots, multi-request page tables and the first launch's
 # owned columns in one kernel (``step_prep``), not 9 to 11 torch kernels; the same integers
@@ -344,6 +349,16 @@ def whole_rows(i: int, kernel_layers, checked: bool) -> bool:
     return i + 1 not in kernel_layers or checked
 
 
+def projection(i: int, rows: int, kernel_layers, bf16_layers, qnext: bool) -> tuple[bool, bool]:
+    """``(own, next)`` of layer ``i``'s launch on ``rows`` rows: whether it projects its own q | k | v (else it reads
+    the one the previous launch handed on), and whether it ends with the next layer's (qnext). Past one row only,
+    between two MXFP4 kernel layers."""
+    if not qnext or rows == 1:
+        return True, False
+    mx = lambda j: j in kernel_layers and j not in bf16_layers  # noqa: E731
+    return not (mx(i - 1) and mx(i)), mx(i) and mx(i + 1)
+
+
 def owned(rank: int) -> slice:
     """Rank ``rank``'s residual columns between two kernel layers."""
     return slice(rank * OWNED, (rank + 1) * OWNED)
@@ -362,6 +377,9 @@ class MuseTlxRunner:
         self.kernel_layers = kernel_layer_ids(len(self.modules), BF16_MONO)
         # the kernel layers whose experts are BF16 (EP: a rank's 32 whole experts, ``moe_ep``)
         self.bf16_layers = frozenset(i for i in self.kernel_layers if bf16_experts(self.modules[i]))  # fmt: skip
+        self.qnext = QNEXT
+        self._proj = None  # [2, CHAIN_ROWS, PROJ_WORDS] int32: the qnext hand-offs, by layer parity
+        self._proj_for = None  # the layer the previous launch of this step handed a projection to
         # the launches' (cache dtype, keys a page, window): the build's, from the server args
         self.kv = kv
         self.deadline_s = None
@@ -445,11 +463,13 @@ class MuseTlxRunner:
                 full,
                 rows,
                 chain,
-                True,  # own_qkvg
-                False,  # next_qkvg
+                own,  # own_qkvg
+                nxt,  # next_qkvg
                 bf16,
                 layer.served_multi_req(full, rows, chain),
             ).scratch_pairs  # fmt: skip
+            for own, nxt in ((True, False), (True, True), (False, True), (False, False))
+            if (own, nxt) == (True, False) or (rows > 1 and not bf16)
             for bf16 in {False, bool(self.bf16_layers)}
             for full in (False, True)
             for rows in range(1, CHAIN_ROWS + 1)
@@ -621,7 +641,7 @@ class MuseTlxRunner:
         caches = layer.tlx_muse_spark_layer_gfx950.device_caches
         return sum(len(c[0]) for c in caches.values())
 
-    def _call(self, i: int, *, full: bool, rows: int, chain: int, whole: bool, ops, compile_only: bool, tap=None, tap_slot=None):  # fmt: skip
+    def _call(self, i: int, *, full: bool, rows: int, chain: int, whole: bool, ops, compile_only: bool, tap=None, tap_slot=None, own: bool = True, nxt_qkvg: bool = False):  # fmt: skip
         """``kernels.muse_spark.layer.launch_layer`` of layer ``i`` (``ops``: the pack's
         ``kernel_args``) on the current stream: ``rows`` rows of requests of ``chain``
         (1: one-token decode requests, in the kernel's per-kind mode). ``tap``: the
@@ -630,11 +650,15 @@ class MuseTlxRunner:
         layer, _ = self._kernels()
         attn_ops, moe_ops = ops
         # MWT: a launch with a next kernel layer (part rows out) warms that layer's q | k | v rows into the MALL
-        nxt = None if whole else self.layers.get(i + 1)
+        nxt = None if whole or nxt_qkvg else self.layers.get(i + 1)
+        if (not own or nxt_qkvg) and self._proj is None:
+            self._proj = torch.zeros(2, CHAIN_ROWS, PROJ_WORDS, dtype=torch.int32, device=self.device)
         return layer.launch_layer(
             self.scratch, self.step, i, self.peers.addresses, attn_ops, moe_ops,
             tap, tap_slot,  # a DFlash2 tap: the launch stores bf16(h'') into the aux slot
-            None, None, None,  # proj_in, proj_out, next_qkvg: fused next-layer QKV projection (not enabled by the runner yet)
+            None if own else self._proj[i & 1, :rows],  # proj_in: the previous launch's qnext
+            self._proj[(i + 1) & 1, :rows] if nxt_qkvg else None,  # proj_out: this launch's qnext
+            self.layers[i + 1].qkvg if nxt_qkvg else None,  # next_qkvg: the next layer's fused weight
             self.rank, full, rows, chain,
             whole, i in self.bf16_layers,  # bf16_experts: EP BF16 experts (moe_ep)
             compile_only,
@@ -646,7 +670,14 @@ class MuseTlxRunner:
     def _layers_of(self, key: tuple) -> list:
         """The kernel layers that launch variant ``key`` serves."""
         full = key[0]
-        return [j for j in sorted(self.kernel_layers) if self.layers[j].full == full]
+        js = [j for j in sorted(self.kernel_layers) if self.layers[j].full == full]
+        if len(key) == 7:  # (..., own, nxt): the layers of that qnext role
+            js = [j for j in js if self._plan_of(j, key[1]) == tuple(key[5:])]
+        return js
+
+    def _plan_of(self, i: int, rows: int) -> tuple[bool, bool]:
+        """Layer ``i``'s launch on ``rows`` rows: ``(own, nxt)`` (``projection``)."""
+        return projection(i, rows, self.kernel_layers, self.bf16_layers, self.qnext)
 
     def _compile(self, key: tuple, i: int | None = None, bound: bool = False) -> None:
         """Compile one launch variant ``(full, rows, chain, whole, tap)`` for this process
@@ -657,7 +688,8 @@ class MuseTlxRunner:
         storage sizes are in the key on AMD), the per-step tensors still stand-ins."""
         from sgl_amd_mono.muse_spark.muse_tlx.experts import prepared_layout
 
-        full, rows, chain, whole, tapped = key
+        full, rows, chain, whole, tapped, *pn = key
+        own, nq = pn if pn else (True, False)
         if i is None:  # the first layer of each expert kind
             for j in {j in self.bf16_layers: j for j in reversed(self._layers_of(key))}.values():
                 self._compile(key, j, bound)
@@ -694,7 +726,7 @@ class MuseTlxRunner:
         # the tap's stand-in: bf16, a row stride and a slot column that are multiples of 16 like
         # the served aux's (captures x HIDDEN, slot x HIDDEN)
         tap = torch.zeros(64, dtype=torch.bfloat16, device=dev).as_strided((1, 2, 16), (32, 16, 1)) if tapped else None  # fmt: skip
-        self._call(i, full=full, rows=rows, chain=chain, whole=whole, ops=ops, compile_only=True, tap=tap, tap_slot=1 if tapped else None)  # fmt: skip
+        self._call(i, full=full, rows=rows, chain=chain, whole=whole, ops=ops, compile_only=True, tap=tap, tap_slot=1 if tapped else None, own=own, nxt_qkvg=nq)  # fmt: skip
 
     def _compile_bound(self) -> None:
         """The bind's compiles: every layer's variants on its real caches and experts
@@ -717,10 +749,14 @@ class MuseTlxRunner:
         self, i: int, *, rows: int, chain: int, whole: bool, tap=None, tap_slot=None, **operands
     ) -> None:
         """Layer ``i``'s persistent launch on the current stream (graph capturable)."""
+        own, nq = self._plan_of(i, rows)
+        if not own and self._proj_for != i:
+            raise RuntimeError(f"Muse Spark TLX launch: layer {i} reads a projection handed to layer {self._proj_for}")  # fmt: skip
+        self._proj_for = i + 1 if nq else None
         if self.fault_skip():
             return
         w = self.layers[i]
-        self._call(i, full=w.full, rows=rows, chain=chain, whole=whole, ops=w.kernel_args(**operands), compile_only=False, tap=tap, tap_slot=tap_slot)  # fmt: skip
+        self._call(i, full=w.full, rows=rows, chain=chain, whole=whole, ops=w.kernel_args(**operands), compile_only=False, tap=tap, tap_slot=tap_slot, own=own, nxt_qkvg=nq)  # fmt: skip
 
     def fault_skip(self) -> bool:
         """Count a launch; whether the fail-stop test hook skips it: on the armed rank,

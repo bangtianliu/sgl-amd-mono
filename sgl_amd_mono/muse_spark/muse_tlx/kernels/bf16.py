@@ -192,11 +192,13 @@ def load_local_word_rows(mb, region: tl.constexpr, k0, KS: tl.constexpr, R: tl.c
     KI: tl.constexpr = KS // 32
     KP: tl.constexpr = next_pow2(KI)
     RP: tl.constexpr = next_pow2(R)
-    p = tlx.require_layout(tl.arange(0, RP * KP * 16), _blocked_1d(RP * KP * 16, tlx.num_warps()))
-    row = tl.minimum(p // (KP * 16), R - 1)
-    at = p % (KP * 16)
-    # Row r's words start at word 2 row_offset(r) (Mailbox.store_words).
-    got = mb.load_words(region, 2 * mb.row_offset(row) + k0 // 2 + tl.minimum(at, KS // 2 - 1))
+    L: tl.constexpr = _blocked_1d(RP * KP * 16, tlx.num_warps())
+    p = tlx.require_layout(tl.arange(0, RP * KP * 16), L)
+    row = tlx.require_layout(tl.minimum(p // (KP * 16), R - 1), L)
+    at = tlx.require_layout(p % (KP * 16), L)
+    # Row r's words start at word 2 row_offset(r) (Mailbox.store_words); pinned to one layout (uTLX).
+    got = tlx.require_layout(
+        mb.load_words(region, tlx.require_layout(2 * mb.row_offset(row) + k0 // 2 + tl.minimum(at, KS // 2 - 1), L)), L)
     words = shared([RP, KP, 16], tl.int32, mx._padded_rows([RP, KP, 16], KP * 16, 8))
     tlx.local_store(words, tl.reshape(tl.where(at < KS // 2, got, 0), [RP, KP, 16]))
     barrier()

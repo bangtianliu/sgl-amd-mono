@@ -7,7 +7,9 @@ across the widths: every replay's residual and next attention input are the eage
 bit for bit, and so is the cache the step wrote.
 
 The eager chain is also checked against the same layers launched writing whole rows
-(check mode's launches): the owned-column handoff changes no bit.
+(check mode's launches): the owned-column handoff changes no bit; and, with qnext (the
+runner's default: past one row layer 1 hands layer 2 its q | k | v projection), against
+the same chain with qnext off: the hand-off changes no bit either.
 """
 
 import argparse
@@ -112,6 +114,12 @@ def main():
     shapes = [(w, 1) for w in widths] + ([(8, 8), (16, 8)] if args.verify else [])
     for rows, q in shapes:
         runner.precompile(rows, q)  # the served build (owned and whole-row variants)
+    qnext = runner.qnext
+    if qnext:  # the chain without qnext, to compare against
+        runner.qnext = False
+        for rows, q in shapes:
+            runner.precompile(rows, q)
+        runner.qnext = True
     settle(cpu)
     runner.bind(
         SimpleNamespace(forward_metadata=None, max_num_pages=MAX_PAGES), model.pool()
@@ -149,7 +157,7 @@ def main():
 
     for name, case, steps in phases:
         fill(model, case, 21)
-        eager, whole = {}, {}
+        eager, whole, plain = {}, {}, {}
         for s in steps:
             s.reset()
             s.run(runner)
@@ -161,6 +169,15 @@ def main():
                 s.run(runner)
             settle(cpu)
             whole[s.case.name] = snapshot(runner, s)
+            if qnext:  # the same step with every launch projecting its own q | k | v
+                s.reset()
+                runner.qnext = False
+                try:
+                    s.run(runner)
+                finally:
+                    runner.qnext = True
+                settle(cpu)
+                plain[s.case.name] = snapshot(runner, s)
         for rnd in range(args.rounds):
             order = steps if rnd % 2 == 0 else steps[::-1]
             for s in order:
@@ -184,6 +201,15 @@ def main():
                 print(f"CHAIN {s.case.name}: owned-column chain vs whole-row launches {'bitwise equal' if not int(n) else 'DIFFERS'}", flush=True)  # fmt: skip
             if bad:
                 fails.append(f"{s.case.name}: the owned-column chain differs from whole-row launches in {bad}")  # fmt: skip
+            if not qnext:
+                continue
+            bad = [n for n, x, y in zip(("h", "a", "K1", "V1", "K2", "V2"), eager[s.case.name], plain[s.case.name]) if not torch.equal(x, y)]  # fmt: skip
+            n = torch.tensor([len(bad)], device=dev)
+            dist.all_reduce(n, op=dist.ReduceOp.MAX)
+            if rank == 0:
+                print(f"QNEXT {s.case.name}: the chain with qnext vs without {'bitwise equal' if not int(n) else 'DIFFERS'}", flush=True)  # fmt: skip
+            if bad:
+                fails.append(f"{s.case.name}: the qnext chain differs from the chain without it in {bad}")  # fmt: skip
     if jit is not None and jit_entries(runner) != jit:
         fails.append(f"{jit_entries(runner) - jit} compiles after the build")
     finish(fails, dev)

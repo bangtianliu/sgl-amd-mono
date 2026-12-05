@@ -296,8 +296,9 @@ def head_stage(mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj, ROPE: t
     if OWN:
         kw, vw = mb.poll_many(("qkvg", "qkvg"), (k_at, v_at), (regs_per_thread(pl), regs_per_thread(pl)))
     else:
-        kw = tl.load(proj + row * PROJ_WORDS + k_at)
-        vw = tl.load(proj + row * PROJ_WORDS + v_at)
+        # Pinned to the pair layout, as the polled words (uTLX).
+        kw = tlx.require_layout(tl.load(proj + tlx.require_layout(row * PROJ_WORDS + k_at, pl)), pl)
+        vw = tlx.require_layout(tl.load(proj + tlx.require_layout(row * PROJ_WORDS + v_at, pl)), pl)
     lo, hi = _pair_values(kw, e, 1)
     lo, hi = _norm_rope(lo, hi, 1.0, cos_sin, pos, j, ROPE)
     # The cache keeps the rotated k and the raw v, each rounded once. The stored values are pinned, so the stores
@@ -869,10 +870,11 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
                                      (tlx.require_layout(mb.row_offset(base + q_tok)[:, :, None] + q_at, q3), ),
                                      (regs_per_thread(q3), ))
     else:
-        got_q = tl.load(proj + tlx.require_layout(((base + q_tok) * PROJ_WORDS)[:, :, None] + q_at, q3))
+        # Pinned, as the polled words (uTLX).
+        got_q = tlx.require_layout(tl.load(proj + tlx.require_layout(((base + q_tok) * PROJ_WORDS)[:, :, None] + q_at, q3)), q3)
         if last_kv:
-            got_k = tl.load(proj + tlx.require_layout(((base + k_tok) * PROJ_WORDS)[:, :, None] + k_at, k3))
-            got_v = tl.load(proj + tlx.require_layout(((base + k_tok) * PROJ_WORDS)[:, :, None] + v_at, k3))
+            got_k = tlx.require_layout(tl.load(proj + tlx.require_layout(((base + k_tok) * PROJ_WORDS)[:, :, None] + k_at, k3)), k3)
+            got_v = tlx.require_layout(tl.load(proj + tlx.require_layout(((base + k_tok) * PROJ_WORDS)[:, :, None] + v_at, k3)), k3)
     q_lo, q_hi = _pair_values(got_q, eq, 2)
     inv_q = tl.rsqrt(tl.sum(q_lo * q_lo + q_hi * q_hi, axis=1) / HEAD + EPS)[:, None]
     q_lo = q_lo * inv_q * Q_GAIN

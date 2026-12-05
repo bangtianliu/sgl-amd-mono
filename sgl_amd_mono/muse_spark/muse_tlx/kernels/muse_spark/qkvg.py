@@ -223,16 +223,21 @@ def qnext_stage(mb, task, w, proj, OUT_PER_ROW: tl.constexpr):
     )
     # The out tasks of this K half, in every row: one flag each, a flag a thread.
     F: tl.constexpr = OUT_PER_ROW // KSPLIT
-    n = lanes()
-    flag = mb.row_offset(tl.minimum(n // F, R - 1)) + half * F + n % F
-    mb.poll_many(("anxf", ), (flag, ))
+    # One flag a thread, pinned to one blocked layout (as bf16.load_local_word_rows; uTLX).
+    LANES: tl.constexpr = blocked([1], [64], [tlx.num_warps()], [0])
+    n = pin(tl.arange(0, 64 * tlx.num_warps()), LANES)
+    mb.poll_many_pinned(("anxf", ), (mb.row_offset(tl.minimum(n // F, R - 1)) + half * F + n % F, ), LANES)
     barrier()
     x_smem = bf16.load_local_word_rows(mb, "anx", half * (HIDDEN // KSPLIT), HIDDEN // KSPLIT, R)
     out = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)  # FP32 [RP, 16]
-    r = tl.arange(0, out.shape[0])[:, None]
+    # As _put_rows: pinned to the put layout (uTLX), and + 0.0 as the qkvg region's values.
+    RP: tl.constexpr = out.shape[0]
+    cl: tl.constexpr = _rows_put_layout(tlx.num_warps(), RP)
+    v = tlx.require_layout(out + 0.0, cl)
+    r = tl.arange(0, RP)[:, None]
     i = tl.arange(0, 16)[None, :]
-    at = r * PROJ_WORDS + half * GATE_ROW + blk * 16 + i
-    tl.store(proj + at, out.to(tl.int32, bitcast=True), mask=(r < R) & (i >= 0))
+    at = tlx.require_layout(r * PROJ_WORDS + half * GATE_ROW + blk * 16 + i, cl)
+    tl.store(proj + at, v.to(tl.int32, bitcast=True), mask=tlx.require_layout((r < R) & (i >= 0), cl))
 
 
 @triton.jit

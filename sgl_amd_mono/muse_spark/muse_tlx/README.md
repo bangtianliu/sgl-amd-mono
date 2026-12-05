@@ -123,11 +123,8 @@ GSM8K (sgl-eval 0.1.3, 200 examples, the settings above):
 
 | concurrency | Meta TLX | + TLX monokernel |
 | --- | --- | --- |
-| 1 | 0.980 | 0.985 (earlier build) |
+| 1 | 0.980 | 0.990 |
 | 8 | 0.980 | 1.000 |
-
-The c=1 monokernel score was measured on an earlier build of these kernels, which ran one
-request a launch.
 
 ## Known limits
 

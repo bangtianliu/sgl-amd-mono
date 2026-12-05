@@ -504,7 +504,8 @@ MODELS = {
         "weekly": True,
         "packages": ["muse_spark"],
         "tp": 8,
-        # no serving recipe under test/e2e yet
+        # no checkpoint staged; the one recipe, the opt-in TLX implementation's
+        # (test/e2e/muse_spark_tlx_server.py), is run by hand
         "paths": {},
         "kernel_tests": [
             "test/kernels/test_muse_spark_k1.py",

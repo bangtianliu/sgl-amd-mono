@@ -7,7 +7,7 @@ MXFP4 layout (``experts``) and the vendored kernels (``kernels``, see its README
 
 It serves the contract the FlyDSL spec serves (``muse_spark/spec.py``): the same forward
 (``spec._Built``), check mode and stage 0 (``SGLANG_AMD_MONO_MUSE_KERNELS=0``), with one
-persistent launch a layer for layers 1-60 on the rows of up to 8 one-token decode
+persistent launch a layer for layers 1-60 on the rows of up to 16 one-token decode
 requests (or one DFlash2 verify of 8), its mailboxes in this package's peer memory
 (``common/peer.py``). Layers 0 and 61 (bf16 experts) run SGLang's own layer. The KV cache
 is the server's (FP8 e4m3 in 16-key pages, the cookbook's, or BF16 in 64-key pages) with

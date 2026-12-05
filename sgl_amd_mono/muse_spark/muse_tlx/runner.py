@@ -120,11 +120,11 @@ Q_K = 1024  # 16 local q heads x HEAD_DIM
 WORLD = 8
 OWNED = HIDDEN // WORLD  # a rank's residual columns between two kernel layers
 WINDOW = 2047  # a sliding layer attends to sliding_window - 1 keys (SGLang's, FlyDSL's)
-# The rows a launch serves: up to 8 one-token decode requests (the kernel's per-kind mode,
+# The rows a launch serves: up to 16 one-token decode requests (the kernel's per-kind mode,
 # ``layer.served_multi_req``: full layers share their attention tasks out over the rows by
 # their keys, sliding layers run the request loop), or one DFlash2 verify of 8.
-MAX_REQUESTS = 8
-CHAIN_ROWS = 8
+MAX_REQUESTS = 16
+CHAIN_ROWS = 16
 MAX_ROWS = 64  # the widest step the spec routes (the check-mode q / o are sized for it)
 LAYER_SLOTS = 64  # mailbox tags: step * LAYER_SLOTS + layer + 1 (kernels/plan.py)
 # A poll's retry takes at least ~0.12 us on MI350X (kernels/mailbox.py), so a wait traps

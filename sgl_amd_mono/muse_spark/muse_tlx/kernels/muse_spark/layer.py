@@ -51,14 +51,23 @@ BASES = {
 # (behind a comb task, an unpool poll would also wait for comb's cmb puts).
 CHAINED_BASES = {**BASES, "tail": 64, "router": 160, "pool": 224, "merge": 128, "exr": 0, "comb": 0, "unpool": 64}
 NEXT_BASES = {**CHAINED_BASES, "qnext": 192, "out": 96, "exr": 128}
+# WIDE / WIDE_NEXT_EXR: past 8 rows the attention tail takes CTAs 64 .. 191 (8 tasks a row),
+# so the router and topk move to CTAs 192 .., the pool's two row groups to 208 .., xq to 160 .. and comb to 192 ..;
+# with qnext exr runs in 4 parts from CTA 0.
+WIDE = {"router": 192, "topk": 192, "pool": 208, "xq": 160, "comb": 192}
+WIDE_NEXT_EXR = (0, 4)
 
 
 def _bases(rows: int, next_qkvg: bool, *names: str) -> dict[str, int]:
     table = NEXT_BASES if next_qkvg else BASES if rows == 1 else CHAINED_BASES
+    if rows > 8:
+        table = {**table, **WIDE}
+        if next_qkvg:
+            table = {**table, "exr": WIDE_NEXT_EXR[0]}
     return {name: table[name] for name in names}
 
 
-MAX_ROWS = 16
+MAX_ROWS = 16  # past 8 rows: the slot table of 128 picks, ex2 in two batches, the WIDE placement
 
 
 def served_multi_req(full: bool, rows: int, chain: int) -> bool:
@@ -88,6 +97,15 @@ CODE_BASE = 192
 GATE_BASE_FULL = 160
 
 
+def _exr_parts(rows: int, next_qkvg: bool) -> int:
+    """The exr tasks' parts: one at one row, past it two with qnext (four past 8 rows), else ``EXR_PARTS``."""
+    if rows == 1:
+        return 1
+    if next_qkvg:
+        return WIDE_NEXT_EXR[1] if rows > 8 else 2
+    return int(moe_experts.EXR_PARTS)
+
+
 def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: bool, bf16_experts: bool,
                multi_req: bool = False) -> Plan:
     """The plan of one layer's launch: ``rows`` rows of requests of ``chain`` tokens. ``own_qkvg``: the launch
@@ -111,9 +129,10 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
     stages = ((Stage("code", CODE_TASKS, CODE_BASE), ) + qkvg.stages(qg, own_qkvg) +
               attention.stages(_bases(rows, nq, "head", "attn", "merge"), splits, rows, chain, own_qkvg, multi_req) +
               attn_tail.stages(_bases(rows, nq, "oproj", "tail"), rows) +
-              moe_route.stages(_bases(rows, nq, "router", "topk"), rows) + moe_pool.stages(_bases(rows, nq, "pool")) +
-              moe_experts.stages(_bases(rows, nq, "slt", "xq", "ex1", "exr", "ex2"), rows,
-                                 1 if rows == 1 else 2 if next_qkvg else int(moe_experts.EXR_PARTS), bf16_experts) +
+              moe_route.stages(_bases(rows, nq, "router", "topk"), rows) +
+              moe_pool.stages(_bases(rows, nq, "pool"), rows) +
+              moe_experts.stages(_bases(rows, nq, "slt", "xq", "ex1", "exr", "ex2"), rows, _exr_parts(rows, next_qkvg),
+                                 bf16_experts) +
               moe_tail.stages(_bases(rows, nq, "comb", "unpool", "out"), rows, 8 if next_qkvg else 16, next_qkvg) +
               (qkvg.next_stages(_bases(rows, nq, "qnext")) if next_qkvg else ()))
     peers = attn_tail.PEERS + moe_route.PEERS + moe_pool.PEERS + moe_experts.PEERS + moe_tail.PEERS

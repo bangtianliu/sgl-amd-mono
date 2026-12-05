@@ -7,8 +7,8 @@ embedding and layer 0's norm in one launch, a runner launch a decoder layer, the
 aux, check mode, SGLang's logits processor. What differs is the runner
 (``runner.MuseTlxRunner``) and what the spec accepts:
 
-* widths: 1, 2, 4 and 8 rows (up to 8 one-token decode requests, a batch between two
-  widths replaying the next width's graph with padded rows; or a DFlash2 verify of 8);
+* widths: 1, 2, 4, 8 and 16 rows (up to 16 one-token decode requests, a batch between
+  two widths replaying the next width's graph with padded rows; or a DFlash2 verify of 8);
   a routed step of more requests than a launch takes (``runner.max_requests``) runs the
   model's own forward;
 * the KV caches: FP8 e4m3 in 16-key pages (the cookbook's) or bf16 in 64-key pages;
@@ -91,10 +91,10 @@ SGLANG_READS = {
     ),
 }
 
-# The rows a launch serves: up to 8 one-token requests or one verify of 8
+# The rows a launch serves: up to 16 one-token requests or one verify of 8
 # (``runner.max_requests``). Every width's launches compile at the build, so a served
 # step never compiles.
-WIDTHS = (1, 2, 4, 8)
+WIDTHS = (1, 2, 4, 8, 16)
 
 # The KV caches the kernels read, (--kv-cache-dtype, --page-size, SGLANG_AITER_KV_CACHE_LAYOUT)
 _TLX_KV = frozenset(
@@ -167,7 +167,7 @@ class _TlxBuilt(_Built):
         **kwargs,
     ):
         if plan.key.batch_size > max_requests(plan.key.tokens_per_request):
-            # more requests than a launch takes (verify: one; decode: 8): the model's
+            # more requests than a launch takes (verify: one; decode: 16): the model's
             # own forward, the same on every rank
             return self.original(
                 input_ids, positions, forward_batch, input_embeds=input_embeds

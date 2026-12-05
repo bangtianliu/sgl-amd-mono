@@ -155,10 +155,10 @@ def test_another_draft_block_is_refused():
     assert "4 draft tokens" in why
 
 
-def test_the_spec_serves_up_to_eight_decode_requests_on_gfx950():
-    # decode batches of 1, 2, 4 and 8 (3 and 5-7 replay the next graph, padded); a
-    # DFlash2 verify of 8 rows is width 8 too
-    assert tlx.SPEC.widths("gfx950") == (1, 2, 4, 8) and list(tlx.SPEC.devices) == [
+def test_the_spec_serves_up_to_sixteen_decode_requests_on_gfx950():
+    # decode batches of 1, 2, 4, 8 and 16 (3, 5-7 and 9-15 replay the next graph,
+    # padded); a DFlash2 verify of 8 rows is width 8 too
+    assert tlx.SPEC.widths("gfx950") == (1, 2, 4, 8, 16) and list(tlx.SPEC.devices) == [
         "gfx950"
     ]
     # layers 0 and 61 run SGLang's attention, which reads the side tables
@@ -219,9 +219,14 @@ def test_a_step_of_several_requests_runs_the_models_forward():
     original = mock.Mock(return_value="native")
     lm = SimpleNamespace(model=SimpleNamespace(language_model=None))
     built = tlx._TlxBuilt(lm, runner=None, original=original)
-    # more than one verify request, or more than 8 decode requests
+    # more than one verify request, or more than 16 decode requests
     plan = Plan(
         key=ShapeKey(forward_mode="target_verify", batch_size=2, tokens_per_request=8)
     )
     assert built.forward(plan, "ids", "pos", "batch") == "native"
     original.assert_called_once_with("ids", "pos", "batch", input_embeds=None)
+    plan = Plan(
+        key=ShapeKey(forward_mode="decode", batch_size=17, tokens_per_request=1)
+    )
+    assert built.forward(plan, "ids", "pos", "batch") == "native"
+    assert original.call_count == 2

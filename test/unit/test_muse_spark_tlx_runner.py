@@ -300,30 +300,30 @@ def test_each_layer_reads_its_pools_slots_and_table_and_the_steps_lengths():
 
 
 def test_a_launch_of_too_many_requests_is_refused():
-    """Up to 8 one-token decode requests, or one verify of 8 rows; never 16 rows."""
+    """Up to 16 one-token decode requests, or one verify of 8 rows; never 32 rows."""
     r, _, batch = _kernel_runner(rows=8)
-    assert [R.max_requests(q) for q in (1, 8)] == [8, 1]
+    assert [R.max_requests(q) for q in (1, 8)] == [16, 1]
     with pytest.raises(RuntimeError, match="up to 1 requests"):
         r.launch(
             i=1, rows=8, q_len=4, positions=None, forward_batch=batch,
             stream=torch.zeros(8, R.HIDDEN), attn_input=torch.zeros(8, R.HIDDEN, dtype=torch.bfloat16),
             pre_norm_dtype=None,
         )  # fmt: skip
-    with pytest.raises(RuntimeError, match="8 rows"):
+    with pytest.raises(RuntimeError, match="16 rows"):
         r.launch(
-            i=1, rows=16, q_len=1, positions=None, forward_batch=batch,
-            stream=torch.zeros(16, R.HIDDEN), attn_input=torch.zeros(16, R.HIDDEN, dtype=torch.bfloat16),
+            i=1, rows=32, q_len=1, positions=None, forward_batch=batch,
+            stream=torch.zeros(32, R.HIDDEN), attn_input=torch.zeros(32, R.HIDDEN, dtype=torch.bfloat16),
             pre_norm_dtype=None,
         )  # fmt: skip
 
 
 def test_the_build_compiles_both_kinds_whole_and_owned_for_each_width():
     r, _, _ = _kernel_runner(layers=6)
-    # decode: 1 to 8 one-token requests (chain 1); DFlash2 verify: one request of 8 rows
-    for rows in (1, 2, 4, 8):
+    # decode: 1 to 16 one-token requests (chain 1); DFlash2 verify: one request of 8 rows
+    for rows in (1, 2, 4, 8, 16):
         assert r.variants(rows, 1) == {(f, rows, 1, w) for f in (False, True) for w in (False, True)}  # fmt: skip
     assert r.variants(8, 8) == {(f, 8, 8, w) for f in (False, True) for w in (False, True)}  # fmt: skip
-    assert r.variants(16, 1) == set() and r.variants(1, 8) == set() and r.variants(16, 8) == set()  # fmt: skip
+    assert r.variants(32, 1) == set() and r.variants(1, 8) == set() and r.variants(16, 8) == set()  # fmt: skip
     with mock.patch.object(R, "CHECK", True):
         assert r.variants(1, 1) == {(False, 1, 1, True), (True, 1, 1, True)}
 
@@ -456,7 +456,7 @@ def test_no_served_launch_needs_a_key_the_build_and_bind_did_not_compile(rows):
     assert {c[1]["layer"] for c in served} == set(r.kernel_layers)
 
 
-@pytest.mark.parametrize("requests", [2, 4, 8])
+@pytest.mark.parametrize("requests", [2, 4, 8, 16])
 def test_decode_requests_share_the_compiled_variants_and_read_their_own_tables(
     requests,
 ):

@@ -1,7 +1,7 @@
 # TLX Muse Spark layer kernels
 
 The TLX kernels the runner (`../runner.py`) launches: one persistent launch runs a whole Muse Spark
-decoder layer (layers 1-60, MXFP4 experts) of one TP8 rank, for up to 8 one-token decode requests or
+decoder layer (layers 1-60, MXFP4 experts) of one TP8 rank, for up to 16 one-token decode requests or
 one verify of 8 rows. They are a TLX implementation based on TokenSpeed's Gluon monokernel for Muse
 Spark (tokenspeed-kernel-amd), a derived work under its MIT licence (below and `LICENSE-tokenspeed`).
 

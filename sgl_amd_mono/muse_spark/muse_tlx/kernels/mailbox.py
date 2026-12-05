@@ -28,7 +28,7 @@ import triton.language as tl
 import triton.language.extra.tlx as tlx
 
 from . import schedule
-from ._tlx import aggregate, asm_void, barrier, lanes
+from ._tlx import aggregate, asm_multi, asm_void, barrier, lanes
 from .glayouts import as_linear, blocked, elems, pin
 from .plan import LAYER_SLOTS as _SLOTS
 
@@ -249,8 +249,8 @@ def _poll_group(ptrs, tag, spin, SCOPE: tl.constexpr, PACK: tl.constexpr = None)
     # Compare with the zero-extended tag: a sign-extended tag never matches once the tag wraps past bit 31.
     tag64 = tag.to(tl.int64) & 0xFFFFFFFF
     args = ptrs + (tag64 + tl.zeros(ptrs[0].shape, tl.int64), spin + tl.zeros(ptrs[0].shape, tl.int32))
-    out = tl.inline_asm_elementwise(_poll_asm(G, P, SCOPE), _poll_constraints(G, P), args, dtype=_poll_dtypes(G, P),
-                                    is_pure=False, pack=P)
+    out = asm_multi(_poll_asm(G, P, SCOPE), _poll_constraints(G, P), args, dtype=_poll_dtypes(G, P), is_pure=False,
+                    pack=P)
     pairs = ()
     for k in tl.static_range(G):
         pairs += (out[k], )
@@ -271,8 +271,8 @@ def _poll_group_pinned(ptrs, tag, spin, SCOPE: tl.constexpr, LAYOUT: tl.constexp
     for k in tl.static_range(G):
         args += (pin(ptrs[k], LAYOUT), )
     args += (pin(tag64 + tl.zeros(shape, tl.int64), LAYOUT), pin(spin + tl.zeros(shape, tl.int32), LAYOUT))
-    out = tl.inline_asm_elementwise(_poll_asm(G, P, SCOPE), _poll_constraints(G, P), args, dtype=_poll_dtypes(G, P),
-                                    is_pure=False, pack=P)
+    out = asm_multi(_poll_asm(G, P, SCOPE), _poll_constraints(G, P), args, dtype=_poll_dtypes(G, P), is_pure=False,
+                    pack=P)
     pairs = ()
     for k in tl.static_range(G):
         pairs += (pin(out[k], LAYOUT), )

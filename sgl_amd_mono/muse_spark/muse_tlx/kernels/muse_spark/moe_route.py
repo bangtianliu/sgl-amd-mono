@@ -22,6 +22,7 @@ import triton.language as tl
 import triton.language.extra.tlx as tlx
 
 from .. import schedule
+from .._tlx import asm_multi
 from ..glayouts import blocked, pin, sliced
 from ..plan import Stage, placement
 
@@ -345,7 +346,7 @@ def topk_stage(mb, task, bias):
     # distinct experts (the asm removes a pick by writing -inf).
     choice = pin(score + bias_w, wl)
     choice = pin(tl.where(choice >= LOWEST_CHOICE, choice, LOWEST_CHOICE), wl)
-    res = tl.inline_asm_elementwise(
+    res = asm_multi(
         _top8_asm_text(), _top8_constraints(), [choice, score],
         dtype=(tl.int32, tl.float32, tl.float32, tl.float32, tl.int64, tl.int64, tl.int32, tl.int32, tl.int32),
         is_pure=True, pack=4)

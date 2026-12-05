@@ -160,3 +160,25 @@ def swizzled_linear(vec, per_phase, max_phase, order, shape):
     ll = b.to_linear_layout(gl.SwizzledSharedLayout(int(vec), int(per_phase), int(max_phase),
                                                     [int(o) for o in order])._to_ir(b), [int(d) for d in shape])
     return tlx.shared_linear_layout_encoding(ll.offset_bases, ll.block_bases, alignment=16)
+
+
+@tl.core.builtin
+def asm_multi(asm, constraints, args, dtype, is_pure, pack, _semantic=None):
+    """``tl.inline_asm_elementwise`` with several outputs.
+
+    uTLX's wrapper of ``inline_asm_elementwise`` releases the operands' layouts and re-applies the first one to the
+    results, but takes a several-output result for a ``tuple`` where it is a ``tl.tuple``. Here the same round trip
+    handles the ``tl.tuple``; under fbtriton (no wrapper) it is the plain call."""
+    asm_fn = tl.core.inline_asm_elementwise
+    drop = getattr(_semantic, "_drop_layout", None)
+    if not getattr(asm_fn, "_utlx", False) or drop is None:
+        return asm_fn(asm, constraints, args, dtype, is_pure, pack, _semantic=_semantic)
+    from utlx_plugin.compiler.semantic import _has_layout, _promote_value
+    from utlx_plugin.layout_ops import _require
+    args = [_promote_value(a) for a in args]
+    carrier = next((a for a in args if _has_layout(a)), None)
+    out = asm_fn(asm, constraints, [drop(a) for a in args], dtype, is_pure, pack, _semantic=_semantic)
+    if carrier is None:
+        return out
+    return tl.tuple([_require(_semantic, t, carrier) if t.type.is_block() and list(t.shape) == list(carrier.shape)
+                     else t for t in out])

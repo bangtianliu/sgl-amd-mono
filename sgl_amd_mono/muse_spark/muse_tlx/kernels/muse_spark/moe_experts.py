@@ -28,7 +28,7 @@ import triton.language.extra.tlx as tlx
 from triton.experimental.gluon.language.amd.cdna4 import get_mfma_scale_layout
 
 from .. import schedule
-from .._tlx import swizzled_linear
+from .._tlx import asm_multi, swizzled_linear
 from ..glayouts import G, local_load, pin
 
 TOP_K = tl.constexpr(8)
@@ -324,8 +324,8 @@ def _ballot_slots(ids, RP: tl.constexpr):
     """The slot table of ``ids``, a pick a lane (up to 64 picks): ``(ids, owner, slot, count, table)``."""
     NP: tl.constexpr = ids.shape[0]
     ids = pin(ids, L_LANES)
-    out = tl.inline_asm_elementwise(_slots_asm_text(RP), _slots_constraints(RP), [ids], dtype=_slots_dtypes(RP),
-                                    is_pure=True, pack=1)
+    out = asm_multi(_slots_asm_text(RP), _slots_constraints(RP), [ids], dtype=_slots_dtypes(RP), is_pure=True,
+                    pack=1)
     owner = pin(out[0], L_LANES)
     slot = pin(out[1], L_LANES)
     count = tl.max(pin(out[2], L_LANES), axis=0)

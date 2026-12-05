@@ -38,8 +38,9 @@ through one CPU barrier), so a launch only launches. The experts' slices are bui
 the first bind (``experts.tp_slices``, collective, eager), from the memory SGLang leaves
 outside its static fraction. They are gathered from SGLang's stored MXFP4 experts, which
 SGLang keeps beside its a4w4 copy for a monokernel: unless its own MoE reads them
-(``SGLANG_TLX_MOE_A16W4``), they wait in host memory from the build to that bind
-(``_stage_stored_experts``), so SGLang sizes the KV cache as without the monokernel.
+(:func:`sglang_reads_stored_experts`, never in upstream SGLang), they wait in host
+memory from the build to that bind (``_stage_stored_experts``), so SGLang sizes the KV
+cache as without the monokernel.
 
 No compile while serving: a launch's Triton key holds no value that changes from step
 to step. The layer (``layer``) and the code range are ``do_not_specialize``; every other
@@ -158,10 +159,12 @@ def _to_host(t: torch.Tensor) -> torch.Tensor:
 
 
 def sglang_reads_stored_experts() -> bool:
-    """Whether SGLang's own MoE reads the stored MXFP4 experts (``SGLANG_TLX_MOE_A16W4=1``,
-    read as the ROCm Muse Spark ``tlx_ops`` reads it; that module is not in every SGLang);
-    otherwise its paths read the a4w4 preshuffled copy and the stored one is the
-    monokernel's alone (``model._a4w4_keeps_native``)."""
+    """Whether SGLang's own MoE reads the stored MXFP4 experts. Upstream SGLang never does:
+    its Muse Spark MoE reads the a4w4 preshuffled copy, and the stored one is the
+    monokernel's alone (``model._a4w4_keeps_native``), so this is always false there. A
+    SGLang build with the ROCm Muse Spark ``tlx_ops`` module routes its MoE to the stored
+    experts under ``SGLANG_TLX_MOE_A16W4=1`` (read here as that module reads it); the
+    stored experts must then stay on the device. Not a switch of this plugin."""
     return os.environ.get("SGLANG_TLX_MOE_A16W4", "0") == "1"
 
 
@@ -380,8 +383,9 @@ class MuseTlxRunner:
         """Drop the kernel layers' stored MXFP4 experts from the device before SGLang sizes
         the KV cache, so the server holds the experts as a server without the monokernel
         does: SGLang keeps them beside its a4w4 preshuffled copy only for a monokernel,
-        and (``SGLANG_TLX_MOE_A16W4`` off) its own paths read the preshuffled copy once
-        ``native_dropped`` is set (``mxfp4_moe.prepare_a4w4_weights(keep_native=False)``).
+        and (:func:`sglang_reads_stored_experts` false) its own paths read the preshuffled
+        copy once ``native_dropped`` is set
+        (``mxfp4_moe.prepare_a4w4_weights(keep_native=False)``).
         ``keep``: the launches' slices are gathered from them at the first bind, so they
         wait in host memory until then (``_build_experts``); else they go."""
         import time

@@ -16,6 +16,9 @@
 **/*minimax_m3* @zijiecode
 **/*minimax_m31* @kevin-mii
 **/*muse_spark* @zijiecode @RolaoDenthu
+# The opt-in TLX implementation (muse_spark/muse_tlx/) and its tests, with the Muse Spark owners.
+**/*muse_tlx* @bangtianliu @zijiecode @RolaoDenthu
+**/*muse_spark_tlx* @bangtianliu @zijiecode @RolaoDenthu
 sgl_amd_mono/qwen35_a17b/ @yichiche
 **/*qwen35_a17b* @yichiche
 **/*qwen38_a95b_mxfp4* @yichiche

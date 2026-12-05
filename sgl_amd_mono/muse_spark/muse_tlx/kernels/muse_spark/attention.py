@@ -46,7 +46,7 @@ import triton.language.extra.tlx as tlx
 from .. import mx, schedule
 from ..fp8 import e4m3_bits
 from .._scheduling import wave_uniform_i32
-from .._tlx import barrier, glayout, next_pow2, regs_per_thread
+from .._tlx import barrier, dot_operand, glayout, mfma, next_pow2, regs_per_thread, slice_of
 from ..plan import Stage, placement
 from .dims import GATE_ROW, HEAD_DIM, K_ROW, KV_HEADS, Q_HEADS, QKVG, V_ROW
 from .qkvg import PROJ_WORDS
@@ -133,7 +133,7 @@ def _mfma(nw, QM, K):
     """The qk (``K`` 32) and pv (``K`` 16) MFMA layouts: with 32 MFMA rows or more the warps split
     the rows in two and the keys in ``nw / 2``."""
     rw = 2 if QM >= 32 else 1
-    return tlx.amd_mfma_layout(version=4, instr_shape=[16, 16, K], transposed=True, warps_per_cta=[rw, nw // rw])
+    return mfma(version=4, instr_shape=[16, 16, K], transposed=True, warps_per_cta=[rw, nw // rw])
 
 
 @triton.constexpr_function
@@ -147,7 +147,7 @@ def _copy_layout(nw, bits, shape):
 def _group_layout(nw, K, G=2):
     """``[key group, row, ...]`` MFMA layouts: ``G`` key groups of ``nw / G`` warps."""
     G = int(G)
-    return tlx.amd_mfma_layout(version=4, instr_shape=[16, 16, K], transposed=True, warps_per_cta=[G, nw // G, 1])
+    return mfma(version=4, instr_shape=[16, 16, K], transposed=True, warps_per_cta=[G, nw // G, 1])
 
 
 @triton.constexpr_function
@@ -237,7 +237,7 @@ def head_stage(mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj, ROPE: t
     mb = mb.row(row)
     NW: tl.constexpr = tlx.num_warps()
     pl: tl.constexpr = _pair_layout(2, NW, [HEAD // 2, 4])
-    jl: tl.constexpr = tlx.slice_layout(pl, 1)
+    jl: tl.constexpr = slice_of(pl, 1)
     j = tlx.require_layout(tl.arange(0, HEAD // 2), jl)
     e = tl.arange(0, 4)[None, :]
     pos = tl.load(seq_len + row) - 1
@@ -322,7 +322,7 @@ def _multi_task(seq_len, task, ROWS: tl.constexpr, SPLITS: tl.constexpr, WINDOW:
 def _chunk_keys(c0, hi, cl: tl.constexpr):
     """Key positions of chunk ``c0 ..``, one per row of ``cl``. Positions from ``hi`` repeat the split's last key (or
     key 0): their scores are masked to -inf."""
-    j = c0 + tlx.require_layout(tl.arange(0, BN), tlx.slice_layout(cl, 1))
+    j = c0 + tlx.require_layout(tl.arange(0, BN), slice_of(cl, 1))
     return tl.maximum(tl.minimum(j, hi - 1), 0)
 
 
@@ -370,7 +370,7 @@ def _softmax_step(q, keys, values, valid, m, l, acc, qk: tl.constexpr, pv: tl.co
         pvv = tl.dot(tlx.require_layout((p - p_hi.to(tl.float32)).to(tl.bfloat16), p_layout), values, pvv)
     else:
         pvv = tl.dot(tlx.require_layout(p.to(tl.bfloat16), p_layout), values, pvv)
-    acc = acc * tlx.require_layout(alpha, tlx.slice_layout(pv, 1))[:, None] + pvv
+    acc = acc * tlx.require_layout(alpha, slice_of(pv, 1))[:, None] + pvv
     return m_new, l, tlx.require_layout(acc, pv)
 
 
@@ -397,7 +397,7 @@ def _group_softmax_step(q, keys, values, valid, m, l, acc, qk3: tl.constexpr, pv
         pvv = tl.dot(tlx.require_layout((p - p_hi.to(tl.float32)).to(tl.bfloat16), p_layout), values, pvv)
     else:
         pvv = tl.dot(tlx.require_layout(p.to(tl.bfloat16), p_layout), values, pvv)
-    acc = acc * tlx.require_layout(alpha, tlx.slice_layout(pv3, 2))[:, :, None] + pvv
+    acc = acc * tlx.require_layout(alpha, slice_of(pv3, 2))[:, :, None] + pvv
     return m_new, l, tlx.require_layout(acc, pv3)
 
 
@@ -480,13 +480,13 @@ def _group_pv(p, alpha, v_slot, acc, pv3: tl.constexpr, p_layout: tl.constexpr):
     step (16 keys) at a time, each right before its MFMA, instead of the whole chunk at once. The 4 MFMAs accumulate
     in key order, as one K = 64 MFMA does."""
     G: tl.constexpr = acc.shape[0]
-    v3: tl.constexpr = tlx.dot_operand_layout(1, pv3, 4)
+    v3: tl.constexpr = dot_operand(1, pv3, 4)
     pvv = tlx.require_layout(tl.zeros(acc.shape, tl.float32), pv3)
     quarters = _key_quarters(p.to(tl.bfloat16))
     for t in tl.static_range(4):
         values = tlx.local_load(tlx.local_slice(v_slot, [0, 16 * t, 0], [G, 16, HEAD]), layout=v3).to(tl.bfloat16)
         pvv = tlx.require_layout(tl.dot(tlx.require_layout(quarters[t], p_layout), values, pvv), pv3)
-    return tlx.require_layout(acc * tlx.require_layout(alpha, tlx.slice_layout(pv3, 2))[:, :, None] + pvv, pv3)
+    return tlx.require_layout(acc * tlx.require_layout(alpha, slice_of(pv3, 2))[:, :, None] + pvv, pv3)
 
 
 @triton.jit
@@ -507,19 +507,19 @@ def _group_keys(q, k_ring, v_ring, table, k_cache, v_cache, g, lo, hi, pa, pb, o
     KW: tl.constexpr = BN // G
     qk3: tl.constexpr = _group_layout(NW, 32, G)
     pv3: tl.constexpr = _group_layout(NW, 16, G)
-    q3l: tl.constexpr = tlx.dot_operand_layout(0, qk3, 8)
-    k3: tl.constexpr = tlx.dot_operand_layout(1, qk3, 8)
-    p3: tl.constexpr = tlx.dot_operand_layout(0, pv3, 4)
-    v3: tl.constexpr = tlx.dot_operand_layout(1, pv3, 4)
+    q3l: tl.constexpr = dot_operand(0, qk3, 8)
+    k3: tl.constexpr = dot_operand(1, qk3, 8)
+    p3: tl.constexpr = dot_operand(0, pv3, 4)
+    v3: tl.constexpr = dot_operand(1, pv3, 4)
     # Every group's copy of q: one conversion, then a broadcast in registers.
-    q_w = tlx.require_layout(q, tlx.slice_layout(q3l, 0))
+    q_w = tlx.require_layout(q, slice_of(q3l, 0))
     q_w = tlx.require_layout(q_w[None, :, :] + tlx.require_layout(tl.zeros([G, QM, HEAD], tl.bfloat16), q3l), q3l)
-    ww = tlx.require_layout(tl.arange(0, G), tlx.slice_layout(tlx.slice_layout(qk3, 2), 1))[:, None, None]
-    jw = tlx.require_layout(tl.arange(0, KW), tlx.slice_layout(tlx.slice_layout(qk3, 1), 0))[None, None, :]
-    m_w = tlx.require_layout(tl.full([G, QM], float("-inf"), tl.float32), tlx.slice_layout(qk3, 2))
-    l_w = tlx.require_layout(tl.zeros([G, QM], tl.float32), tlx.slice_layout(qk3, 2))
+    ww = tlx.require_layout(tl.arange(0, G), slice_of(slice_of(qk3, 2), 1))[:, None, None]
+    jw = tlx.require_layout(tl.arange(0, KW), slice_of(slice_of(qk3, 1), 0))[None, None, :]
+    m_w = tlx.require_layout(tl.full([G, QM], float("-inf"), tl.float32), slice_of(qk3, 2))
+    l_w = tlx.require_layout(tl.zeros([G, QM], tl.float32), slice_of(qk3, 2))
     acc_w = tlx.require_layout(tl.zeros([G, QM, HEAD], tl.float32), pv3)
-    pages = tlx.require_layout(pages, tlx.slice_layout(cl, 1))  # pinned, as in _ring_keys
+    pages = tlx.require_layout(pages, slice_of(cl, 1))  # pinned, as in _ring_keys
     if PIPE:
         # Software pipelined: chunk 0's QK before the loop (chunks 0 and 1 are in flight). Iteration i then runs
         # chunk i's softmax, chunk i + 1's QK and chunk i's PV, so chunk i + 1's QK MFMAs overlap chunk i's
@@ -593,7 +593,7 @@ def _group_keys(q, k_ring, v_ring, table, k_cache, v_cache, g, lo, hi, pa, pb, o
     tlx.async_load_wait_group(0)
     if LDS_MERGE:
         l3: tl.constexpr = _groups_layout(NW, G, QM)
-        l2: tl.constexpr = tlx.slice_layout(l3, 2)
+        l2: tl.constexpr = slice_of(l3, 2)
         m_buf = tlx.local_view(tlx.local_alloc((G, QM), tl.float32, 1), 0)
         l_buf = tlx.local_view(tlx.local_alloc((G, QM), tl.float32, 1), 0)
         a_buf = tlx.local_view(tlx.local_alloc((G, QM, HEAD), tl.float32, 1), 0)
@@ -609,16 +609,16 @@ def _group_keys(q, k_ring, v_ring, table, k_cache, v_cache, g, lo, hi, pa, pb, o
         scale = tl.exp2(m_all - m_safe[None, :])
         l_sum = tl.sum(l_all * scale, axis=0)
         acc_sum = tl.sum(a_all * scale[:, :, None], axis=0)
-        return (tlx.require_layout(m_max, tlx.slice_layout(qk, 1)), tlx.require_layout(l_sum, tlx.slice_layout(qk, 1)),
+        return (tlx.require_layout(m_max, slice_of(qk, 1)), tlx.require_layout(l_sum, slice_of(qk, 1)),
                 tlx.require_layout(acc_sum, pv))
     # The groups' states into one: their LSE merge, once.
     m_max = tl.max(m_w, axis=0)
     m_safe = tl.where(m_max == float("-inf"), 0.0, m_max)
     scale = tl.exp2(m_w - m_safe[None, :])
     l_sum = tl.sum(l_w * scale, axis=0)
-    acc_w = acc_w * tlx.require_layout(scale, tlx.slice_layout(pv3, 2))[:, :, None]
+    acc_w = acc_w * tlx.require_layout(scale, slice_of(pv3, 2))[:, :, None]
     acc_sum = tl.sum(acc_w, axis=0)
-    return (tlx.require_layout(m_max, tlx.slice_layout(qk, 1)), tlx.require_layout(l_sum, tlx.slice_layout(qk, 1)),
+    return (tlx.require_layout(m_max, slice_of(qk, 1)), tlx.require_layout(l_sum, slice_of(qk, 1)),
             tlx.require_layout(acc_sum, pv))
 
 
@@ -627,18 +627,18 @@ def _ring_keys(q, k_ring, v_ring, table, k_cache, v_cache, g, lo, hi, pages, cl:
                qk: tl.constexpr, pv: tl.constexpr, KV_PAGE: tl.constexpr = PAGE, P2: tl.constexpr = False):
     """The cached keys ``lo .. hi`` in chunks of ``BN`` through the ring (it holds chunks 0 and 1, ``pages`` locates
     chunk 2), every warp on its share of each chunk. Returns ``m``, ``l`` and ``acc`` with the keys folded in."""
-    k_layout: tl.constexpr = tlx.dot_operand_layout(1, qk, 8)
-    v_layout: tl.constexpr = tlx.dot_operand_layout(1, pv, 4)
-    p_layout: tl.constexpr = tlx.dot_operand_layout(0, pv, 4)
+    k_layout: tl.constexpr = dot_operand(1, qk, 8)
+    v_layout: tl.constexpr = dot_operand(1, pv, 4)
+    p_layout: tl.constexpr = dot_operand(0, pv, 4)
     # The loop-carried arguments are pinned again here: a helper argument as a loop's initial value sends
     # TLX's layout reconciliation (TritonTLXFixup) into a loop.
-    m = tlx.require_layout(m, tlx.slice_layout(qk, 1))
-    l = tlx.require_layout(l, tlx.slice_layout(qk, 1))
+    m = tlx.require_layout(m, slice_of(qk, 1))
+    l = tlx.require_layout(l, slice_of(qk, 1))
     acc = tlx.require_layout(acc, pv)
-    pages = tlx.require_layout(pages, tlx.slice_layout(cl, 1))
+    pages = tlx.require_layout(pages, slice_of(cl, 1))
     i = 0
     for c0 in range(lo, hi, BN):
-        js = c0 + tlx.require_layout(tl.arange(0, BN), tlx.slice_layout(qk, 0))
+        js = c0 + tlx.require_layout(tl.arange(0, BN), slice_of(qk, 0))
         valid = (js[None, :] < hi) & (js[None, :] >= row_first[:, None])
         # Every wave is done with the slot the next copy refills (chunk i - 1's); then the pages of chunk i + 3 and
         # chunk i + 2's copies (at pages loaded before chunk i + 1's) go before this chunk's math.
@@ -691,9 +691,9 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
     NW: tl.constexpr = tlx.num_warps()
     qk: tl.constexpr = _mfma(NW, QM, 32)
     pv: tl.constexpr = _mfma(NW, QM, 16)
-    q_layout: tl.constexpr = tlx.dot_operand_layout(0, qk, 8)
-    p_layout: tl.constexpr = tlx.dot_operand_layout(0, pv, 4)
-    v_layout: tl.constexpr = tlx.dot_operand_layout(1, pv, 4)
+    q_layout: tl.constexpr = dot_operand(0, qk, 8)
+    p_layout: tl.constexpr = dot_operand(0, pv, 4)
+    v_layout: tl.constexpr = dot_operand(1, pv, 4)
 
     L0 = tl.load(seq_len + base) - 1
     # The cached keys of the splits: from row 0's first key, before L0.
@@ -732,7 +732,7 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
         offs = tl.arange(0, PAGE)[:, None] * KV_STRIDE + tl.arange(0, HEAD)[None, :]
         pa = hi * 0
         pb = hi * 0
-        pages = tlx.require_layout(tl.zeros([BN], tl.int32), tlx.slice_layout(cl, 1))
+        pages = tlx.require_layout(tl.zeros([BN], tl.int32), slice_of(cl, 1))
         if PAGES:
             if long:
                 p0a = _page_of(table, lo, hi)
@@ -776,8 +776,8 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
     if ROPE:
         # The RoPE rows load before the poll: a load after a poll would start only when the poll returns. Buffer
         # loads: the Coalesce pass would re-lay out a tt.load.
-        ql_q: tl.constexpr = tlx.slice_layout(q3, 2)
-        ql_k: tl.constexpr = tlx.slice_layout(k3, 2)
+        ql_q: tl.constexpr = slice_of(q3, 2)
+        ql_k: tl.constexpr = slice_of(k3, 2)
         cq = tlx.buffer_load(cos_sin, tlx.require_layout((L0 + q_tok) * HEAD + qp, ql_q))
         sq = tlx.buffer_load(cos_sin, tlx.require_layout((L0 + q_tok) * HEAD + HEAD // 2 + qp, ql_q))
         ck = tlx.buffer_load(cos_sin, tlx.require_layout((L0 + k_tok) * HEAD + qp, ql_k))
@@ -821,14 +821,14 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
     tlx.local_store(cur_v, _to_cache(tl.reshape(tl.join(v_lo, v_hi), [KT, HEAD]), kv_dtype, KV_PAGE).to(tl.bfloat16))
 
     # Row t's first attended key (a sliding layer's window).
-    qi = tlx.require_layout(tl.arange(0, QM), tlx.slice_layout(qk, 1))
+    qi = tlx.require_layout(tl.arange(0, QM), slice_of(qk, 1))
     qi_tok = tl.minimum(qi // GROUP, C - 1)
     if WINDOW == 0:
         row_first = tl.zeros_like(qi_tok)
     else:
         row_first = L0 + qi_tok - WINDOW + 1
-    m = tlx.require_layout(tl.full([QM], float("-inf"), tl.float32), tlx.slice_layout(qk, 1))
-    l = tlx.require_layout(tl.zeros([QM], tl.float32), tlx.slice_layout(qk, 1))
+    m = tlx.require_layout(tl.full([QM], float("-inf"), tl.float32), slice_of(qk, 1))
+    l = tlx.require_layout(tl.zeros([QM], tl.float32), slice_of(qk, 1))
     acc = tlx.require_layout(tl.zeros([QM, HEAD], tl.float32), pv)
     if GROUPED:
         if long:
@@ -853,28 +853,28 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
                                qk, pv, KV_PAGE)
     # The launch's tokens: token u is the key at L0 + u; row t attends u <= t.
     barrier()
-    u = tlx.require_layout(tl.arange(0, KT), tlx.slice_layout(qk, 0))
+    u = tlx.require_layout(tl.arange(0, KT), slice_of(qk, 0))
     if MULTI:
         own = (u[None, :] <= qi_tok[:, None]) & (u[None, :] < C) & (s == nsplit - 1)
     else:
         own = (u[None, :] <= qi_tok[:, None]) & (u[None, :] < C) & (s == SPLITS - 1)
     if MULTI:
-        m, l, acc = _softmax_step(q, tlx.local_load(tlx.local_trans(cur_k), layout=tlx.dot_operand_layout(1, qk, 8)),
+        m, l, acc = _softmax_step(q, tlx.local_load(tlx.local_trans(cur_k), layout=dot_operand(1, qk, 8)),
                                   tlx.local_load(cur_v, layout=v_layout), own, m, l, acc, qk, pv, p_layout, MULTI_P2)
     else:
-        m, l, acc = _softmax_step(q, tlx.local_load(tlx.local_trans(cur_k), layout=tlx.dot_operand_layout(1, qk, 8)),
+        m, l, acc = _softmax_step(q, tlx.local_load(tlx.local_trans(cur_k), layout=dot_operand(1, qk, 8)),
                                   tlx.local_load(cur_v, layout=v_layout), own, m, l, acc, qk, pv, p_layout)
-    l_acc = tlx.require_layout(l, tlx.slice_layout(pv, 1))
+    l_acc = tlx.require_layout(l, slice_of(pv, 1))
     out = acc / tl.where(l_acc > 0, l_acc, 1.0)[:, None]
     lse = tl.where(l > 0, m + tl.log2(tl.where(l > 0, l, 1.0)), float("-inf"))
-    r = tlx.require_layout(tl.arange(0, QM), tlx.slice_layout(pv, 1))
-    c = tlx.require_layout(tl.arange(0, HEAD), tlx.slice_layout(pv, 0))
+    r = tlx.require_layout(tl.arange(0, QM), slice_of(pv, 1))
+    c = tlx.require_layout(tl.arange(0, HEAD), slice_of(pv, 0))
     part = ((s * KV_HEADS + g) * GROUP + r[:, None] % GROUP) * HEAD + c[None, :]
     # Plain words (row r's copy starts at word 2 row_offset(r)), then the flag.
     mb.store_words("part", tlx.require_layout(2 * mb.row_offset(base + r[:, None] // GROUP) + part, pv),
                    tlx.require_layout(out, pv), mask=tlx.require_layout((r < C * GROUP)[:, None] & (c >= 0)[None, :],
                                                                         pv))
-    ql1: tl.constexpr = tlx.slice_layout(qk, 1)
+    ql1: tl.constexpr = slice_of(qk, 1)
     mb.store_words("lse",
                    tlx.require_layout(2 * mb.row_offset(base + qi // GROUP) + s * Q_HEADS + g * GROUP + qi % GROUP,
                                       ql1), tlx.require_layout(lse, ql1), mask=tlx.require_layout(qi < C * GROUP, ql1))
@@ -898,8 +898,8 @@ def merge_stage(mb, task, SPLITS: tl.constexpr, seq_len=None, WINDOW: tl.constex
     hh = h % GROUP
     NW: tl.constexpr = tlx.num_warps()
     ml: tl.constexpr = _merge_layout(NW, [SPLITS, HEAD])
-    sl: tl.constexpr = tlx.slice_layout(ml, 1)
-    cl: tl.constexpr = tlx.slice_layout(ml, 0)
+    sl: tl.constexpr = slice_of(ml, 1)
+    cl: tl.constexpr = slice_of(ml, 0)
     s = tlx.require_layout(tl.arange(0, SPLITS), sl)
     c = tlx.require_layout(tl.arange(0, HEAD), cl)
     if MULTI:

@@ -53,6 +53,34 @@ class _GluonBuilder:
         return cls._state[1]
 
 
+# Register-layout constructors that run on the host under either TLX. fbtriton's ``tlx.amd_mfma_layout``,
+# ``dot_operand_layout`` and ``slice_layout`` are layout classes; uTLX's are builtins (not callable from a
+# ``constexpr_function``) over the encoding classes in ``tlx.layout_ops``, whose slice also takes a linear parent.
+@triton.constexpr_function
+def mfma(version, instr_shape, transposed, warps_per_cta):
+    """``tlx.amd_mfma_layout(version, instr_shape, transposed, warps_per_cta)``."""
+    args = (int(version), [int(d) for d in instr_shape], bool(transposed), [int(w) for w in warps_per_cta])
+    if isinstance(tlx.amd_mfma_layout, type):
+        return tlx.amd_mfma_layout(*args)
+    return tlx.layout_ops.amd_mfma_layout_encoding(*args)
+
+
+@triton.constexpr_function
+def dot_operand(op_idx, parent, k_width):
+    """``tlx.dot_operand_layout(op_idx, parent, k_width)``."""
+    if isinstance(tlx.dot_operand_layout, type):
+        return tlx.dot_operand_layout(int(op_idx), parent, int(k_width))
+    return tlx.layout_ops.dot_operand_layout_encoding(int(op_idx), parent, int(k_width))
+
+
+@triton.constexpr_function
+def slice_of(parent, dim):
+    """``tlx.slice_layout(parent, dim)`` of any distributed parent (MFMA, dot operand, linear, Gluon)."""
+    if isinstance(tlx.slice_layout, type):
+        return tlx.slice_layout(parent, int(dim))
+    return tlx.layout_ops.slice_layout_encoding(parent, int(dim))
+
+
 @triton.constexpr_function
 def glayout(layout, shape):
     """The distributed Gluon layout ``layout`` (a ``triton.experimental.gluon.language`` layout object: blocked,

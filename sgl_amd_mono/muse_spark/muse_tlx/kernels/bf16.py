@@ -24,7 +24,7 @@ import triton.language.extra.tlx as tlx
 
 from . import mx
 from . import schedule
-from ._tlx import barrier, linear_layout, next_pow2, shared
+from ._tlx import barrier, dot_operand, linear_layout, mfma, next_pow2, shared, slice_of
 from .glayouts import blocked, pin
 
 KITER = tl.constexpr(32)  # K values per MFMA
@@ -33,18 +33,17 @@ KITER = tl.constexpr(32)  # K values per MFMA
 @triton.constexpr_function
 def mfma_layout(split_k, n_waves):
     """Rank-3 BF16 MFMA layout: ``split_k`` K-split waves x ``n_waves`` N16 waves."""
-    return tlx.amd_mfma_layout(version=4, instr_shape=[16, 16, 32], transposed=True,
-                               warps_per_cta=[split_k, 1, n_waves])
+    return mfma(version=4, instr_shape=[16, 16, 32], transposed=True, warps_per_cta=[split_k, 1, n_waves])
 
 
 @triton.constexpr_function
 def a_layout(split_k, n_waves):
-    return tlx.dot_operand_layout(0, mfma_layout(split_k, n_waves), 8)
+    return dot_operand(0, mfma_layout(split_k, n_waves), 8)
 
 
 @triton.constexpr_function
 def b_layout(split_k, n_waves):
-    return tlx.dot_operand_layout(1, mfma_layout(split_k, n_waves), 8)
+    return dot_operand(1, mfma_layout(split_k, n_waves), 8)
 
 
 @triton.constexpr_function
@@ -62,7 +61,7 @@ def a_linear(split_k, n_waves):
 def _rows_load_layout(split_k, n_waves, RP):
     """The layout :func:`_a_tile` loads the ``[SPLIT, RP, 32]`` rows in: the A layout split to ``[SPLIT, 16 // RP, RP,
     32]``, sliced at dim 1."""
-    return tlx.slice_layout(mx._split_mfma_rows(a_linear(split_k, n_waves), RP), 1)
+    return slice_of(mx._split_mfma_rows(a_linear(split_k, n_waves), RP), 1)
 
 
 @triton.jit

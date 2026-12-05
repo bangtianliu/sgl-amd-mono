@@ -28,7 +28,7 @@ import triton.language as tl
 import triton.language.extra.tlx as tlx
 
 from . import schedule
-from ._tlx import aggregate, asm_multi, asm_void, barrier, lanes, utlx
+from ._tlx import aggregate, asm_in_layout, asm_multi, asm_void, barrier, lanes, utlx
 from .glayouts import as_linear, blocked, elems, pin
 from .plan import LAYER_SLOTS as _SLOTS
 
@@ -143,8 +143,8 @@ def _put_pinned(ptrs, payload, tag, mask, SCOPE: tl.constexpr, LAYOUT: tl.conste
     if RUN:
         # Every register of a thread's run carries the run's first address.
         ptrs = ptrs - tl.arange(0, ptrs.shape[0]) % P
-    tl.inline_asm_elementwise(_put_asm(P, SCOPE, RUN), _put_constraints(P),
-                              [pin(ptrs, LAYOUT), pair, pred], dtype=tl.int64, is_pure=False, pack=P)
+    asm_in_layout(_put_asm(P, SCOPE, RUN), _put_constraints(P), [pin(ptrs, LAYOUT), pair, pred], dtype=tl.int64,
+                  is_pure=False, pack=P)
 
 
 # Load modifiers of a poll by scope: agent scope bypasses the vL1D; system scope also bypasses the L2.

@@ -470,11 +470,17 @@ class Mailbox:
         self.plan = tl.constexpr(plan)
         self.peers = tl.constexpr(None) if peers is None else peers
 
-    @triton.jit
-    def row_offset(self, row):
+    @tl.core.builtin
+    def row_offset(self, row, _semantic=None):
         """Pair offset of row ``row``'s copy of every region. Rows past the launch's rows map to its last row, which
-        a poll may read. A put must mask them."""
-        return tl.minimum(row, schedule.rows(self.plan) - 1) * schedule.row_pairs(self.plan)
+        a poll may read. A put must mask them.
+
+        A builtin, so its two ops are emitted in the caller, in ``row``'s layout: uTLX keys a ``@triton.jit``
+        helper's specialization on shape and dtype only, so a jit ``row_offset`` called on two layouts of one shape
+        would put the second caller's rows in the first's layout."""
+        key = tl.core._unwrap_if_constexpr(self.plan)
+        last = tl.minimum(row, key.plan.rows - 1, _semantic=_semantic)
+        return last.__mul__(key.plan.row_pairs, _semantic=_semantic)
 
     @triton.jit
     def row(self, row):

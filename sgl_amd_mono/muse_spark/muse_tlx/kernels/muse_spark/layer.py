@@ -41,7 +41,6 @@ BASES = {
     "slt": 152,
     "xq": 240,
     "ex1": 0,
-    "exr": 192,
     "ex2": 0,
     "comb": 64,
     "unpool": 128,
@@ -49,21 +48,17 @@ BASES = {
 }
 # Up to 8 rows the comb tasks take CTAs 0 .. 63, so the 128 unpool tasks on CTAs 64 .. 191 follow ex2 tasks only
 # (behind a comb task, an unpool poll would also wait for comb's cmb puts).
-CHAINED_BASES = {**BASES, "tail": 64, "router": 160, "pool": 224, "merge": 128, "exr": 0, "comb": 0, "unpool": 64}
-NEXT_BASES = {**CHAINED_BASES, "qnext": 192, "out": 96, "exr": 128}
-# WIDE / WIDE_NEXT_EXR: past 8 rows the attention tail takes CTAs 64 .. 191 (8 tasks a row),
-# so the router and topk move to CTAs 192 .., the pool's two row groups to 208 .., xq to 160 .. and comb to 192 ..;
-# with qnext exr runs in 4 parts from CTA 0.
+CHAINED_BASES = {**BASES, "tail": 64, "router": 160, "pool": 224, "merge": 128, "comb": 0, "unpool": 64}
+NEXT_BASES = {**CHAINED_BASES, "qnext": 192, "out": 96}
+# WIDE: past 8 rows the attention tail takes CTAs 64 .. 191 (8 tasks a row),
+# so the router and topk move to CTAs 192 .., the pool's two row groups to 208 .., xq to 160 .. and comb to 192 ...
 WIDE = {"router": 192, "topk": 192, "pool": 208, "xq": 160, "comb": 192}
-WIDE_NEXT_EXR = (0, 4)
 
 
 def _bases(rows: int, next_qkvg: bool, *names: str) -> dict[str, int]:
     table = NEXT_BASES if next_qkvg else BASES if rows == 1 else CHAINED_BASES
     if rows > 8:
         table = {**table, **WIDE}
-        if next_qkvg:
-            table = {**table, "exr": WIDE_NEXT_EXR[0]}
     return {name: table[name] for name in names}
 
 
@@ -98,15 +93,6 @@ CODE_BASE = 192
 GATE_BASE_FULL = 160
 
 
-def _exr_parts(rows: int, next_qkvg: bool) -> int:
-    """The exr tasks' parts: one at one row, past it two with qnext (four past 8 rows), else ``EXR_PARTS``."""
-    if rows == 1:
-        return 1
-    if next_qkvg:
-        return WIDE_NEXT_EXR[1] if rows > 8 else 2
-    return int(moe_experts.EXR_PARTS)
-
-
 def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: bool, bf16_experts: bool,
                multi_req: bool = False) -> Plan:
     """The plan of one layer's launch: ``rows`` rows of requests of ``chain`` tokens. ``own_qkvg``: the launch
@@ -132,8 +118,7 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
               attn_tail.stages(_bases(rows, nq, "oproj", "tail"), rows) +
               moe_route.stages(_bases(rows, nq, "router", "topk"), rows) +
               moe_pool.stages(_bases(rows, nq, "pool"), rows) +
-              moe_experts.stages(_bases(rows, nq, "slt", "xq", "ex1", "exr", "ex2"), rows, _exr_parts(rows, next_qkvg),
-                                 bf16_experts) +
+              moe_experts.stages(_bases(rows, nq, "slt", "xq", "ex1", "ex2"), rows, bf16_experts) +
               moe_tail.stages(_bases(rows, nq, "comb", "unpool", "out"), rows, 8 if next_qkvg else 16, next_qkvg) +
               (qkvg.next_stages(_bases(rows, nq, "qnext")) if next_qkvg else ()))
     peers = attn_tail.PEERS + moe_route.PEERS + moe_pool.PEERS + moe_experts.PEERS + moe_tail.PEERS
@@ -198,24 +183,18 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
     task, active = schedule.stage_task(PLAN, "xq")
     if active:
         moe_experts.xq_stage(mb, task, pre_exp_gain)
-    # A CTA's ex1 and ex2 tasks run in parts: ex1's routes and weights, the A operand, ex1's products, the K sums
-    # (exr), then ex2's weights ahead of ex2's gather.
+    # A CTA's ex1 and ex2 tasks run in parts: the slot table, the A operand, ex1's items (products over the whole K,
+    # SiLU and the quant into h1), then ex2's weights ahead of ex2's gather.
     task1, active1 = schedule.stage_task(PLAN, "ex1")
-    task1 = tl.where(active1, task1, 0)
     task2, active2 = schedule.stage_task(PLAN, "ex2")
     task2 = tl.where(active2, task2, 0)
-    # The first slots' experts come from route alone, so their weights go out before the slot-table wait; from
-    # EX1_PREFETCH_ROWS rows the second slot's B tiles go to LDS during the A poll.
-    e1, e2 = moe_experts.ex1_first_experts(mb, task1, task2)
-    loads1 = moe_experts.ex1_issue(task1, active1, e1, w13, w13s, s13_we, s13_se, s13_lin, s13_nb)
+    # The ex2 lane's first expert comes from route alone, so its weights go out before the gather.
+    e2 = moe_experts.ex2_first_expert(mb, task2)
     union = moe_experts.union_of(moe_experts.ex1_poll_slt(mb))
-    pre1 = moe_experts.ex1_prefetch(mb, task1, active1, union, w13, s13_we)
-    a1 = moe_experts.ex1_xq(mb, task1)
+    first1 = moe_experts.ex1_first(task1, union, w13, w13s, s13_we, s13_se, s13_lin, s13_nb)
+    a1 = moe_experts.ex1_xq(mb)
     if active1:
-        moe_experts.ex1_finish(mb, task1, a1, loads1, e1, union, pre1, w13, w13s, s13_we, s13_se, s13_lin, s13_nb)
-    task, active = schedule.stage_task(PLAN, "exr")
-    if active:
-        moe_experts.exr_stage(mb, task, union, False, "exr")
+        moe_experts.ex1_stage(mb, task1, a1, union, first1, w13, w13s, s13_we, s13_se, s13_lin, s13_nb)
     loads2 = moe_experts.ex2_issue(mb, task2, active2, e2, w2, w2s, s2_we, s2_se, s2_lin, s2_nb)
     if active2:
         moe_experts.ex2_finish(mb, task2, loads2, e2, union, w2, w2s, s2_we, s2_se, s2_lin, s2_nb, RANK)

@@ -162,26 +162,80 @@ def swizzled_linear(vec, per_phase, max_phase, order, shape):
     return tlx.shared_linear_layout_encoding(ll.offset_bases, ll.block_bases, alignment=16)
 
 
+def _utlx_host():
+    """:func:`utlx` for host code (builtins)."""
+    return hasattr(tlx, "layout_ops")
+
+
+def _asm_in_layout(asm, constraints, args, dtype, is_pure, pack, _semantic):
+    """uTLX: ``tt.elementwise_inline_asm`` with every operand and result in the layout of the first operand that
+    carries one, or None when no operand does. uTLX's wrapper releases the operands' layouts instead, and the layout
+    pass then gives a packed asm operands a layout with fewer registers a thread than ``pack``: the lowering pads the
+    asm with undefined operands (a poll's pointers). Kept in the operands' layout, the asm packs the registers the
+    layout gives a thread, as on fbtriton. Each operand reaches the asm through a reshape marked ``efficient_layout``,
+    which the layout pass keeps as an anchor, so the asm cannot inherit the layout of whatever computed its operands
+    (a pinned put would otherwise store from the owners of another layout's copies, and its consumer waits forever);
+    the asm is emitted impure (``is_pure`` is ignored), so the pass cannot rematerialize it in another layout
+    either: a cross-lane asm (the top-8, the slot table) depends on which lane holds which element."""
+    from utlx_plugin.compiler.semantic import _has_layout, _promote_value
+    from utlx_plugin.layout_ops import _carrier, _require
+    args = [_promote_value(a) for a in args]
+    carrier = next((a for a in args if _has_layout(a)), None)
+    if carrier is None:
+        return None
+    shape = [int(d) for d in carrier.shape]
+    b = _semantic.builder
+
+    def anchored(h):
+        # A reshape to [*shape, 1] marked ``efficient_layout``: the layout pass keeps its result layout (an anchor)
+        # and propagates it to the asm, rather than giving the asm the layout of whatever computed its operands.
+        r = b.create_reshape(h, shape + [1], False)
+        r.set_attr("efficient_layout", b.get_unit_attr())
+        return r
+
+    ops = []
+    for a in args:
+        a = _semantic.to_tensor(a)
+        if not a.type.is_block():
+            a = _semantic.splat(a, shape)
+        ops.append(anchored(_require(_semantic, a, carrier).handle))
+    dtype = tl.core._unwrap_if_constexpr(dtype)
+    multi = isinstance(dtype, (tuple, list, tl.tuple))
+    dts = [tl.core._unwrap_if_constexpr(d) for d in (dtype if multi else (dtype, ))]
+    tys = [anchored(_require(_semantic, _semantic.full(shape, 0, d), carrier).handle).get_type() for d in dts]
+    call = b.create_inline_asm(tl.core._unwrap_if_constexpr(asm), tl.core._unwrap_if_constexpr(constraints), ops, tys,
+                               False, tl.core._unwrap_if_constexpr(pack))
+    outs = [_require(_semantic, _carrier(b.create_reshape(call.get_result(i), shape, False), d), carrier)
+            for i, d in enumerate(dts)]
+    return tl.tuple(outs) if multi else outs[0]
+
+
 @tl.core.builtin
 def asm_multi(asm, constraints, args, dtype, is_pure, pack, _semantic=None):
     """``tl.inline_asm_elementwise`` with several outputs.
 
-    uTLX's wrapper of ``inline_asm_elementwise`` releases the operands' layouts and re-applies the first one to the
-    results, but takes a several-output result for a ``tuple`` where it is a ``tl.tuple``. Here the same round trip
-    handles the ``tl.tuple``; under fbtriton (no wrapper) it is the plain call."""
+    Under fbtriton it is the plain call. uTLX's wrapper of ``inline_asm_elementwise`` releases the operands' layouts
+    (and takes a several-output result for a ``tuple`` where it is a ``tl.tuple``); here the asm keeps its operands'
+    layout instead (:func:`_asm_in_layout`)."""
     asm_fn = tl.core.inline_asm_elementwise
-    drop = getattr(_semantic, "_drop_layout", None)
-    if not getattr(asm_fn, "_utlx", False) or drop is None:
+    if not _utlx_host():
         return asm_fn(asm, constraints, args, dtype, is_pure, pack, _semantic=_semantic)
-    from utlx_plugin.compiler.semantic import _has_layout, _promote_value
-    from utlx_plugin.layout_ops import _require
-    args = [_promote_value(a) for a in args]
-    carrier = next((a for a in args if _has_layout(a)), None)
-    out = asm_fn(asm, constraints, [drop(a) for a in args], dtype, is_pure, pack, _semantic=_semantic)
-    if carrier is None:
-        return out
-    return tl.tuple([_require(_semantic, t, carrier) if t.type.is_block() and list(t.shape) == list(carrier.shape)
-                     else t for t in out])
+    out = _asm_in_layout(asm, constraints, args, dtype, is_pure, pack, _semantic)
+    if out is None:
+        out = asm_fn(asm, constraints, args, dtype, is_pure, pack, _semantic=_semantic)
+    return out
+
+
+@tl.core.builtin
+def asm_in_layout(asm, constraints, args, dtype, is_pure, pack, _semantic=None):
+    """``tl.inline_asm_elementwise`` of one output whose asm depends on its operands' layout (a packed or a
+    cross-lane asm): on uTLX, :func:`_asm_in_layout`."""
+    asm_fn = tl.core.inline_asm_elementwise
+    if _utlx_host():
+        out = _asm_in_layout(asm, constraints, args, dtype, is_pure, pack, _semantic)
+        if out is not None:
+            return out
+    return asm_fn(asm, constraints, args, dtype, is_pure, pack, _semantic=_semantic)
 
 
 @tl.core.builtin

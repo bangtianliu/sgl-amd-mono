@@ -74,7 +74,8 @@ def served_multi_req(full: bool, rows: int, chain: int) -> bool:
     """The per-kind mode of a launch of one-token requests (``chain`` 1, ``rows`` > 1): a full
     layer shares its attn tasks out over the rows by their keys (``multi_req``: 128 tasks a KV head in all, where
     the request loop runs 128 a request, 8 rounds at 8 rows); a sliding layer keeps the request loop (16 tasks a
-    request fit the grid, bit-exact per request with the single-request launch)."""
+    request fit the grid: attention, K / V and expert ids bit-exact per request with the single-request launch; route
+    weights within 3 FP32 ULP, the router reducing 1 row and more rows in different orders)."""
     return full and chain == 1 and rows > 1
 
 

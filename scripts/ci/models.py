@@ -517,6 +517,9 @@ MODELS = {
             "test/kernels/test_muse_spark_dattn.py",
             "test/kernels/test_muse_spark_dhalf.py",
             "test/kernels/test_muse_spark_dmlp.py",
+            # the TLX decode layer launch: against SGLang's ops, graph replay, fail-stop
+            "test/kernels/test_muse_spark_tlx_layer.py",
+            "test/kernels/test_muse_spark_tlx_fault.py",
         ],
         "e2e_tests": [],
         "microbench": [],

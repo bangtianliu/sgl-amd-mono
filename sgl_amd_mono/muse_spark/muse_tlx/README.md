@@ -13,7 +13,7 @@ are based on TokenSpeed's Gluon monokernel for Muse Spark (MIT, see `kernels/REA
 | Model | `amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4` |
 | GPU | gfx950 (MI350X, MI355X) |
 | Parallelism | TP8, EP8 (the kernels slice the experts MoE TP8 at the first forward) |
-| Widths | 1, 2, 4, 8 and 16 rows; 3, 5-7 and 9-15 requests replay the next width's graph with padded rows; a DFlash2 verify of 8 rows for one request |
+| Widths | 1, 2, 4, 8 and 16 rows; 3, 5-7 and 9-15 requests replay the next width's graph with padded rows; a DFlash2 verify of 8 rows a request, for one or two requests |
 | KV cache | `--kv-cache-dtype fp8_e4m3 --page-size 16` (or bf16 in 64-key pages), aiter backend |
 | Compiles | every width at startup, none while serving (a serve-time compile is logged as an error) |
 | Triton | one with TLX: fbtriton, or upstream Triton with uTLX (triton-ext) |

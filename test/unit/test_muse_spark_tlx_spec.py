@@ -157,7 +157,7 @@ def test_another_draft_block_is_refused():
 
 def test_the_spec_serves_up_to_sixteen_decode_requests_on_gfx950():
     # decode batches of 1, 2, 4, 8 and 16 (3, 5-7 and 9-15 replay the next graph,
-    # padded); a DFlash2 verify of 8 rows is width 8 too
+    # padded); DFlash2 verifies of 8 rows, one or two requests, are widths 8 and 16 too
     assert tlx.SPEC.widths("gfx950") == (1, 2, 4, 8, 16) and list(tlx.SPEC.devices) == [
         "gfx950"
     ]
@@ -169,6 +169,9 @@ def test_verify_rows_count_their_drafts_before_them():
     # SGLang's verify seq_lens: the keys before the 8 draft rows
     lens = tlx_runner.row_lengths(torch.tensor([100]), 8, 8, verify=True)
     assert lens.tolist() == list(range(101, 109)) and lens.dtype == torch.int32
+    # two verifies: each request's rows after its own keys
+    lens = tlx_runner.row_lengths(torch.tensor([100, 7]), 16, 8, verify=True)
+    assert lens.tolist() == list(range(101, 109)) + list(range(8, 16))
     # a decode step's seq_lens include its row
     assert tlx_runner.row_lengths(torch.tensor([100]), 1, 1, verify=False).tolist() == [
         100
@@ -219,9 +222,9 @@ def test_a_step_of_several_requests_runs_the_models_forward():
     original = mock.Mock(return_value="native")
     lm = SimpleNamespace(model=SimpleNamespace(language_model=None))
     built = tlx._TlxBuilt(lm, runner=None, original=original)
-    # more than one verify request, or more than 16 decode requests
+    # more than two verify requests, or more than 16 decode requests
     plan = Plan(
-        key=ShapeKey(forward_mode="target_verify", batch_size=2, tokens_per_request=8)
+        key=ShapeKey(forward_mode="target_verify", batch_size=3, tokens_per_request=8)
     )
     assert built.forward(plan, "ids", "pos", "batch") == "native"
     original.assert_called_once_with("ids", "pos", "batch", input_embeds=None)

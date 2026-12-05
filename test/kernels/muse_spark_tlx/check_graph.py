@@ -36,14 +36,14 @@ from sgl_amd_mono.muse_spark.muse_tlx import runner as R
 DEADLINE_S = 30.0
 # The widths' requests: the first ``rows`` of these (one fill of the caches serves them all).
 LENS = [7, 3000, 30000, 2049, 1, 2048, 12345, 31000, 2047, 4096, 65, 20000, 513, 8191, 2, 16384]  # fmt: skip
-VERIFY_LENS = [3008]  # one request of 8 rows (3000 keys before them)
+VERIFY_LENS = [3008, 40008]  # verifies of 8 rows (3000 / 40000 keys before them): of the first, of both
 
 
 def first(case, n):
     """The first ``n`` requests of ``case``, as a step of their own."""
     q = case.q_len
     return Case(
-        f"decode{n}", case.lens[:n], q, case.kv_indices[:n].clone(), case.swa_table[:n].clone(),
+        f"{'verify' if q > 1 else 'decode'}{n}", case.lens[:n], q, case.kv_indices[:n].clone(), case.swa_table[:n].clone(),
         case.out_cache_loc[: n * q].clone(), case.page,
     )  # fmt: skip
 
@@ -109,7 +109,7 @@ def main():
     model = Model(rank, dev)
     runner = model.runner(cpu)
     runner.set_deadline(DEADLINE_S)
-    shapes = [(w, 1) for w in widths] + ([(8, 8)] if args.verify else [])
+    shapes = [(w, 1) for w in widths] + ([(8, 8), (16, 8)] if args.verify else [])
     for rows, q in shapes:
         runner.precompile(rows, q)  # the served build (owned and whole-row variants)
     settle(cpu)
@@ -132,7 +132,7 @@ def main():
     for name, case, steps in phases:
         if steps is None:
             place(case, 12, dev)
-            steps = [Step(case, 200, dev)]
+            steps = [Step(first(case, n), 200 + n, dev) for n in (1, 2)]
             phases[-1] = (name, case, steps)
         for s in steps:
             s.graph = torch.cuda.CUDAGraph()

@@ -21,7 +21,7 @@ What the launch reads of SGLang (``launch``; the glue below is CPU-tested):
   rows, a decode step's include its row;
 * the rows' KV slots (``write_slots``): ``out_cache_loc``, through
   ``full_to_swa_index_mapping`` on a sliding layer (its own SWA pool);
-* the request's page table: ``forward_metadata.kv_indices`` (full layers) or
+* the requests' page tables: ``forward_metadata.kv_indices`` (full layers) or
   ``.swa_page_table`` (sliding layers), in pages of ``--page-size`` keys;
 * the layer's K and V caches, ``[slots, 2, 64]`` FP8 e4m3 at unit scale in 16-key pages
   (the cookbook's) or BF16 in 64-key pages, the format compiled in
@@ -131,8 +131,10 @@ OWNED = HIDDEN // WORLD  # a rank's residual columns between two kernel layers
 WINDOW = 2047  # a sliding layer attends to sliding_window - 1 keys (SGLang's, FlyDSL's)
 # The rows a launch serves: up to 16 one-token decode requests (the kernel's per-kind mode,
 # ``layer.served_multi_req``: full layers share their attention tasks out over the rows by
-# their keys, sliding layers run the request loop), or one DFlash2 verify of 8.
+# their keys, sliding layers run the request loop), or up to two DFlash2 verifies of 8
+# (the request loop: each request's attention against its own pages, causal in its rows).
 MAX_REQUESTS = 16
+MAX_VERIFY_REQUESTS = 2
 CHAIN_ROWS = 16
 MAX_ROWS = 64  # the widest step the spec routes (the check-mode q / o are sized for it)
 LAYER_SLOTS = 64  # mailbox tags: step * LAYER_SLOTS + layer + 1 (kernels/plan.py)
@@ -212,8 +214,8 @@ def no_capture(what: str) -> None:
 
 def max_requests(q_len: int) -> int:
     """The requests a launch takes: up to ``MAX_REQUESTS`` one-token decode requests, or
-    one DFlash2 verify of ``q_len`` rows."""
-    return MAX_REQUESTS if q_len == 1 else 1
+    up to ``MAX_VERIFY_REQUESTS`` DFlash2 verifies of ``q_len`` rows (``CHAIN_ROWS`` in all)."""
+    return MAX_REQUESTS if q_len == 1 else min(MAX_VERIFY_REQUESTS, CHAIN_ROWS // q_len)
 
 
 def kv_format(kv_cache_dtype, page_size: int, window: int = WINDOW) -> tuple:
@@ -371,8 +373,9 @@ class MuseTlxRunner:
 
     def _scratch_bytes(self) -> int:
         """The mailbox scratch of the widest launch: every plan of up to ``CHAIN_ROWS``
-        rows, one request's or one-token requests' (the kernel's per-kind mode), lays its
-        regions out alike for both kinds of layer (``layer_plan``)."""
+        rows, of the requests a launch takes (``max_requests``: one-token requests in the
+        kernel's per-kind mode, or verifies), lays its regions out alike for both kinds of
+        layer (``layer_plan``)."""
         layer, _ = self._kernels()
         pairs = max(
             layer.layer_plan(
@@ -386,7 +389,8 @@ class MuseTlxRunner:
             ).scratch_pairs  # fmt: skip
             for full in (False, True)
             for rows in range(1, CHAIN_ROWS + 1)
-            for chain in {rows, 1}
+            for chain in range(1, rows + 1)
+            if rows % chain == 0 and rows // chain <= max_requests(chain)
         )
         return pairs * 8
 

@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The Muse Spark TLX layer launch against SGLang's ops, at TP8 (``torchrun
 --nproc-per-node 8``): each width the spec declares, one-token decode requests and the
-one-request verify of 8 rows, on a sliding and a full layer, FP8 e4m3 KV in 16-key pages.
+verify of 8 rows a request, one and two requests, on a sliding and a full layer, FP8 e4m3
+KV in 16-key pages.
 
 The launch is the runner's (``MuseTlxRunner.launch``, every launch writing whole rows as
 in check mode) over the runner's packs and expert slices of SGLang-layout modules
@@ -16,11 +17,11 @@ reference:
   whole rows: the FFN half's reference runs on the launch's own residual after attention
   (every rank's columns) and the launch's picks, so these figures are the FFN's alone.
 
-Then the multi-request property: a launch of ``rows`` one-token requests against each
-request launched alone (``rows`` 1). Every K / V row is exact. A full layer shares its
+Then the multi-request property: a launch of several requests against each request
+launched alone. Every K / V row is exact. A full layer shares its
 attention tasks out over the rows (``MULTI``): ``z`` within ``MULTI_Z_ULP``. A sliding
-layer runs the request loop (chain1): its attention outputs (``z``, ``hp``) are bit-exact
-and its top-8 the same; its route weights are not (the router reduces a lone row and
+layer, and a verify of two requests on either kind, runs the request loop (chain1 /
+loop): its attention outputs (``z``, ``hp``) are bit-exact and its top-8 the same; its route weights are not (the router reduces a lone row and
 rows in pairs in different orders), so they and what they weight are held to
 ``CHAIN1_MOE_ULP``.
 
@@ -115,6 +116,9 @@ MIXES = {
 # Verify steps, keys before the 8 rows: below and past the full layer's LONG_KEYS (32768),
 # where its splits take two key groups.
 VERIFY = (3000, 40000)
+# Verify steps of two requests (keys before each one's 8 rows): unequal across LONG_KEYS,
+# equal, and one request with almost no cache.
+VERIFY2 = ((3000, 40000), (8184, 8184), (40000, 17))
 
 # ---- bounds: each with its reason and the value measured over the sweep -----------------
 # The launch's FP32 rounding of its router sums (8192 terms a logit over 8 ranks' partial
@@ -301,9 +305,8 @@ def cell(runner, model, cpu, case, i, seed, fails, alone):
 def multi(runner, model, cpu, case, i, h, a, got, fails, what):
     """Each request of ``case`` launched alone against its row of the launch of them all."""
     dev = model.dev
-    multi_req = model.weights[
-        i
-    ].full  # served_multi_req: a full layer of more than one row
+    q = case.q_len
+    multi_req = model.weights[i].full and q == 1  # served_multi_req: a full layer of one-token rows
     names = ("k", "v", "z", "hp", "ids", "weights", "h", "a")
     # ULPs of each output at its scale: a head of z, a row of the residual and of the next
     # attention input (``scaled_ulps``; an FP32 sum's error is relative to it), each
@@ -312,9 +315,9 @@ def multi(runner, model, cpu, case, i, h, a, got, fails, what):
     rows_off = dict.fromkeys(names, 0)
     worst_ulp = dict.fromkeys(dtypes, 0.0)
     for r in range(case.requests):
-        one = launch(runner, cpu, i, case.alone(r), h[r : r + 1], a[r : r + 1])
+        one = launch(runner, cpu, i, case.alone(r), h[r * q : (r + 1) * q], a[r * q : (r + 1) * q])  # fmt: skip
         for name in names:
-            x, y = got[name][r : r + 1], one[name]
+            x, y = got[name][r * q : (r + 1) * q], one[name]
             if x.dtype == FP8:
                 x, y = x.view(torch.uint8), y.view(torch.uint8)
             if not torch.equal(x, y):
@@ -325,7 +328,7 @@ def multi(runner, model, cpu, case, i, h, a, got, fails, what):
     dist.all_reduce(t, op=dist.ReduceOp.MAX)
     rows_off = dict(zip(names, (int(x) for x in t[: len(names)].tolist())))
     worst_ulp = dict(zip(dtypes, t[len(names) :].tolist()))
-    mode = "multi" if multi_req else "chain1"
+    mode = "multi" if multi_req else "chain1" if q == 1 else "loop"
     if dist.get_rank() == 0:
         print(f"  alone ({mode}): rows differing " + " ".join(f"{n} {rows_off[n]}" + (f" ({worst_ulp[n]:.3g} ulp)" if rows_off[n] and n in dtypes else "") for n in names), flush=True)  # fmt: skip
     if rows_off["k"] or rows_off["v"]:
@@ -334,15 +337,15 @@ def multi(runner, model, cpu, case, i, h, a, got, fails, what):
         if worst_ulp["z"] > MULTI_Z_ULP:
             fails.append(f"{what} (multi): z {worst_ulp['z']:.3g} BF16 ULPs from each request alone (bound {MULTI_Z_ULP})")  # fmt: skip
         return
-    # chain1: the request loop's attention is each request's alone, bit for bit
+    # chain1 / loop: the request loop's attention is each request's alone, bit for bit
     off = {n: rows_off[n] for n in ("z", "hp")}
     if any(off.values()):
-        fails.append(f"{what} (chain1): attention outputs differ from each request alone {off}")  # fmt: skip
+        fails.append(f"{what} ({mode}): attention outputs differ from each request alone {off}")  # fmt: skip
     for n, b in CHAIN1_MOE_ULP.items():
         if worst_ulp[n] > b:
-            fails.append(f"{what} (chain1): {n} {worst_ulp[n]:.3g} ULPs from each request alone (bound {b})")  # fmt: skip
+            fails.append(f"{what} ({mode}): {n} {worst_ulp[n]:.3g} ULPs from each request alone (bound {b})")  # fmt: skip
     if rows_off["ids"]:
-        fails.append(f"{what} (chain1): {rows_off['ids']} rows' top-8 differ from each request alone")  # fmt: skip
+        fails.append(f"{what} ({mode}): {rows_off['ids']} rows' top-8 differ from each request alone")  # fmt: skip
 
 
 def bf16_rows(runner, model, cpu, case, i, h, a, got, fails):
@@ -529,7 +532,7 @@ OPTS = argparse.Namespace(save=None, no_ref=False)
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--widths", default="1,2,4,8,16", help="decode widths (one-token requests)")  # fmt: skip
-    ap.add_argument("--verify", type=int, default=1, help="1: the verify of 8 rows too")
+    ap.add_argument("--verify", type=int, default=1, help="1: the verifies of 8 rows a request (one and two requests) too")  # fmt: skip
     ap.add_argument("--bf16-rows", type=int, default=16, help="decode width of the BF16-cache comparison (0: none)")  # fmt: skip
     ap.add_argument("--seed", type=int, default=0, help="offset of every seed (the data)")  # fmt: skip
     ap.add_argument("--save", default=None, help="DIR: save every launch's inputs and outputs, DIR/rank<r>/<case>_<kind>.pt")  # fmt: skip
@@ -544,7 +547,7 @@ def main():
     runner = model.runner(cpu)
     runner.set_deadline(DEADLINE_S)
     shapes = (
-        {(rows, 1) for rows in widths} | {(1, 1)} | ({(8, 8)} if args.verify else set())
+        {(rows, 1) for rows in widths} | {(1, 1)} | ({(8, 8), (16, 8)} if args.verify else set())
     )
     for rows, q in sorted(shapes):
         for full in (False, True):
@@ -562,6 +565,7 @@ def main():
     cases = [Case(f"decode{rows}", MIXES[rows], 1) for rows in widths]
     if args.verify:
         cases += [Case(f"verify8@{n}", [n + 8], 8) for n in VERIFY]
+        cases += [Case(f"verify2x8@{m},{n}", [m + 8, n + 8], 8) for m, n in VERIFY2]
     fails = []
     kept = {}
     for c, case in enumerate(cases):

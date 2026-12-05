@@ -523,8 +523,30 @@ def _quantize_impl(vals):
     exp_biased = (rounded_bits >> 23).to(tl.int32)
     scale_i = tl.minimum(tl.maximum(exp_biased - 2, 0), 254)
     scale_byte = scale_i.to(tl.uint8)
-    packed = pin(tlx.amd_scaled_downcast_fp4(vals, scale_byte, axis=1), _half_layout(BLOCK_M, N))
+    packed = pin(_downcast_fp4(vals, scale_byte), _half_layout(BLOCK_M, N))
     return packed, scale_byte
+
+
+@triton.constexpr_function
+def _has_downcast_fp4():
+    return hasattr(tlx, "amd_scaled_downcast_fp4")
+
+
+@triton.jit
+def _downcast_fp4(vals, scale_byte):
+    """``tlx.amd_scaled_downcast_fp4(vals, scale_byte, axis=1)``. Without it (uTLX), the instruction fbtriton lowers it
+    to on gfx950, ``v_cvt_scalef32_pk_fp4_f32``, a value pair an instance with the E8M0 byte as the FP32 scale
+    ``byte << 23``: the same bytes, without the fork's four pairs a dword."""
+    if _has_downcast_fp4():
+        return tlx.amd_scaled_downcast_fp4(vals, scale_byte, axis=1)
+    else:
+        BLOCK_M: tl.constexpr = vals.shape[0]
+        N: tl.constexpr = vals.shape[1]
+        lo, hi = tl.split(tl.reshape(vals, (BLOCK_M, N // 32, 16, 2)))
+        scale = (scale_byte.to(tl.int32) << 23).to(tl.float32, bitcast=True)[:, :, None]
+        word = tl.inline_asm_elementwise("v_cvt_scalef32_pk_fp4_f32 $0, $1, $2, $3", "=v,v,v,v", [lo, hi, scale],
+                                         dtype=tl.int32, is_pure=True, pack=1)
+        return tl.reshape((word & 0xFF).to(tl.uint8), (BLOCK_M, N // 2))
 
 
 @triton.jit

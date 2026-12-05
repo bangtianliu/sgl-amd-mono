@@ -211,6 +211,38 @@ def _asm_in_layout(asm, constraints, args, dtype, is_pure, pack, _semantic):
 
 
 @tl.core.builtin
+def local_load_in(src, layout, _semantic=None):
+    """``tlx.local_load(src, layout=layout)``. On uTLX that is a load in a layout the layout pass picks and a
+    conversion to ``layout``, which for a dot operand goes through LDS (a store, a barrier and a load more); here
+    the ``ttg.local_load`` is built with ``layout``'s result type, as fbtriton lowers it."""
+    if not _utlx_host():
+        return tlx.local_load(src, layout=layout, _semantic=_semantic)
+    from utlx_plugin.layout_ops import _carrier, _require
+    layout = tl.core._unwrap_if_constexpr(layout)
+    shape = [int(d) for d in src.type.shape]
+    dt = src.type.element_ty
+    ty = _require(_semantic, _semantic.full(shape, 0, dt), layout).handle.get_type()
+    return _require(_semantic, _carrier(_semantic.builder.create_local_load(ty, src.handle), dt), layout)
+
+
+@tl.core.builtin
+def widen_in(x, layout, dtype, _semantic=None):
+    """``x.to(dtype)`` for ``x`` in ``layout`` (an FP8 cache's keys / values, a dot operand). uTLX's layout pass does
+    not keep a dot operand's layout through a cast that widens the element: it casts in a blocked layout and converts
+    the result to the operand layout through LDS. Here the cast is built with ``layout`` on both sides, as fbtriton
+    keeps it."""
+    dtype = tl.core._unwrap_if_constexpr(dtype)
+    if not _utlx_host():
+        return x.to(dtype, _semantic=_semantic)
+    from utlx_plugin.layout_ops import _carrier, _require
+    layout = tl.core._unwrap_if_constexpr(layout)
+    shape = [int(d) for d in x.shape]
+    x = _require(_semantic, x, layout)
+    ty = _require(_semantic, _semantic.full(shape, 0, dtype), layout).handle.get_type()
+    return _require(_semantic, _carrier(_semantic.builder.create_fp_to_fp(x.handle, ty, None), dtype), layout)
+
+
+@tl.core.builtin
 def asm_multi(asm, constraints, args, dtype, is_pure, pack, _semantic=None):
     """``tl.inline_asm_elementwise`` with several outputs.
 

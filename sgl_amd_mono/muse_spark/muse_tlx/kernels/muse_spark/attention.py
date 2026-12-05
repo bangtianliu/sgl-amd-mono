@@ -46,8 +46,8 @@ import triton.language.extra.tlx as tlx
 from .. import mx, schedule
 from ..fp8 import e4m3_bits
 from .._scheduling import wave_uniform_i32
-from .._tlx import (barrier, dot_operand, glayout, in_layout_of, local_reshape, mfma, next_pow2, regs_per_thread,
-                    slice_of, where_in_layout)
+from .._tlx import (barrier, dot_operand, glayout, in_layout_of, local_load_in, local_reshape, mfma, next_pow2,
+                    regs_per_thread, slice_of, where_in_layout, widen_in)
 from ..plan import Stage, placement
 from .dims import GATE_ROW, HEAD_DIM, K_ROW, KV_HEADS, Q_HEADS, QKVG, V_ROW
 from .qkvg import PROJ_WORDS
@@ -453,7 +453,8 @@ def _group_qk(q_w, k_slot, qk3: tl.constexpr, k3: tl.constexpr):
     QM: tl.constexpr = q_w.shape[1]
     KW: tl.constexpr = BN // G
     kbuf = local_reshape(k_slot, [G, KW, HEAD])
-    keys = tlx.local_load(tlx.local_trans(kbuf, (0, 2, 1)), layout=k3).to(tl.bfloat16)  # an FP8 cache's widen exactly
+    keys = local_load_in(tlx.local_trans(kbuf, (0, 2, 1)), k3)
+    keys = widen_in(keys, k3, tl.bfloat16)  # an FP8 cache's widen exactly
     scores = tlx.require_layout(tl.zeros([G, QM, KW], tl.float32), qk3)
     return tlx.require_layout(tl.dot(q_w, keys, scores), qk3)
 
@@ -485,7 +486,7 @@ def _group_pv(p, alpha, v_slot, acc, pv3: tl.constexpr, p_layout: tl.constexpr):
     pvv = tlx.require_layout(tl.zeros(acc.shape, tl.float32), pv3)
     quarters = _key_quarters(p.to(tl.bfloat16))
     for t in tl.static_range(4):
-        values = tlx.local_load(tlx.local_slice(v_slot, [0, 16 * t, 0], [G, 16, HEAD]), layout=v3).to(tl.bfloat16)
+        values = widen_in(local_load_in(tlx.local_slice(v_slot, [0, 16 * t, 0], [G, 16, HEAD]), v3), v3, tl.bfloat16)
         pvv = tlx.require_layout(tl.dot(tlx.require_layout(quarters[t], p_layout), values, pvv), pv3)
     return tlx.require_layout(acc * tlx.require_layout(alpha, slice_of(pv3, 2))[:, :, None] + pvv, pv3)
 
@@ -581,10 +582,10 @@ def _group_keys(q, k_ring, v_ring, table, k_cache, v_cache, g, lo, hi, pa, pb, o
             tlx.async_load_wait_group(2)
             barrier()
             kbuf = local_reshape(tlx.local_view(k_ring, i % NBUF), [G, KW, HEAD])
-            keys = tlx.local_load(tlx.local_trans(kbuf, (0, 2, 1)), layout=k3)
-            values = tlx.local_load(local_reshape(tlx.local_view(v_ring, i % NBUF), [G, KW, HEAD]), layout=v3)
-            keys = keys.to(tl.bfloat16)  # an FP8 cache's widen exactly
-            values = values.to(tl.bfloat16)
+            keys = local_load_in(tlx.local_trans(kbuf, (0, 2, 1)), k3)
+            values = local_load_in(local_reshape(tlx.local_view(v_ring, i % NBUF), [G, KW, HEAD]), v3)
+            keys = widen_in(keys, k3, tl.bfloat16)  # an FP8 cache's widen exactly
+            values = widen_in(values, v3, tl.bfloat16)
             # Only the split's last chunk has keys past its end.
             if c0 + BN > hi:
                 m_w, l_w, acc_w = _group_softmax_step(q_w, keys, values, valid, m_w, l_w, acc_w, qk3, pv3, p3, True, P2)
@@ -602,9 +603,9 @@ def _group_keys(q, k_ring, v_ring, table, k_cache, v_cache, g, lo, hi, pa, pb, o
         tlx.local_store(l_buf, l_w)
         tlx.local_store(a_buf, acc_w)
         barrier()
-        m_all = tlx.local_load(m_buf, layout=l2)
-        l_all = tlx.local_load(l_buf, layout=l2)
-        a_all = tlx.local_load(a_buf, layout=l3)
+        m_all = local_load_in(m_buf, l2)
+        l_all = local_load_in(l_buf, l2)
+        a_all = local_load_in(a_buf, l3)
         m_max = tl.max(m_all, axis=0)
         m_safe = tl.where(m_max == float("-inf"), 0.0, m_max)
         scale = tl.exp2(m_all - m_safe[None, :])
@@ -650,10 +651,11 @@ def _ring_keys(q, k_ring, v_ring, table, k_cache, v_cache, g, lo, hi, pages, cl:
         # Chunk i's group is complete once at most two are outstanding.
         tlx.async_load_wait_group(2)
         barrier()
-        keys = tlx.local_load(tlx.local_trans(tlx.local_view(k_ring, i % NBUF)), layout=k_layout)
-        values = tlx.local_load(tlx.local_view(v_ring, i % NBUF), layout=v_layout)
-        m, l, acc = _softmax_step(q, keys.to(tl.bfloat16), values.to(tl.bfloat16), valid, m, l, acc, qk, pv, p_layout,
-                                  P2)
+        keys = local_load_in(tlx.local_trans(tlx.local_view(k_ring, i % NBUF)), k_layout)
+        values = local_load_in(tlx.local_view(v_ring, i % NBUF), v_layout)
+        keys = widen_in(keys, k_layout, tl.bfloat16)
+        values = widen_in(values, v_layout, tl.bfloat16)
+        m, l, acc = _softmax_step(q, keys, values, valid, m, l, acc, qk, pv, p_layout, P2)
         i += 1
     # No copy may still write LDS when the launch moves on.
     tlx.async_load_wait_group(0)
@@ -860,11 +862,11 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
     else:
         own = (u[None, :] <= qi_tok[:, None]) & (u[None, :] < C) & (s == SPLITS - 1)
     if MULTI:
-        m, l, acc = _softmax_step(q, tlx.local_load(tlx.local_trans(cur_k), layout=dot_operand(1, qk, 8)),
-                                  tlx.local_load(cur_v, layout=v_layout), own, m, l, acc, qk, pv, p_layout, MULTI_P2)
+        m, l, acc = _softmax_step(q, local_load_in(tlx.local_trans(cur_k), dot_operand(1, qk, 8)),
+                                  local_load_in(cur_v, v_layout), own, m, l, acc, qk, pv, p_layout, MULTI_P2)
     else:
-        m, l, acc = _softmax_step(q, tlx.local_load(tlx.local_trans(cur_k), layout=dot_operand(1, qk, 8)),
-                                  tlx.local_load(cur_v, layout=v_layout), own, m, l, acc, qk, pv, p_layout)
+        m, l, acc = _softmax_step(q, local_load_in(tlx.local_trans(cur_k), dot_operand(1, qk, 8)),
+                                  local_load_in(cur_v, v_layout), own, m, l, acc, qk, pv, p_layout)
     l_acc = tlx.require_layout(l, slice_of(pv, 1))
     out = acc / tl.where(l_acc > 0, l_acc, 1.0)[:, None]
     lse = tl.where(l > 0, m + tl.log2(tl.where(l > 0, l, 1.0)), float("-inf"))

@@ -182,3 +182,15 @@ def asm_multi(asm, constraints, args, dtype, is_pure, pack, _semantic=None):
         return out
     return tl.tuple([_require(_semantic, t, carrier) if t.type.is_block() and list(t.shape) == list(carrier.shape)
                      else t for t in out])
+
+
+@tl.core.builtin
+def local_reshape(src, shape, _semantic=None):
+    """``tlx.local_reshape``: a ``ttg.memdesc_reshape`` view of an LDS buffer (no data movement). uTLX has no
+    ``local_reshape``; its builder's ``create_memdesc_reshape`` infers the reshaped encoding as the fork's does."""
+    if hasattr(tlx, "local_reshape"):
+        return tlx.local_reshape(src, shape, _semantic=_semantic)
+    shape = [int(tl.core._unwrap_if_constexpr(d)) for d in shape]
+    handle = _semantic.builder.create_memdesc_reshape(src.handle, shape)
+    layout = tlx.swizzled_shared_layout_encoding.make_default(len(shape))
+    return tlx.buffered_tensor(handle, src.type.scalar, shape, src.type.num, src.type.storage, layout)

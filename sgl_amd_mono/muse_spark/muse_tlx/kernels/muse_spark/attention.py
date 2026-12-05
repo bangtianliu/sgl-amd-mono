@@ -46,7 +46,7 @@ import triton.language.extra.tlx as tlx
 from .. import mx, schedule
 from ..fp8 import e4m3_bits
 from .._scheduling import wave_uniform_i32
-from .._tlx import barrier, dot_operand, glayout, mfma, next_pow2, regs_per_thread, slice_of
+from .._tlx import barrier, dot_operand, glayout, local_reshape, mfma, next_pow2, regs_per_thread, slice_of
 from ..plan import Stage, placement
 from .dims import GATE_ROW, HEAD_DIM, K_ROW, KV_HEADS, Q_HEADS, QKVG, V_ROW
 from .qkvg import PROJ_WORDS
@@ -451,7 +451,7 @@ def _group_qk(q_w, k_slot, qk3: tl.constexpr, k3: tl.constexpr):
     G: tl.constexpr = q_w.shape[0]
     QM: tl.constexpr = q_w.shape[1]
     KW: tl.constexpr = BN // G
-    kbuf = tlx.local_reshape(k_slot, [G, KW, HEAD])
+    kbuf = local_reshape(k_slot, [G, KW, HEAD])
     keys = tlx.local_load(tlx.local_trans(kbuf, (0, 2, 1)), layout=k3).to(tl.bfloat16)  # an FP8 cache's widen exactly
     scores = tlx.require_layout(tl.zeros([G, QM, KW], tl.float32), qk3)
     return tlx.require_layout(tl.dot(q_w, keys, scores), qk3)
@@ -559,7 +559,7 @@ def _group_keys(q, k_ring, v_ring, table, k_cache, v_cache, g, lo, hi, pa, pb, o
                 tlx.async_load_wait_group(1)
                 barrier()
                 scores = _group_qk(q_w, tlx.local_view(k_ring, (i + 1) % NBUF), qk3, k3)
-            acc_w = _group_pv(p, alpha, tlx.local_reshape(tlx.local_view(v_ring, i % NBUF), [G, KW, HEAD]), acc_w,
+            acc_w = _group_pv(p, alpha, local_reshape(tlx.local_view(v_ring, i % NBUF), [G, KW, HEAD]), acc_w,
                               pv3, p3)
             i += 1
     else:
@@ -579,9 +579,9 @@ def _group_keys(q, k_ring, v_ring, table, k_cache, v_cache, g, lo, hi, pa, pb, o
                 pages = pages3
             tlx.async_load_wait_group(2)
             barrier()
-            kbuf = tlx.local_reshape(tlx.local_view(k_ring, i % NBUF), [G, KW, HEAD])
+            kbuf = local_reshape(tlx.local_view(k_ring, i % NBUF), [G, KW, HEAD])
             keys = tlx.local_load(tlx.local_trans(kbuf, (0, 2, 1)), layout=k3)
-            values = tlx.local_load(tlx.local_reshape(tlx.local_view(v_ring, i % NBUF), [G, KW, HEAD]), layout=v3)
+            values = tlx.local_load(local_reshape(tlx.local_view(v_ring, i % NBUF), [G, KW, HEAD]), layout=v3)
             keys = keys.to(tl.bfloat16)  # an FP8 cache's widen exactly
             values = values.to(tl.bfloat16)
             # Only the split's last chunk has keys past its end.

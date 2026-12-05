@@ -46,8 +46,8 @@ import triton.language.extra.tlx as tlx
 from .. import mx, schedule
 from ..fp8 import e4m3_bits
 from .._scheduling import wave_uniform_i32
-from .._tlx import (barrier, dot_operand, glayout, local_reshape, mfma, next_pow2, regs_per_thread, slice_of,
-                    where_in_layout)
+from .._tlx import (barrier, dot_operand, glayout, in_layout_of, local_reshape, mfma, next_pow2, regs_per_thread,
+                    slice_of, where_in_layout)
 from ..plan import Stage, placement
 from .dims import GATE_ROW, HEAD_DIM, K_ROW, KV_HEADS, Q_HEADS, QKVG, V_ROW
 from .qkvg import PROJ_WORDS
@@ -615,7 +615,7 @@ def _group_keys(q, k_ring, v_ring, table, k_cache, v_cache, g, lo, hi, pa, pb, o
     # The groups' states into one: their LSE merge, once.
     m_max = tl.max(m_w, axis=0)
     m_safe = tl.where(m_max == float("-inf"), 0.0, m_max)
-    scale = tl.exp2(m_w - m_safe[None, :])
+    scale = tl.exp2(m_w - in_layout_of(m_safe[None, :], m_w))
     l_sum = tl.sum(l_w * scale, axis=0)
     acc_w = acc_w * tlx.require_layout(scale, slice_of(pv3, 2))[:, :, None]
     acc_sum = tl.sum(acc_w, axis=0)

@@ -339,6 +339,26 @@ def fma_in_layout(x, y, z, _semantic=None):
     return tl.fma(x, y, z, _semantic=_semantic)
 
 
+@tl.core.builtin
+def in_layout_of(x, ref, _semantic=None):
+    """``x`` as an elementwise operand next to ``ref``. On uTLX a block tensor ``x`` is broadcast against ``ref`` and
+    put in ``ref``'s layout if ``ref`` carries one and ``x`` is in another. Under fbtriton (and for a scalar ``x``) it
+    is ``x``: no op."""
+    if not _utlx_host():
+        return x
+    from utlx_plugin.compiler.semantic import _has_layout, _promote_value
+    from utlx_plugin.layout_ops import _require
+    x, ref = _promote_value(tl.core._unwrap_if_constexpr(x)), _promote_value(ref)
+    if not (isinstance(x, tl.tensor) and x.type.is_block() and _has_layout(ref)):
+        return x
+    shape = [a if b == 1 else b for a, b in zip([int(d) for d in x.type.shape], [int(d) for d in ref.type.shape])]
+    if [int(d) for d in x.type.shape] != shape:
+        x = _promote_value(_semantic.broadcast_impl_shape(x, shape))
+    if not _has_layout(x) or _encoding(x) != _encoding(ref):
+        x = _require(_semantic, x, ref)
+    return x
+
+
 @triton.constexpr_function
 def utlx():
     """Whether ``tlx`` is uTLX (upstream Triton's TLX plugin, which has the ``layout_ops`` module) rather than

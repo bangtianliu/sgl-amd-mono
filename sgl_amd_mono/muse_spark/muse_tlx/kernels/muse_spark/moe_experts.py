@@ -28,7 +28,7 @@ import triton.language.extra.tlx as tlx
 from triton.experimental.gluon.language.amd.cdna4 import get_mfma_scale_layout
 
 from .. import schedule
-from .._tlx import asm_multi, swizzled_linear, where_in_layout
+from .._tlx import asm_multi, in_layout_of, swizzled_linear, where_in_layout
 from ..glayouts import G, local_load, pin
 
 TOP_K = tl.constexpr(8)
@@ -386,13 +386,15 @@ def slot_table_stage(mb):
     NP: tl.constexpr = RP * TOP_K
     tl.static_assert(NP <= 128, "the slot table covers up to 16 rows")
     pk = ar(NP, L_LANES)
-    ids = mb.poll_pinned("route", mb.row_offset(tl.minimum(pk // TOP_K, R - 1)) + pk % TOP_K, L_LANES)
+    row_at = mb.row_offset(tl.minimum(pk // TOP_K, R - 1))
+    ids = mb.poll_pinned("route", row_at + in_layout_of(pk % TOP_K, row_at), L_LANES)
     if NP <= 64:
         ids, owner, slot, count, table = _ballot_slots(ids, RP)
     else:
         ids, owner, slot, count, table = _wide_slots(ids, RP)
     p = ar(NP, L_LANES)
-    word = pin(ids | (slot << 8) | (owner << 15) | (count << 16), L_LANES)
+    word = pin(ids | in_layout_of(slot << 8, ids) | in_layout_of(owner << 15, ids) | in_layout_of(count << 16, ids),
+               L_LANES)
     mb.store_words("slt", p, word)
     TL: tl.constexpr = _table_layout(RP)
     tp = ar(NP, _sl(1, TL))[:, None]
@@ -827,7 +829,8 @@ def exr_stage(mb, task, union, BF16: tl.constexpr, STAGE: tl.constexpr):
         row = cvt(row, L_PL_R)
         pick = cvt(pick, L_PL_R)
         at = ((pick[:, None, None] * NB1 + blk) * KSPLIT + ks) * BLOCK_N + n
-        got = mb.poll_pinned("p1", mb.row_offset(row[:, None, None]) + at, L_PL)
+        row_at = mb.row_offset(row[:, None, None])
+        got = mb.poll_pinned("p1", row_at + in_layout_of(at, row_at), L_PL)
         parts = pin(got.to(tl.float32, bitcast=True), L_PL)
         acc = pin(tl.zeros([RP, BLOCK_N], tl.float32), L_PL_RN)
         for k in tl.static_range(KSPLIT):

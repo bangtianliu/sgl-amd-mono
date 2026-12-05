@@ -107,8 +107,25 @@ sgl-eval run gsm8k --base-url http://127.0.0.1:30000/v1 \
 
 ### Upstream SGLang
 
-Pending: SGLang 9e29fd26 in the sgl-amd-mono CI image (`rocm/sgl-dev:v1.0.0-rocm10-mi35x-20261204`,
-Triton b7ddcf86 with uTLX), against stock SGLang on the same image and flags.
+SGLang 9e29fd26 in the sgl-amd-mono CI image (`rocm/sgl-dev:v1.0.0-rocm10-mi35x-20261204`,
+Triton b7ddcf86 with uTLX), against stock SGLang on the same image and flags. Plain decode, no
+speculative decoding, 8 GPUs, the workload above. Median TPOT in ms, median of 3 runs.
+
+| GPU | concurrency | stock TPOT | + TLX monokernel TPOT | TPOT change |
+| --- | --- | --- | --- | --- |
+| MI350X | 1 | 11.21 | 4.53 | -59.6% |
+| MI350X | 8 | 14.48 | 8.78 | -39.4% |
+| MI355X | 1 | 8.98 | 4.14 | -53.9% |
+| MI355X | 8 | 11.75 | 7.62 | -35.1% |
+
+KL divergence of decode vs prefill logprobs (the e2e test's check) stays under 0.07 at 1, 3, 8, 9
+and 16 rows on both GPUs, with the monokernel on and off.
+GSM8K (sgl-eval 0.1.3, all 1319 examples, the settings above, 16 threads) on MI355X: 0.9765 stock
+vs 0.9727 with the TLX monokernel; paired, the difference is not significant (McNemar p = 0.23).
+
+Per layer, the kernel runs 1.08-1.21x slower on upstream Triton with uTLX than on fbtriton
+(widths 1-16, 4K and 32K keys); the gaps are filed as
+[triton-lang/triton-ext#196](https://github.com/triton-lang/triton-ext/issues/196).
 
 ### Meta's TLX stack (not comparable with upstream)
 
@@ -137,7 +154,7 @@ examples, the settings above), Meta TLX vs + TLX monokernel: 0.980 vs 0.990 at c
   holds 67-68% of the baseline's.
 - **Batch size.** Batches of more than 16 requests run SGLang's own forward.
 - **Expert precision.** The monokernel's experts are A4W4 (MXFP4 activations).
-- **No comparison with the default.** It has not been compared with the default FlyDSL
-  monokernel in that kernel's own setting (DFlash2 speculative verify).
-- **Speculative verify not measured.** The spec admits a DFlash2 verify of 8 rows for one
-  request, but no served speculative-verify path of the TLX implementation has been measured.
+- **DFlash2 verify is slower than the default.** In the default FlyDSL monokernel's own setting
+  (DFlash2 speculative verify, 8 draft tokens), the TLX monokernel takes a verify of one request
+  (8 rows) and runs it slower: TPOT 1.07 vs 0.81 ms (MI350X) and 0.92 vs 0.70 ms (MI355X). A
+  verify of two requests runs SGLang's own forward. Use the default for DFlash2.

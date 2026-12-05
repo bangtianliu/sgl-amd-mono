@@ -28,7 +28,7 @@ import triton.language.extra.tlx as tlx
 from triton.experimental.gluon.language.amd.cdna4 import get_mfma_scale_layout
 
 from .. import schedule
-from .._tlx import asm_multi, in_layout_of, swizzled_linear, where_in_layout
+from .._tlx import asm_multi, in_layout_of, swizzled_linear, utlx, where_in_layout
 from ..glayouts import G, local_load, pin
 
 TOP_K = tl.constexpr(8)
@@ -349,6 +349,23 @@ L_WIDE_PQ = tl.constexpr(G(gl.BlockedLayout([1, 8], [8, 8], [NW, 1], [1, 0])))
 
 
 @triton.jit
+def _wide_table_by_pick(ids, RP: tl.constexpr):
+    """uTLX: ``table`` of :func:`_wide_slots` a row pick ``k`` at a time (``[pick, row]`` compares and a running max
+    instead of one ``[pick, row, k]`` compare and a max over ``k``; the same largest matching ``k``, or -1). uTLX
+    does not keep the broadcasts of the one-shot form in their pinned layout, and their copies spill."""
+    NP: tl.constexpr = ids.shape[0]
+    T2: tl.constexpr = _sl(2, _wide_l3(RP))
+    mine = pin(tl.broadcast_to(cvt(ids, _sl(1, T2))[:, None], [NP, RP]), T2)
+    by_row = tl.reshape(ids, [RP, 8])  # [row, k]: row r's pick k
+    kk = tl.arange(0, 8)[None, :]
+    table = pin(tl.full([NP, RP], -1, tl.int32), T2)
+    for k in tl.static_range(8):
+        theirs = cvt(tl.sum(where_in_layout(kk == k, by_row, 0), axis=1), _sl(0, T2))
+        table = pin(tl.maximum(table, pin(where_in_layout(mine == theirs[None, :], k, -1), T2)), T2)
+    return table
+
+
+@triton.jit
 def _wide_slots(ids, RP: tl.constexpr):
     """The slot table past 64 picks (16 rows of 8 picks), by compares of every pick
     with every pick instead of wave ballots: ``table[p, r]`` is row ``r``'s pick (``k`` of 8) of pick ``p``'s expert,
@@ -357,11 +374,14 @@ def _wide_slots(ids, RP: tl.constexpr):
     NP: tl.constexpr = ids.shape[0]
     L3: tl.constexpr = _wide_l3(RP)
     SH: tl.constexpr = [NP, RP, 8]
-    mine = pin(tl.broadcast_to(cvt(ids, _sl(1, _sl(2, L3)))[:, None, None], SH), L3)
-    theirs = pin(tl.broadcast_to(tl.reshape(cvt(ids, _sl(0, _sl(2, L3))), [1, RP, 8]), SH), L3)
-    k = pin(tl.broadcast_to(ar(8, _sl(0, _sl(1, L3)))[None, None, :], SH), L3)
-    table = pin(tl.max(pin(tl.where(mine == theirs, k, -1), L3), axis=2), _sl(2, L3))  # [NP, RP]
     T2: tl.constexpr = _sl(2, L3)
+    if utlx():
+        table = _wide_table_by_pick(ids, RP)
+    else:
+        mine = pin(tl.broadcast_to(cvt(ids, _sl(1, _sl(2, L3)))[:, None, None], SH), L3)
+        theirs = pin(tl.broadcast_to(tl.reshape(cvt(ids, _sl(0, _sl(2, L3))), [1, RP, 8]), SH), L3)
+        k = pin(tl.broadcast_to(ar(8, _sl(0, _sl(1, L3)))[None, None, :], SH), L3)
+        table = pin(tl.max(pin(tl.where(mine == theirs, k, -1), L3), axis=2), T2)  # [NP, RP]
     p2 = pin(tl.broadcast_to(ar(NP, _sl(1, T2))[:, None], [NP, RP]), T2)
     r2 = pin(tl.broadcast_to(ar(RP, _sl(0, T2))[None, :], [NP, RP]), T2)
     seen = tl.max(pin(where_in_layout((r2 < p2 // TOP_K) & (table >= 0), 1, 0), T2), axis=1)

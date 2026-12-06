@@ -30,8 +30,8 @@ import triton.language as tl
 import triton.language.extra.tlx as tlx
 from triton.experimental.gluon.language.amd.cdna4 import get_mfma_scale_layout
 
-from .. import schedule
-from .._tlx import asm_multi, in_layout_of, utlx, where_in_layout
+from .. import mx, schedule
+from .._tlx import asm_multi, in_layout_of, shared, utlx, where_in_layout
 from ..glayouts import G, local_load, pin
 
 TOP_K = tl.constexpr(8)
@@ -68,6 +68,9 @@ XQ_GROUPS = tl.constexpr(8)  # xq row groups: one row a group up to 8 rows
 # An ex2 task issues its first EX2_AHEAD slots' weights before the gather, then each slot's that many slots ahead of
 # its product. More would not fit the layer's VGPR budget: the weights in flight spill.
 EX2_AHEAD = tl.constexpr(2)
+# Bytes past each row of an MFMA A-operand buffer in LDS: rows a power of two bytes long would put every row's
+# 16 bytes of a dot-operand load in the same banks.
+A_PAD = tl.constexpr(16)
 WORLD = tl.constexpr(8)
 PEERS = ("rr", )
 
@@ -693,14 +696,21 @@ def ex1_xq(mb):
     words = pin(mb.load_words("xq", p_at), PL)
     scales = pin(mb.load_words("xq", s_at), SL)
     K: tl.constexpr = KSPLIT * K_SLICE
-    p_smem = tlx.local_view(tlx.local_alloc((M_DUP, K // 2), tl.uint8, 1), 0)
-    s_smem = tlx.local_view(tlx.local_alloc((M_DUP, K // 32), tl.uint8, 1), 0)
-    tlx.local_store(tlx.local_reinterpret(p_smem, tl.int32, [M_DUP, KSPLIT * PW]),
-                    pin(tl.where(pin(tl.broadcast_to(pr < RP, [M_DUP, KSPLIT * PW]), PL), words, 0), PL))
-    tlx.local_store(tlx.local_reinterpret(s_smem, tl.int32, [M_DUP, KSPLIT * SW]),
+    p_words, p_smem = _a_buffer(M_DUP, K // 2)
+    s_words, s_smem = _a_buffer(M_DUP, K // 32)
+    tlx.local_store(p_words, pin(tl.where(pin(tl.broadcast_to(pr < RP, [M_DUP, KSPLIT * PW]), PL), words, 0), PL))
+    tlx.local_store(s_words,
                     pin(tl.where(pin(tl.broadcast_to(sr < RP, [M_DUP, KSPLIT * SW]), SL), scales, 0), SL))
     tl.debug_barrier()
     return p_smem, s_smem
+
+
+@triton.jit
+def _a_buffer(ROWS: tl.constexpr, COLS: tl.constexpr):
+    """An LDS A-operand buffer of ``ROWS`` rows of ``COLS`` bytes, ``A_PAD`` bytes of padding after each row: the int32
+    view [ROWS, COLS / 4] to store words into and the uint8 view [ROWS, COLS] to slice dot operands from."""
+    words = shared([ROWS, COLS // 4], tl.int32, mx._padded_rows([ROWS, COLS // 4], COLS // 4, A_PAD // 4))
+    return words, tlx.local_reinterpret(words, tl.uint8, [ROWS, COLS], layout=mx._padded_rows([ROWS, COLS], COLS, A_PAD))
 
 
 @triton.jit
@@ -873,10 +883,10 @@ def ex1k_xq(mb, task):
     base = ks * XQ_QUARTER_WORDS
     words = pin(mb.load_words("xq", pin(2 * mb.row_offset(pr) + base + pw, PL)), PL)
     scales = pin(mb.load_words("xq", pin(2 * mb.row_offset(sr) + base + PW + sw, SL)), SL)
-    p_smem = tlx.local_view(tlx.local_alloc((M_DUP, K_SLICE // 2), tl.uint8, 1), 0)
-    s_smem = tlx.local_view(tlx.local_alloc((M_DUP, K_SLICE // 32), tl.uint8, 1), 0)
-    tlx.local_store(tlx.local_reinterpret(p_smem, tl.int32, [M_DUP, PW]), pin(tl.where(pr < RP, words, 0), PL))
-    tlx.local_store(tlx.local_reinterpret(s_smem, tl.int32, [M_DUP, SW]), pin(tl.where(sr < RP, scales, 0), SL))
+    p_words, p_smem = _a_buffer(M_DUP, K_SLICE // 2)
+    s_words, s_smem = _a_buffer(M_DUP, K_SLICE // 32)
+    tlx.local_store(p_words, pin(tl.where(pr < RP, words, 0), PL))
+    tlx.local_store(s_words, pin(tl.where(sr < RP, scales, 0), SL))
     tl.debug_barrier()
     return p_smem, s_smem
 
@@ -1071,10 +1081,10 @@ def _ex2_gather_lane(mb, union, lane, S: tl.constexpr, KEEP_PICKS: tl.constexpr,
     # A scale byte a word (ex1's items): bytes 2 i, 2 i + 1 into a 16-bit pair, then pairs 2 i, 2 i + 1 into a word
     b0, b1 = tl.split(pin(tl.reshape(sc, [MS, NB64 // 2, 2]), L_PAIRS3))
     lo, hi = tl.split(pin(tl.reshape(cvt(b0 | (b1 << 8), L_ACC2), [MS, NB64 // 4, 2]), L_PAIRS3))
-    p_smem = tlx.local_view(tlx.local_alloc((MS, INTER // 2), tl.uint8, 1), 0)
-    s_smem = tlx.local_view(tlx.local_alloc((MS, INTER // 32), tl.uint8, 1), 0)
-    tlx.local_store(tlx.local_reinterpret(p_smem, tl.int32, [MS, INTER // 8]), tl.reshape(got, [MS, INTER // 8]))
-    tlx.local_store(tlx.local_reinterpret(s_smem, tl.int32, [MS, NB64 // 4]), lo | (hi << 16))
+    p_words, p_smem = _a_buffer(MS, INTER // 2)
+    s_words, s_smem = _a_buffer(MS, INTER // 32)
+    tlx.local_store(p_words, tl.reshape(got, [MS, INTER // 8]))
+    tlx.local_store(s_words, lo | (hi << 16))
     tl.debug_barrier()
     out = (p_smem, s_smem)
     if KEEP_PICKS:

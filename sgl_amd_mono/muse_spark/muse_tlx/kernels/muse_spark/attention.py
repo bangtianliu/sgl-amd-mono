@@ -857,16 +857,20 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
     # The launch's tokens: token u is the key at L0 + u; row t attends u <= t.
     barrier()
     u = tlx.require_layout(tl.arange(0, KT), slice_of(qk, 0))
+    # Only the last split attends the launch's tokens: on the others every score of the step is masked, so the step
+    # is the identity (alpha = 1, p = 0) and is skipped (a scalar branch).
     if MULTI:
-        own = (u[None, :] <= qi_tok[:, None]) & (u[None, :] < C) & (s == nsplit - 1)
+        last = s == nsplit - 1
     else:
-        own = (u[None, :] <= qi_tok[:, None]) & (u[None, :] < C) & (s == SPLITS - 1)
-    if MULTI:
-        m, l, acc = _softmax_step(q, local_load_in(tlx.local_trans(cur_k), dot_operand(1, qk, 8)),
-                                  local_load_in(cur_v, v_layout), own, m, l, acc, qk, pv, p_layout, MULTI_P2)
-    else:
-        m, l, acc = _softmax_step(q, local_load_in(tlx.local_trans(cur_k), dot_operand(1, qk, 8)),
-                                  local_load_in(cur_v, v_layout), own, m, l, acc, qk, pv, p_layout)
+        last = s == SPLITS - 1
+    if last:
+        own = (u[None, :] <= qi_tok[:, None]) & (u[None, :] < C)
+        if MULTI:
+            m, l, acc = _softmax_step(q, local_load_in(tlx.local_trans(cur_k), dot_operand(1, qk, 8)),
+                                      local_load_in(cur_v, v_layout), own, m, l, acc, qk, pv, p_layout, MULTI_P2)
+        else:
+            m, l, acc = _softmax_step(q, local_load_in(tlx.local_trans(cur_k), dot_operand(1, qk, 8)),
+                                      local_load_in(cur_v, v_layout), own, m, l, acc, qk, pv, p_layout)
     l_acc = tlx.require_layout(l, slice_of(pv, 1))
     out = acc / tl.where(l_acc > 0, l_acc, 1.0)[:, None]
     lse = tl.where(l > 0, m + tl.log2(tl.where(l > 0, l, 1.0)), float("-inf"))

@@ -19,9 +19,10 @@ reference:
 
 Then the multi-request property: a launch of several requests against each request
 launched alone. Every K / V row is exact. A full layer shares its
-attention tasks out over the rows (``MULTI``): ``z`` within ``MULTI_Z_ULP``. A sliding
-layer, and a verify of two requests on either kind, runs the request loop (chain1 /
-loop): its attention outputs (``z``, ``hp``) are bit-exact and its top-8 the same; its route weights are not (the router reduces a lone row and
+attention tasks out over the rows (``MULTI``): ``z`` within ``MULTI_Z_ULP``. A full layer's verify of two
+requests splits each request's keys 64 ways, not 128 as alone (``split``): ``z`` within
+``MULTI_Z_ULP`` too. A sliding layer, and any other launch, runs the request loop
+(chain1 / loop): its attention outputs (``z``, ``hp``) are bit-exact and its top-8 the same; its route weights are not (the router reduces a lone row and
 rows in pairs in different orders), so they and what they weight are held to
 ``CHAIN1_MOE_ULP``.
 
@@ -307,6 +308,9 @@ def multi(runner, model, cpu, case, i, h, a, got, fails, what):
     dev = model.dev
     q = case.q_len
     multi_req = model.weights[i].full and q == 1  # served_multi_req: a full layer of one-token rows
+    # layer.attn_splits: a full layer's launch of more than 8 rows (two verifies) takes FULL_SPLITS_2REQ (64)
+    # splits a request, a request alone FULL_SPLITS (128), so its attention is not the alone launch's bit for bit
+    split_2req = model.weights[i].full and not multi_req and case.rows > 8
     names = ("k", "v", "z", "hp", "ids", "weights", "h", "a")
     # ULPs of each output at its scale: a head of z, a row of the residual and of the next
     # attention input (``scaled_ulps``; an FP32 sum's error is relative to it), each
@@ -328,14 +332,14 @@ def multi(runner, model, cpu, case, i, h, a, got, fails, what):
     dist.all_reduce(t, op=dist.ReduceOp.MAX)
     rows_off = dict(zip(names, (int(x) for x in t[: len(names)].tolist())))
     worst_ulp = dict(zip(dtypes, t[len(names) :].tolist()))
-    mode = "multi" if multi_req else "chain1" if q == 1 else "loop"
+    mode = "multi" if multi_req else "split" if split_2req else "chain1" if q == 1 else "loop"
     if dist.get_rank() == 0:
         print(f"  alone ({mode}): rows differing " + " ".join(f"{n} {rows_off[n]}" + (f" ({worst_ulp[n]:.3g} ulp)" if rows_off[n] and n in dtypes else "") for n in names), flush=True)  # fmt: skip
     if rows_off["k"] or rows_off["v"]:
         fails.append(f"{what} ({mode}): K / V rows differ from each request alone ({rows_off['k']} / {rows_off['v']} rows)")  # fmt: skip
-    if multi_req:
+    if multi_req or split_2req:
         if worst_ulp["z"] > MULTI_Z_ULP:
-            fails.append(f"{what} (multi): z {worst_ulp['z']:.3g} BF16 ULPs from each request alone (bound {MULTI_Z_ULP})")  # fmt: skip
+            fails.append(f"{what} ({mode}): z {worst_ulp['z']:.3g} BF16 ULPs from each request alone (bound {MULTI_Z_ULP})")  # fmt: skip
         return
     # chain1 / loop: the request loop's attention is each request's alone, bit for bit
     off = {n: rows_off[n] for n in ("z", "hp")}
@@ -401,7 +405,8 @@ def bf16_rows(runner, model, cpu, case, i, h, a, got, fails):
 # BF16 terms in MULTI, one alone: 2^-9 relative a term) differ; an FP32 sum of the same
 # terms in another order, rounded once to BF16 before and once after the head norm
 # (measured <= 2). Its top-8 may then differ at a near tie (1-2 rows seen at 8 and 16),
-# which the reference check bounds.
+# which the reference check bounds. A full layer's verify of two requests (``split``) splits
+# a request's keys 64 ways, 128 alone: the same kind of reordering (measured 2).
 MULTI_Z_ULP = bound("multi_z_ulp", 8)
 # chain1's MoE half against each request alone. The router takes one row (``_router_row``)
 # or rows in pairs (``_router_rows``, every launch of more than one row), each its own

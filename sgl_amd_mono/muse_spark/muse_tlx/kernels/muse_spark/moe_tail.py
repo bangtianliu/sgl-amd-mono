@@ -34,7 +34,7 @@ import triton.language as tl
 import triton.language.extra.tlx as tlx
 
 from .. import bf16, schedule
-from .._tlx import barrier, fma_in_layout, lanes, next_pow2
+from .._tlx import barrier, fma_in_layout, lanes, next_pow2, utlx
 from ..glayouts import blocked, convert, pin, sliced
 from ..plan import Stage, placement
 from .attn_tail import OWNED
@@ -153,12 +153,57 @@ def comb_stages(mb, task, pen_gain, RANK: tl.constexpr):
     total = tl.sum(got_s.to(tl.float32, bitcast=True), axis=0)  # [8 routes]
     inv = tl.rsqrt(total / POOLED + POST_EPS)
     scale = convert(inv, RL) * convert(got_w.to(tl.float32, bitcast=True), RL)
-    out_lo = tl.sum(lo * scale[:, None], axis=0)
-    out_hi = tl.sum(hi * scale[:, None], axis=0)
+    if utlx():
+        out_lo = _route_sum(lo, scale)
+        out_hi = _route_sum(hi, scale)
+    else:
+        out_lo = tl.sum(lo * scale[:, None], axis=0)
+        out_hi = tl.sum(hi * scale[:, None], axis=0)
     CL: tl.constexpr = sliced(0, L2)
     word = pin(_bf16_word(out_lo, out_hi), CL)
     for p in tl.static_range(WORLD):
         mb.put_peer_pinned("cmb", p, (RANK * OWNED_OUT + task * COMB_COLS) // 2 + jj, word, CL)
+
+
+@triton.constexpr_function
+def _pairs_layout(rank, num_warps):
+    """A layout of a rank-``rank`` tensor whose last dim (2) is in each thread's registers, as ``tl.split`` needs."""
+    rank = int(rank)
+    return blocked([1] * (rank - 1) + [2], [64] + [1] * (rank - 1), [num_warps] + [1] * (rank - 1),
+                   list(range(rank - 1, -1, -1)))
+
+
+@triton.jit
+def _split2(x):
+    """``tl.split`` of ``x`` (last dim 2) after pinning that dim into the threads' registers (uTLX's split does not
+    convert its operand)."""
+    return tl.split(pin(x, _pairs_layout(len(x.shape), tlx.num_warps())))
+
+
+@triton.jit
+def _eights(x):
+    """The 8 slices ``x[..., k]`` of ``x`` (last dim 8), k = 0 .. 7, by three splits."""
+    a, b = _split2(tl.reshape(x, x.shape[:-1] + [4, 2]))  # k = 2i | 2i + 1
+    a0, a1 = _split2(tl.reshape(a, a.shape[:-1] + [2, 2]))  # k = 4m | 4m + 2
+    b0, b1 = _split2(tl.reshape(b, b.shape[:-1] + [2, 2]))  # k = 4m + 1 | 4m + 3
+    x0, x4 = _split2(a0)
+    x2, x6 = _split2(a1)
+    x1, x5 = _split2(b0)
+    x3, x7 = _split2(b1)
+    return x0, x1, x2, x3, x4, x5, x6, x7
+
+
+@triton.jit
+def _route_sum(v, scale):
+    """uTLX: ``sum_k v[k, :] * scale[k]`` of ``v`` ``[TOP_K, n]`` as split slices and a pairwise tree
+    (((0 + 1) + (2 + 3)) + ((4 + 5) + (6 + 7))). uTLX lays ``tl.sum(v * scale[:, None], axis=0)`` out with the routes
+    over lanes and every column in every thread (a DPP tree of 128 moves a sum, each result 16 times over); the splits
+    keep each route's slice whole."""
+    RT: tl.constexpr = blocked([1, TOP_K], [64, 1], [tlx.num_warps(), 1], [1, 0])  # the routes in each thread
+    vt = pin(tl.permute(v, (1, 0)), RT)  # [n, TOP_K]
+    v0, v1, v2, v3, v4, v5, v6, v7 = _eights(vt)
+    s0, s1, s2, s3, s4, s5, s6, s7 = _eights(pin(tl.broadcast_to(pin(scale, sliced(0, RT))[None, :], vt.shape), RT))
+    return ((v0 * s0 + v1 * s1) + (v2 * s2 + v3 * s3)) + ((v4 * s4 + v5 * s5) + (v6 * s6 + v7 * s7))
 
 
 @triton.constexpr_function

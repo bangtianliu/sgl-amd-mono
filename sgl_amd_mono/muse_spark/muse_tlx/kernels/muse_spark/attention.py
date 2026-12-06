@@ -929,11 +929,11 @@ def merge_stage(mb, task, SPLITS: tl.constexpr, seq_len=None, WINDOW: tl.constex
     # Every split's flag is in: the words load after the poll returned.
     barrier()
     if MULTI:
-        got_p = mb.load_words_masked("part", part, live)
-        got_l = mb.load_words_masked("lse", s * Q_HEADS + h, s < nr)
+        got_p = mb.load_words_masked("part", part, live, ml)
+        got_l = mb.load_words_masked("lse", s * Q_HEADS + h, s < nr, sl)
     else:
-        got_p = mb.load_words("part", part)
-        got_l = mb.load_words("lse", s * Q_HEADS + h)
+        got_p = mb.load_words("part", part, ml)
+        got_l = mb.load_words("lse", s * Q_HEADS + h, sl)
     lse = got_l.to(tl.float32, bitcast=True)
     if MULTI:
         lse = tl.where(s < nr, lse, float("-inf"))

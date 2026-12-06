@@ -28,8 +28,9 @@ import triton.language as tl
 import triton.language.extra.tlx as tlx
 
 from . import schedule
-from ._tlx import aggregate, asm_in_layout, asm_multi, asm_void, barrier, lanes, utlx, where_in_layout
-from .glayouts import as_linear, blocked, elems, pin
+from ._tlx import (aggregate, asm_in_layout, asm_multi, asm_void, barrier, lanes, regs_per_thread, utlx,
+                   where_in_layout)
+from .glayouts import G, as_linear, blocked, elems, pin
 from .plan import LAYER_SLOTS as _SLOTS
 
 LAYER_SLOTS = tl.constexpr(_SLOTS)  # the device copy of plan.LAYER_SLOTS
@@ -149,6 +150,61 @@ def _put_pinned(ptrs, payload, tag, mask, SCOPE: tl.constexpr, LAYOUT: tl.conste
 
 # Load modifiers of a poll by scope: agent scope bypasses the vL1D; system scope also bypasses the L2.
 _POLL_CACHE = {"agent": "sc1", "system": "sc0 sc1"}
+
+# --- Plain words on uTLX -------------------------------------------------------------------------------------------
+# uTLX lowers a ``.cv`` load or ``.wt`` store that misses its buffer-op conversion as an LLVM volatile access, and
+# the backend then waits (``s_waitcnt vmcnt(0)``) after each one: a round trip per register. These asm forms issue
+# the same loads (``sc0 sc1``) without the waits: the loads of a thread's registers in one asm with one wait at
+# its end.
+
+
+@triton.constexpr_function
+def _words_load_asm(P, MASKED):
+    """Load ``P`` words a thread, then wait once. Operands (pack = P): outputs the words $0.. (=&v i32); when
+    ``MASKED`` the saved EXEC $P (=&s i64; one output's P registers), then the inputs ptrs and the predicates;
+    else the inputs ptrs $P... A word whose predicate is zero is not loaded and reads 0."""
+    P = int(P)
+    if not MASKED:
+        lines = [f"global_load_dword ${k}, ${P + k}, off sc0 sc1" for k in range(P)]
+        return "\n".join(lines + ["s_waitcnt vmcnt(0)"])
+    save, ptrs, preds = f"${P}", 2 * P, 3 * P
+    lines = [f"v_mov_b32 ${k}, 0" for k in range(P)] + [f"s_mov_b64 {save}, exec"]
+    for k in range(P):
+        lines += [f"v_cmp_ne_u32 vcc, 0, ${preds + k}", f"s_and_b64 exec, {save}, vcc",
+                  f"global_load_dword ${k}, ${ptrs + k}, off sc0 sc1"]
+    lines += [f"s_mov_b64 exec, {save}", "s_waitcnt vmcnt(0)"]
+    return "\n".join(lines)
+
+
+@triton.constexpr_function
+def _words_load_constraints(P, MASKED):
+    P = int(P)
+    if not MASKED:
+        return ",".join(["=&v"] * P + ["v"] * P)
+    return ",".join(["=&v"] * P + ["=&s"] * P + ["v"] * (2 * P)) + ",~{vcc},~{scc}"
+
+
+@triton.constexpr_function
+def _regs(L, shape):
+    """Registers a thread holds of a tensor of ``shape`` in ``L`` (a Gluon ``G``, a linear layout or a slice of
+    one)."""
+    return elems(L, shape) if isinstance(L, G) else regs_per_thread(L)
+
+
+@triton.jit
+def _load_words_asm(ptrs, mask, LAYOUT: tl.constexpr):
+    """uTLX: the ``sc0 sc1`` words at ``ptrs`` (int32 pointers) in layout ``LAYOUT``, a thread's registers in one asm
+    and one round trip; 0 where ``mask`` is false."""
+    P: tl.constexpr = _regs(LAYOUT, ptrs.shape)
+    if mask is None:
+        got = asm_in_layout(_words_load_asm(P, False), _words_load_constraints(P, False), [pin(ptrs, LAYOUT)],
+                            dtype=tl.int32, is_pure=False, pack=P)
+    else:
+        out = asm_multi(_words_load_asm(P, True), _words_load_constraints(P, True),
+                        [pin(ptrs, LAYOUT), pin(mask.to(tl.int32), LAYOUT)], dtype=(tl.int32, tl.int64),
+                        is_pure=False, pack=P)
+        got = out[0]
+    return pin(got, LAYOUT)
 
 
 @triton.constexpr_function
@@ -568,16 +624,23 @@ class Mailbox:
         _put(ptrs, tl.full(i.shape, 1, tl.int32), self.tag, i < W, "sys")
 
     @triton.jit
-    def load_words(self, region: tl.constexpr, index):
+    def load_words(self, region: tl.constexpr, index, LAYOUT: tl.constexpr = None):
         """Load the 32-bit words at ``index`` of ``region`` (int32) that a producer published with
         :meth:`raise_flag`, past the caches (``sc0 sc1``). Call it after the CTA polled the flags and met at a
-        barrier."""
-        return tlx.buffer_load(self._words(region), index, cache=".cv")
+        barrier. ``LAYOUT``: ``index``'s layout; on uTLX the loads then issue in one asm with one wait
+        (``_load_words_asm``), for a site where uTLX would wait after each load."""
+        if utlx() and LAYOUT is not None:
+            return _load_words_asm(self._words(region) + index, None, LAYOUT)
+        else:
+            return tlx.buffer_load(self._words(region), index, cache=".cv")
 
     @triton.jit
-    def load_words_masked(self, region: tl.constexpr, index, mask):
+    def load_words_masked(self, region: tl.constexpr, index, mask, LAYOUT: tl.constexpr = None):
         """:meth:`load_words` of the words where ``mask`` holds (0 elsewhere, no load)."""
-        return tlx.buffer_load(self._words(region), index, mask=mask, other=0, cache=".cv")
+        if utlx() and LAYOUT is not None:
+            return _load_words_asm(self._words(region) + index, mask, LAYOUT)
+        else:
+            return tlx.buffer_load(self._words(region), index, mask=mask, other=0, cache=".cv")
 
     @triton.jit
     def poll(self, region: tl.constexpr, index):

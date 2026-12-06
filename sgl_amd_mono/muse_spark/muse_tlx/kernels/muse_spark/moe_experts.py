@@ -360,20 +360,20 @@ L_WIDE_PQ = tl.constexpr(G(gl.BlockedLayout([1, 8], [8, 8], [NW, 1], [1, 0])))
 
 
 @triton.jit
-def _wide_table_by_pick(ids, RP: tl.constexpr):
-    """uTLX: ``table`` of :func:`_wide_slots` a row pick ``k`` at a time (``[pick, row]`` compares and a running max
-    instead of one ``[pick, row, k]`` compare and a max over ``k``; the same largest matching ``k``, or -1). uTLX
-    does not keep the broadcasts of the one-shot form in their pinned layout, and their copies spill."""
+def _wide_table_pq(ids, RP: tl.constexpr):
+    """uTLX: ``table`` of :func:`_wide_slots` from one ``[pick p, pick q]`` compare in ``L_WIDE_PQ``, whose threads
+    each hold 8 consecutive ``q`` (one row's 8 picks): the largest matching ``k = q % 8`` is a max over the thread's
+    own 8 values. No ``[pick, row, k]`` broadcast and no cross-lane sum a ``k``; the same largest matching ``k``, or
+    -1."""
     NP: tl.constexpr = ids.shape[0]
+    PQ: tl.constexpr = L_WIDE_PQ
     T2: tl.constexpr = _sl(2, _wide_l3(RP))
-    mine = pin(tl.broadcast_to(cvt(ids, _sl(1, T2))[:, None], [NP, RP]), T2)
-    by_row = tl.reshape(ids, [RP, 8])  # [row, k]: row r's pick k
-    kk = tl.arange(0, 8)[None, :]
-    table = pin(tl.full([NP, RP], -1, tl.int32), T2)
-    for k in tl.static_range(8):
-        theirs = cvt(tl.sum(where_in_layout(kk == k, by_row, 0), axis=1), _sl(0, T2))
-        table = pin(tl.maximum(table, pin(where_in_layout(mine == theirs[None, :], k, -1), T2)), T2)
-    return table
+    mine = pin(tl.broadcast_to(cvt(ids, _sl(1, PQ))[:, None], [NP, NP]), PQ)
+    theirs = pin(tl.broadcast_to(cvt(ids, _sl(0, PQ))[None, :], [NP, NP]), PQ)
+    qq = pin(tl.broadcast_to(ar(NP, _sl(0, PQ))[None, :], [NP, NP]), PQ)
+    hit = pin(tl.where(mine == theirs, qq % TOP_K, -1), PQ)
+    table = tl.max(tl.reshape(hit, [NP, RP, TOP_K]), axis=2)
+    return pin(cvt(table, T2), T2)
 
 
 @triton.jit
@@ -387,7 +387,7 @@ def _wide_slots(ids, RP: tl.constexpr):
     SH: tl.constexpr = [NP, RP, 8]
     T2: tl.constexpr = _sl(2, L3)
     if utlx():
-        table = _wide_table_by_pick(ids, RP)
+        table = _wide_table_pq(ids, RP)
     else:
         mine = pin(tl.broadcast_to(cvt(ids, _sl(1, _sl(2, L3)))[:, None, None], SH), L3)
         theirs = pin(tl.broadcast_to(tl.reshape(cvt(ids, _sl(0, _sl(2, L3))), [1, RP, 8]), SH), L3)

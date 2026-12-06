@@ -24,6 +24,8 @@ from .dims import HIDDEN, WORLD
 
 SLIDING_SPLITS = 16
 FULL_SPLITS = 128
+# A full layer's splits in a launch of two verify requests (16 rows): one attention round over the grid.
+FULL_SPLITS_2REQ = 64
 WINDOW = attention.WINDOW
 
 # Each stage's first CTA: BASES for one row, CHAINED_BASES for more, NEXT_BASES for a launch that also runs qnext.
@@ -77,10 +79,13 @@ def served_multi_req(full: bool, rows: int, chain: int) -> bool:
 
 def attn_splits(full: bool, rows: int, multi_req: bool) -> int:
     """The kernel's ``SPLITS``: attn tasks a KV head and request, or with ``multi_req`` a KV head in all
-    (``attention.multi_splits``: 128 on a full layer, ``16 rows`` up to 128 on a sliding one)."""
+    (``attention.multi_splits``: 128 on a full layer, ``16 rows`` up to 128 on a sliding one). A full layer's
+    launch of two verify requests (past 8 rows) takes ``FULL_SPLITS_2REQ``, so its attn tasks fit one round."""
     if multi_req:
         return attention.multi_splits(rows, 0 if full else WINDOW)
-    return FULL_SPLITS if full else SLIDING_SPLITS
+    if not full:
+        return SLIDING_SPLITS
+    return FULL_SPLITS_2REQ if rows > 8 else FULL_SPLITS
 
 
 KV_DTYPES = (torch.bfloat16, torch.float8_e4m3fn)

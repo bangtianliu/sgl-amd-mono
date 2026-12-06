@@ -811,18 +811,9 @@ def _ex1_epilogue(mb, union, q, ea, ja, eb, jb):
 
 
 @triton.jit
-def _ex1_order(task):
-    """[MS] The item column of ex1 task ``task``: the tasks in reverse. Past each 32 slots a CTA's extra ex1 tile
-    lands on the high CTAs, and ex2's extra slots on its low lanes (low CTAs): the two no longer add up on one CTA.
-    The same tiles (items ``g``, ``g + EX1_TASKS``), so the same products."""
-    return EX1_TASKS - 1 - task
-
-
-@triton.jit
 def ex1_first(task, union, w13, w13s, stride_we, stride_se, stride_slin, stride_snb):
     """Ex1 task ``task``'s first tile (items ``task`` and ``task + EX1_TASKS``) and its first K quarter's weights,
     issued before the A operand's poll."""
-    task = _ex1_order(task)
     items = union[3] * NB64
     ea, ja = _ex1_item(union, task, items)
     eb, jb = _ex1_item(union, task + EX1_TASKS, items)
@@ -836,7 +827,6 @@ def ex1_stage(mb, task, a, union, first, w13, w13s, stride_we, stride_se, stride
     ``BLOCK_N`` tile, each over the whole K in four quarters (the next quarter's weights issued before this one's
     products), then their epilogue (:func:`_ex1_epilogue`) into ``h1``. ``first``: :func:`ex1_first`."""
     KT: tl.constexpr = K_SLICE // 128
-    task = _ex1_order(task)
     items = union[3] * NB64
     ea, ja, eb, jb, nxt = first
     p_smem, s_smem = a

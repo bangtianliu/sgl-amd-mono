@@ -1,0 +1,306 @@
+"""The BF16 experts of one rank of layers 0 and 61 (MoE EP8: 32 whole experts a rank): slt, xb, ug, dn.
+
+Layers 0 and 61 keep BF16 experts, each whole on one rank (EP8: expert ``e`` on rank ``e // 32``), where layers 1 ..
+60 split every MXFP4 expert over the 8 ranks (``moe_experts``). The stages before (route, topk, pool) and after
+(comb, unpool, out) are the same; comb takes each (row, pick)'s pooled row from the one rank that ran its expert
+(``moe_tail.comb_stages``, ``EP``) instead of summing 8 ranks' K-slice partials.
+
+* slt, 1 task: ``moe_experts.slot_table_stage`` (the union of the launch's picked experts and the ``[pick, row]``
+  table). A rank runs the union's local experts (:func:`_local_experts`), in expert order.
+* xb, ``moe_experts.xq_tasks``: the pooled rows' pre-expert RMS norm (as xq), rounded to BF16 into the local ``xb``
+  (no MXFP4 quantization: the experts read BF16).
+* ug, ``UG_TASKS``: task ``t`` runs gate|up block ``t`` (intermediate values ``16 t ..``) of every local expert over
+  the whole K, every row of the launch (a row that did not pick the expert is computed and dropped: the stage is
+  weight-bound), SiLU(gate) * up of the BF16-rounded products, BF16, to the local ``mid`` of each (row, pick) that
+  picked the expert, then a ``midf`` flag a (expert, task).
+* dn, ``DN_TASKS``: the local experts share the 256 tasks (:func:`_dn_share`); a task runs output blocks of one
+  expert (``16`` pooled columns a block) over the whole K from ``mid``, BF16, put into the owner rank's ``rr`` (the
+  rank owning those pooled columns), at this rank's source slot.
+
+Weights: ``w13`` ``[32 * 8192, 4096]`` and ``w2`` ``[32 * 4096, 4096]`` BF16, the rank's 32 experts stacked
+(gate rows, then up rows, of an expert), in ``weights.bf16_tiles`` order.
+"""
+
+from __future__ import annotations
+
+import triton
+import triton.language as tl
+import triton.language.extra.tlx as tlx
+
+from .. import bf16, mx, schedule
+from .._tlx import barrier, next_pow2
+from ..glayouts import blocked, convert, pin
+from .dims import WORLD
+from .moe_experts import (K_SLICE, KSPLIT, L_CG, L_CG_G, L_CG_GJ, L_CG_J, L_CG_Q, L_LANES, OWNED_OUT, POOLED,
+                          PRE_EPS, TOP_K, XQ_GROUPS, ar, ex1_poll_slt, union_of, xq_rows, xq_tasks, _row_picks)
+from .moe_pool import bf16_words, pairs_layout, split_pairs
+
+LOCAL_EXPERTS = tl.constexpr(32)
+EP_INTER = tl.constexpr(4096)  # an expert's intermediate width (whole, EP8)
+UG_TASKS = tl.constexpr(256)  # EP_INTER // 16
+DN_TASKS = tl.constexpr(256)
+DN_BLOCKS = tl.constexpr(256)  # POOLED // 16
+MID_WORDS = tl.constexpr(TOP_K * EP_INTER // 2)  # a row's mid: a (pick, intermediate pair) a word
+
+PEERS = ()
+FIXED = ()
+
+
+def regions(rows):
+    """The mailbox regions of the EP expert stages, per row. The flags of ``xbf`` and ``midf`` sit in row 0's copy."""
+    from .moe_experts import regions as tp_regions
+    slt = tuple(r for r in tp_regions(rows) if r[0] in ("slt", "sltf", "rr"))
+    return slt + (
+        ("xb", int(POOLED) // 4),  # BF16 pairs, a word each: POOLED // 2 words
+        ("xbf", int(KSPLIT) * int(XQ_GROUPS)),
+        ("mid", int(MID_WORDS) // 2),
+        ("midf", int(LOCAL_EXPERTS) * int(UG_TASKS)),
+    )
+
+
+def stages(bases, rows):
+    """slt, xb, ug and dn, placed by ``bases``."""
+    from ..plan import Stage, placement
+    slt, xb, ug, dn = placement(bases, ("slt", "xb", "ug", "dn"))
+    return (
+        Stage("slt", 1, slt, reads=("route", ), writes=("slt", "sltf")),
+        Stage("xb", xq_tasks(rows), xb, reads=("cg", ), writes=("xb", "xbf")),
+        Stage("ug", int(UG_TASKS), ug, reads=("slt", "sltf", "xb", "xbf", "route"), writes=("mid", "midf")),
+        Stage("dn", int(DN_TASKS), dn, reads=("route", "slt", "sltf", "mid", "midf"), writes=("rr", )),
+    )
+
+
+# ---------------------------------------------------------------------------------------------------- xb
+@triton.jit
+def xb_stage(mb, task, pre_gain):
+    """xb task ``task``: K quarter ``task % KSPLIT`` of row group ``task // KSPLIT``: the RMS norm over the whole
+    pooled row (as ``moe_experts.xq_stage``), times the pre-expert gain, BF16 pairs into ``xb``, then its flag."""
+    R: tl.constexpr = schedule.rows(mb.plan)
+    G_: tl.constexpr = xq_rows(R)
+    ks = task % KSPLIT
+    grp = task // KSPLIT
+    gr = ar(G_, L_CG_G)[:, None, None]
+    q = ar(KSPLIT, L_CG_Q)[None, :, None]
+    j = ar(K_SLICE // 2, L_CG_J)
+    pair = q * (K_SLICE // 2) + j[None, None, :]
+    got = pin(mb.poll_pinned("cg", mb.row_offset(grp * G_ + gr) + pair, L_CG), L_CG)
+    c = ks * K_SLICE + 2 * j
+    gain_lo = pin(tlx.buffer_load(pre_gain, pin(c, L_CG_J)), L_CG_J)
+    gain_hi = pin(tlx.buffer_load(pre_gain, pin(c + 1, L_CG_J)), L_CG_J)
+    lo = pin((got << 16).to(tl.float32, bitcast=True), L_CG)
+    hi = pin((got & -65536).to(tl.float32, bitcast=True), L_CG)
+    sq = pin(lo * lo + hi * hi, L_CG)
+    inv = tl.rsqrt(tl.sum(pin(tl.sum(sq, axis=1), L_CG_GJ), axis=1) / POOLED + PRE_EPS)[:, None]
+    mine = pin(tl.broadcast_to(q == ks, got.shape), L_CG)
+    inv = pin(tl.broadcast_to(inv, [G_, K_SLICE // 2]), L_CG_GJ)
+    glo = pin(tl.broadcast_to(gain_lo[None, :], [G_, K_SLICE // 2]), L_CG_GJ)
+    ghi = pin(tl.broadcast_to(gain_hi[None, :], [G_, K_SLICE // 2]), L_CG_GJ)
+    lo = pin(pin(pin(tl.sum(pin(tl.where(mine, lo, 0.0), L_CG), axis=1), L_CG_GJ) * inv, L_CG_GJ) * glo, L_CG_GJ)
+    hi = pin(pin(pin(tl.sum(pin(tl.where(mine, hi, 0.0), L_CG), axis=1), L_CG_GJ) * inv, L_CG_GJ) * ghi, L_CG_GJ)
+    word = pin(mx.pack_bf16_pairs(tl.join(lo, hi).to(tl.bfloat16)), L_CG_GJ)
+    r = grp * G_ + ar(G_, _rows_of(L_CG_GJ))[:, None]
+    jj = ar(K_SLICE // 2, _cols_of(L_CG_GJ))[None, :]
+    mb.store_words("xb", pin(2 * mb.row_offset(r) + ks * (K_SLICE // 2) + jj, L_CG_GJ), word,
+                   mask=pin((r < R) & (jj >= 0), L_CG_GJ))
+    mb.raise_flag("xbf", ks * XQ_GROUPS + grp)
+
+
+@triton.constexpr_function
+def _rows_of(L):
+    from ..glayouts import G
+    import triton.experimental.gluon.language as gl
+    return G(gl.SliceLayout(1, L.g))
+
+
+@triton.constexpr_function
+def _cols_of(L):
+    from ..glayouts import G
+    import triton.experimental.gluon.language as gl
+    return G(gl.SliceLayout(0, L.g))
+
+
+# ---------------------------------------------------------------------------------------------------- local experts
+@triton.jit
+def _local_mask(union, RANK: tl.constexpr):
+    """The launch's local experts as a bit mask (bit ``e - 32 RANK``) and their count."""
+    ids, owner, _, _, _ = union
+    local = (owner > 0) & (ids // LOCAL_EXPERTS == RANK)
+    bits = tl.sum(tl.where(local, 1 << (ids % LOCAL_EXPERTS), 0), axis=0)
+    n = tl.sum(local.to(tl.int32), axis=0)
+    return bits, n
+
+
+@triton.jit
+def _local_expert(bits, j):
+    """The ``j``-th set bit of ``bits`` (the ``j``-th local expert, in expert order), -1 past the last."""
+    e = j * 0 - 1
+    seen = j * 0
+    for b in tl.static_range(32):
+        hit = ((bits >> b) & 1) != 0
+        e = tl.where(hit & (seen == j), b, e)
+        seen += hit.to(tl.int32)
+    return e
+
+
+@triton.jit
+def _slot_rows(union, expert, R: tl.constexpr, RP: tl.constexpr):
+    """``(pick [RP], routed [RP])``: each row's pick of ``expert`` (its index among the row's ``TOP_K`` picks), and
+    whether the row picked it (unrouted rows read pick 0, masked)."""
+    picks = _row_picks(union, expert, R)
+    i = tl.arange(0, RP)
+    pick = tl.full([RP], -1, tl.int32)
+    for r in tl.static_range(R):
+        pick = tl.where(i == r, picks[r], pick)
+    routed = pick >= 0
+    return tl.where(routed, pick, 0), routed
+
+
+# ---------------------------------------------------------------------------------------------------- ug
+@triton.jit
+def _ug_tiles(w13, le, task):
+    """Gate|up block ``task`` of local expert ``le``: N wave 0 reads gate rows ``16 task ..``, wave 1 the same up
+    rows (``EP_INTER`` rows later), over the whole K, 4 K-split waves."""
+    return bf16.load_weight_tiles(
+        w13,
+        nb0=le * (2 * EP_INTER // 16) + task,
+        K=POOLED,
+        kit0=0,
+        KITS=POOLED // 32,
+        SPLIT=4,
+        NW=2,
+        GROUP=1,
+        GROUP_STRIDE=EP_INTER // 16,
+    )
+
+
+@triton.jit
+def ug_stage(mb, task, w13, RANK: tl.constexpr):
+    """ug task ``task``: intermediate values ``16 task ..`` of every local expert, every row."""
+    R: tl.constexpr = schedule.rows(mb.plan)
+    RP: tl.constexpr = next_pow2(R)
+    union = union_of(ex1_poll_slt(mb))
+    bits, n = _local_mask(union, RANK)
+    le0 = _local_expert(bits, 0)
+    tiles = _ug_tiles(w13, tl.maximum(le0, 0), task)
+    # Every xb task's flag, then the rows (local words).
+    f = pin(tl.arange(0, 64), L_LANES)
+    NG: tl.constexpr = next_pow2(R) // xq_rows(R)  # xb row groups
+    f = tl.minimum(f, KSPLIT * NG - 1)
+    mb.poll_many_pinned(("xbf", ), (pin((f // NG) * XQ_GROUPS + f % NG, L_LANES), ), L_LANES)
+    barrier()
+    x_smem = bf16.load_local_word_rows(mb, "xb", 0, POOLED, R)
+    for j in range(n):
+        le = _local_expert(bits, j)
+        out = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)  # FP32 [RP, 32]: gate 0 .. 15, up 16 .. 31
+        if j + 1 < n:
+            tiles = _ug_tiles(w13, _local_expert(bits, j + 1), task)
+        pick, routed = _slot_rows(union, RANK * LOCAL_EXPERTS + le, R, RP)
+        _ug_epilogue(mb, out, task, pick, routed, le, R)
+
+
+@triton.jit
+def _ug_epilogue(mb, out, task, pick, routed, le, R: tl.constexpr):
+    """SiLU(gate) * up of the BF16-rounded products, BF16 pairs to ``mid`` of each routed (row, pick), then the
+    expert's flag of this task."""
+    RP: tl.constexpr = out.shape[0]
+    nw: tl.constexpr = tlx.num_warps()
+    o3 = tl.reshape(out, [RP, 2, 16])
+    half = tl.arange(0, 2)[None, :, None]
+    gate = tl.sum(tl.where(half == 0, o3, 0.0), axis=1)
+    up = tl.sum(tl.where(half == 1, o3, 0.0), axis=1)
+    gate = gate.to(tl.bfloat16).to(tl.float32)
+    up = up.to(tl.bfloat16).to(tl.float32)
+    h = gate / (1.0 + tl.exp(-gate)) * up  # FP32 [RP, 16]
+    word, row, p = bf16_words(h, 16)
+    WL: tl.constexpr = split_pairs(pairs_layout(nw), RP, 16)
+    pk = pin(tl.reshape(tl.broadcast_to(pick[:, None], [RP, 8]), [RP, 8]), WL)
+    ok = pin(tl.reshape(tl.broadcast_to(routed[:, None], [RP, 8]), [RP, 8]), WL)
+    at = 2 * mb.row_offset(row) + pk * (EP_INTER // 2) + task * 8 + p
+    mb.store_words("mid", at, word, mask=ok & (row < R))
+    mb.raise_flag("midf", le * UG_TASKS + task)
+
+
+# ---------------------------------------------------------------------------------------------------- dn
+@triton.jit
+def _dn_share(task, n):
+    """The local expert ``j`` of dn task ``task`` (of ``n`` local experts, ``n`` >= 1), its first output block and the
+    block stride: expert ``j`` takes tasks ``ceil(256 j / n) ..``."""
+    j = (task * n) // DN_TASKS
+    c0 = (j * DN_TASKS + n - 1) // n
+    c1 = ((j + 1) * DN_TASKS + n - 1) // n
+    return j, task - c0, c1 - c0
+
+
+@triton.jit
+def _dn_tiles(w2, le, block):
+    return bf16.load_weight_tiles(
+        w2,
+        nb0=le * (POOLED // 16) + block,
+        K=EP_INTER,
+        kit0=0,
+        KITS=EP_INTER // 32,
+        SPLIT=8,
+        NW=1,
+        GROUP=1,
+        GROUP_STRIDE=0,
+    )
+
+
+@triton.jit
+def _mid_rows(mb, pick, R: tl.constexpr):
+    """Each row's ``mid`` of its pick of the expert (``pick [RP]``), whole, into LDS for :func:`bf16.gemv`."""
+    RP: tl.constexpr = next_pow2(R)
+    KP: tl.constexpr = EP_INTER // 32
+    nw: tl.constexpr = tlx.num_warps()
+    LANES: tl.constexpr = blocked([1], [64], [nw], [0])
+    p = pin(tl.arange(0, RP * KP * 16), LANES)
+    row = p // (KP * 16)
+    at = p % (KP * 16)
+    pk = tl.zeros_like(p)
+    for r in tl.static_range(RP):
+        pk = tl.where(row == r, tl.sum(tl.where(tl.arange(0, RP) == r, pick, 0), axis=0), pk)
+    got = mb.load_words("mid", 2 * mb.row_offset(tl.minimum(row, R - 1)) + pk * (EP_INTER // 2) + at)
+    words = tlx.local_alloc((RP, KP * 16), tl.int32, 1, layout=mx._padded_rows([RP, KP * 16], KP * 16, 8))
+    words = tlx.local_view(words, 0)
+    tlx.local_store(words, tl.reshape(got, [RP, KP * 16]))
+    barrier()
+    return tlx.local_reinterpret(words, tl.bfloat16, [RP, KP, 32], layout=mx._padded_rows([RP, KP, 32], KP * 32, 16))
+
+
+@triton.jit
+def dn_stage(mb, task, w2, RANK: tl.constexpr):
+    """dn task ``task``: output blocks of one local expert (:func:`_dn_share`), each 16 pooled columns of every row
+    that picked it, BF16, into the owner rank's ``rr``."""
+    R: tl.constexpr = schedule.rows(mb.plan)
+    RP: tl.constexpr = next_pow2(R)
+    union = union_of(ex1_poll_slt(mb))
+    bits, n = _local_mask(union, RANK)
+    if n > 0:
+        j, sub, step = _dn_share(task, n)
+        le = _local_expert(bits, j)
+        tiles = _dn_tiles(w2, le, sub)
+        pick, routed = _slot_rows(union, RANK * LOCAL_EXPERTS + le, R, RP)
+        f = pin(tl.arange(0, UG_TASKS), L_LANES)
+        mb.poll_many_pinned(("midf", ), (le * UG_TASKS + f, ), L_LANES)
+        barrier()
+        x_smem = _mid_rows(mb, pick, R)
+        for b in range(sub, DN_BLOCKS, step):
+            out = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)  # FP32 [RP, 16]
+            if b + step < DN_BLOCKS:
+                tiles = _dn_tiles(w2, le, b + step)
+            _dn_put(mb, out, b, pick, routed, R, RANK)
+
+
+@triton.jit
+def _dn_put(mb, out, block, pick, routed, R: tl.constexpr, RANK: tl.constexpr):
+    """Block ``block``'s BF16 pairs of each routed (row, pick), into rank ``block // 32``'s ``rr`` at this rank's
+    source slot (``moe_tail.comb_stages`` reads them from the one rank that ran the pick's expert)."""
+    RP: tl.constexpr = out.shape[0]
+    nw: tl.constexpr = tlx.num_warps()
+    word, row, p = bf16_words(out, 16)
+    WL: tl.constexpr = split_pairs(pairs_layout(nw), RP, 16)
+    pk = pin(tl.reshape(tl.broadcast_to(pick[:, None], [RP, 8]), [RP, 8]), WL)
+    ok = pin(tl.reshape(tl.broadcast_to(routed[:, None], [RP, 8]), [RP, 8]), WL)
+    owner = block // (OWNED_OUT // 16)
+    at = mb.row_offset(row) + ((RANK * TOP_K + pk) * OWNED_OUT + (block % (OWNED_OUT // 16)) * 16) // 2 + p
+    mb.put_peer_pinned("rr", owner, at, word, WL, mask=ok & (row < R))

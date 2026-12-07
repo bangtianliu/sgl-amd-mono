@@ -41,6 +41,8 @@ from .attn_tail import OWNED
 from .dims import HIDDEN, WORLD
 from .moe_pool import POOLED, pairs_layout
 
+EP_LOCAL_EXPERTS = tl.constexpr(32)  # BF16 EP experts (moe_ep): expert e runs on rank e // 32
+
 # As muse_spark/moe_experts.py.
 TOP_K = tl.constexpr(8)
 OWNED_OUT = tl.constexpr(512)  # output columns a rank reduces: POOLED / WORLD
@@ -113,11 +115,13 @@ def _comb_layout(num_warps):
 
 
 @triton.jit
-def comb_stages(mb, task, pen_gain, RANK: tl.constexpr):
+def comb_stages(mb, task, pen_gain, RANK: tl.constexpr, EP: tl.constexpr = False):
     """Comb1 and comb2 task ``task``: owned pooled columns ``64 (task % 8) ..`` of row ``task // 8``.
 
     Args:
         pen_gain: FP32 ``bf16(w + 1)`` of the post-expert norm, owned columns.
+        EP: BF16 EP experts (``moe_ep``): each pick's pooled row comes whole from the rank that ran its expert
+            (expert ``e`` on rank ``e // 32``), at that rank's source slot of ``rr``, so comb polls that slot only.
     """
     row, task, _ = schedule.row_task(mb.plan, task, COMB_TASKS)
     launch_mb = mb
@@ -135,18 +139,28 @@ def comb_stages(mb, task, pen_gain, RANK: tl.constexpr):
     gain_lo = tl.load(pen_gain + c)
     gain_hi = tl.load(pen_gain + c + 1)
     _rearm_sums(launch_mb, row, task)
-    got = mb.poll_pinned("rr", pin(((src * TOP_K + k) * OWNED_OUT + task * COMB_COLS) // 2 + j, L3), L3)
+    if EP:
+        RK: tl.constexpr = sliced(1, L2)
+        k2 = pin(tl.arange(0, TOP_K), RK)
+        owner = pin(mb.poll_pinned("route", k2, RK), RK) // EP_LOCAL_EXPERTS  # the picks' expert ids
+        j2 = pin(tl.arange(0, COMB_COLS // 2), sliced(0, L2))[None, :]
+        got = mb.poll_pinned("rr", pin(((owner[:, None] * TOP_K + k2[:, None]) * OWNED_OUT + task * COMB_COLS) // 2 +
+                                       j2, L2), L2)
+        lo = pin((got << 16).to(tl.float32, bitcast=True), L2)
+        hi = pin((got & -65536).to(tl.float32, bitcast=True), L2)
+    else:
+        got = mb.poll_pinned("rr", pin(((src * TOP_K + k) * OWNED_OUT + task * COMB_COLS) // 2 + j, L3), L3)
+        lo_all = (got << 16).to(tl.float32, bitcast=True)
+        hi_all = (got & -65536).to(tl.float32, bitcast=True)
+        # The rank order of the regular path's reduction: 0, then 1, ...
+        lo = pin(tl.zeros([TOP_K, COMB_COLS // 2], tl.float32), L2)
+        hi = pin(tl.zeros([TOP_K, COMB_COLS // 2], tl.float32), L2)
+        sel = pin(tl.broadcast_to(src, SHAPE), L3)  # the condition at the full shape (TLXFixup)
+        for p in tl.static_range(WORLD):
+            lo += tl.sum(tl.where(sel == p, lo_all, 0.0), axis=0)
+            hi += tl.sum(tl.where(sel == p, hi_all, 0.0), axis=0)
     # The re-arm's stores land before this task's puts (the poll waited on vmcnt too: no wait in practice).
     asm_void("s_waitcnt vmcnt(0)")
-    lo_all = (got << 16).to(tl.float32, bitcast=True)
-    hi_all = (got & -65536).to(tl.float32, bitcast=True)
-    # The rank order of the regular path's reduction: 0, then 1, ...
-    lo = pin(tl.zeros([TOP_K, COMB_COLS // 2], tl.float32), L2)
-    hi = pin(tl.zeros([TOP_K, COMB_COLS // 2], tl.float32), L2)
-    sel = pin(tl.broadcast_to(src, SHAPE), L3)  # the condition at the full shape (TLXFixup)
-    for p in tl.static_range(WORLD):
-        lo += tl.sum(tl.where(sel == p, lo_all, 0.0), axis=0)
-        hi += tl.sum(tl.where(sel == p, hi_all, 0.0), axis=0)
     lo = lo.to(tl.bfloat16).to(tl.float32) * gain_lo[None, :]
     hi = hi.to(tl.bfloat16).to(tl.float32) * gain_hi[None, :]
     ssq = tl.sum(lo * lo + hi * hi, axis=1)  # [8 routes]

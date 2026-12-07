@@ -4,7 +4,7 @@ The kernel runs the stages in plan order (``layer_plan``: the task split and pla
 peer-region parity, one region layout for sliding and full layers, and the code warm stage first. The launcher
 compiles first (``warmup``) and passes the compiled binary's code range to the code warm stage.
 
-The BF16 experts (layers 0 and 61) are not covered: the launcher raises. A launch can also run the fused next-layer
+With ``BF16_EXPERTS`` (layers 0 and 61) the experts are BF16 and expert-parallel (``moe_ep``). A launch can also run the fused next-layer
 QKV projection (``qnext``: ``proj_out``, ``next_qkvg``), and a launch can read one (``proj_in``); the runner does
 not enable them yet.
 """
@@ -19,7 +19,7 @@ import triton.language as tl
 from .. import code_warm, mailbox, schedule
 from .._scheduling import sched_compile_options
 from ..plan import Plan, Stage
-from . import attention, attn_tail, moe_experts, moe_pool, moe_route, moe_tail, qkvg
+from . import attention, attn_tail, moe_ep, moe_experts, moe_pool, moe_route, moe_tail, qkvg
 from .dims import HIDDEN, WORLD
 
 SLIDING_SPLITS = 16
@@ -50,6 +50,10 @@ BASES = {
     "unpool": 128,
     # one row: out's 16 tasks on comb's CTAs (64 ..), which are idle from comb2 on, not on unpool's (128 ..)
     "out": 64,
+    # BF16 EP experts (layers 0 and 61, moe_ep): xb on xq's CTAs, ug and dn over the whole grid.
+    "xb": 240,
+    "ug": 0,
+    "dn": 0,
 }
 # Up to 8 rows the comb tasks take CTAs 0 .. 63, so the 128 unpool tasks on CTAs 64 .. 191 follow ex2 tasks only
 # (behind a comb task, an unpool poll would also wait for comb's cmb puts). Out's tasks (128 at 8 rows) take CTAs
@@ -60,7 +64,7 @@ CHAINED_BASES = {**BASES, "tail": 64, "router": 160, "pool": 224, "merge": 128, 
 NEXT_BASES = {**CHAINED_BASES, "qnext": 192, "out": 96, "exr": 128}
 # WIDE: past 8 rows the attention tail takes CTAs 64 .. 191 (8 tasks a row),
 # so the router and topk move to CTAs 192 .., the pool's two row groups to 208 .., xq to 160 .. and comb to 192 ...
-WIDE = {"router": 192, "topk": 192, "pool": 208, "xq": 160, "comb": 192}
+WIDE = {"router": 192, "topk": 192, "pool": 208, "xq": 160, "xb": 160, "comb": 192}
 
 
 def _bases(rows: int, next_qkvg: bool, *names: str) -> dict[str, int]:
@@ -151,12 +155,11 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
         raise ValueError(f"a launch serves 1 to {MAX_ROWS} rows of requests of {chain}, got {rows}")
     if next_qkvg and rows == 1:
         raise ValueError("qnext needs more than one row")
-    if bf16_experts:
-        raise NotImplementedError("the TLX layer covers MXFP4 experts")
     splits = attn_splits(full, rows, multi_req)
     # One region layout for both kinds of layer: attention's regions sized for the full layer's splits.
     regions = (qkvg.REGIONS + attention.regions(FULL_SPLITS) + attn_tail.regions() + moe_route.regions() +
-               moe_pool.regions() + moe_experts.regions(rows) + moe_tail.regions())
+               moe_pool.regions() + (moe_ep.regions(rows) if bf16_experts else moe_experts.regions(rows)) +
+               moe_tail.regions())
     nq = next_qkvg
     ag = aog(full, rows, chain, own_qkvg, next_qkvg, multi_req, kv_page)
     qg = _bases(rows, nq, "qkvg", "gate")
@@ -184,8 +187,9 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
               attn_tail.stages(_bases(rows, nq, "oproj", "tail"), rows) +
               moe_route.stages(_route_bases(rows, nq), rows) +
               moe_pool.stages(_bases(rows, nq, "pool"), rows) +
-              moe_experts.stages(_bases(rows, nq, *_expert_stages(rows)), rows, _exr_parts(rows, next_qkvg),
-                                 bf16_experts) +
+              (moe_ep.stages(_bases(rows, nq, "slt", "xb", "ug", "dn"), rows) if bf16_experts else
+               moe_experts.stages(_bases(rows, nq, *_expert_stages(rows)), rows, _exr_parts(rows, next_qkvg),
+                                  bf16_experts)) +
               moe_tail.stages(_bases(rows, nq, "comb", "unpool", "out"), rows, 8 if next_qkvg else 16, next_qkvg) +
               (qkvg.next_stages(_bases(rows, nq, "qnext")) if next_qkvg else ()))
     peers = attn_tail.PEERS + moe_route.PEERS + moe_pool.PEERS + moe_experts.PEERS + moe_tail.PEERS
@@ -201,7 +205,6 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
                                 KV_PAGE: tl.constexpr = attention.PAGE, MULTI: tl.constexpr = False,
                                 AG: tl.constexpr = 1):
     """One decode step of one layer on rank ``RANK``: every stage of ``PLAN`` in plan order."""
-    tl.static_assert(not BF16_EXPERTS, "the TLX layer covers the MXFP4 experts")
     peers = mailbox.load_peers(bases, RANK, layer & 1, WORLD)
     mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, layer), PLAN, peers)
     task, active = schedule.stage_task(PLAN, "code")
@@ -283,47 +286,60 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
     task, active = schedule.stage_task(PLAN, "slt")
     if active:
         moe_experts.slot_table_stage(mb)
-    task, active = schedule.stage_task(PLAN, "xq")
-    if active:
-        moe_experts.xq_stage(mb, task, pre_exp_gain)
+    if BF16_EXPERTS:
+        task, active = schedule.stage_task(PLAN, "xb")
+        if active:
+            moe_ep.xb_stage(mb, task, pre_exp_gain)
+    else:
+        task, active = schedule.stage_task(PLAN, "xq")
+        if active:
+            moe_experts.xq_stage(mb, task, pre_exp_gain)
     # red's re-arm, on CTAs that run none of the stages since topk (its code here keeps the stamps of those stages).
     if schedule.has_stage(PLAN, "rearm"):
         task, active = schedule.stage_task(PLAN, "rearm")
         if active:
             moe_route.rearm_stage(mb, task)
-    task1, active1 = schedule.stage_task(PLAN, "ex1")
-    task2, active2 = schedule.stage_task(PLAN, "ex2")
-    task2 = tl.where(active2, task2, 0)
-    if schedule.rows(PLAN) <= moe_experts.KSPLIT_ROWS:
-        # Up to KSPLIT_ROWS rows a CTA's ex1 and ex2 tasks run in parts: ex1's routes and weights (the first slots'
-        # experts come from route alone, so their weights go out before the slot-table wait), the A operand, ex1's
-        # K-quarter products, the K sums (exr), then ex2's weights ahead of ex2's gather.
-        task1 = tl.where(active1, task1, 0)
-        e1, e2 = moe_experts.ex1k_first_experts(mb, task1, task2)
-        loads1 = moe_experts.ex1k_issue(task1, active1, e1, w13, w13s, s13_we, s13_se, s13_lin, s13_nb)
-        union = moe_experts.union_of(moe_experts.ex1_poll_slt(mb))
-        a1 = moe_experts.ex1k_xq(mb, task1)
-        if active1:
-            moe_experts.ex1k_finish(mb, task1, a1, loads1, e1, union, w13, w13s, s13_we, s13_se, s13_lin, s13_nb)
-        task, active = schedule.stage_task(PLAN, "exr")
+    if BF16_EXPERTS:
+        task, active = schedule.stage_task(PLAN, "ug")
         if active:
-            moe_experts.exr_stage(mb, task, union, False, "exr")
+            moe_ep.ug_stage(mb, task, w13, RANK)
+        task, active = schedule.stage_task(PLAN, "dn")
+        if active:
+            moe_ep.dn_stage(mb, task, w2, RANK)
     else:
-        # A CTA's ex1 and ex2 tasks run in parts: the slot table, the A operand, ex1's items (products over the
-        # whole K, SiLU and the quant into h1), then ex2's weights ahead of ex2's gather. The ex2 lane's first
-        # expert comes from route alone, so its weights go out before the gather.
-        e2 = moe_experts.ex2_first_expert(mb, task2)
-        union = moe_experts.union_of(moe_experts.ex1_poll_slt(mb))
-        first1 = moe_experts.ex1_first(task1, union, w13, w13s, s13_we, s13_se, s13_lin, s13_nb)
-        a1 = moe_experts.ex1_xq(mb)
-        if active1:
-            moe_experts.ex1_stage(mb, task1, a1, union, first1, w13, w13s, s13_we, s13_se, s13_lin, s13_nb)
-    loads2 = moe_experts.ex2_issue(mb, task2, active2, e2, w2, w2s, s2_we, s2_se, s2_lin, s2_nb)
-    if active2:
-        moe_experts.ex2_finish(mb, task2, loads2, e2, union, w2, w2s, s2_we, s2_se, s2_lin, s2_nb, RANK)
+        task1, active1 = schedule.stage_task(PLAN, "ex1")
+        task2, active2 = schedule.stage_task(PLAN, "ex2")
+        task2 = tl.where(active2, task2, 0)
+        if schedule.rows(PLAN) <= moe_experts.KSPLIT_ROWS:
+            # Up to KSPLIT_ROWS rows a CTA's ex1 and ex2 tasks run in parts: ex1's routes and weights (the first slots'
+            # experts come from route alone, so their weights go out before the slot-table wait), the A operand, ex1's
+            # K-quarter products, the K sums (exr), then ex2's weights ahead of ex2's gather.
+            task1 = tl.where(active1, task1, 0)
+            e1, e2 = moe_experts.ex1k_first_experts(mb, task1, task2)
+            loads1 = moe_experts.ex1k_issue(task1, active1, e1, w13, w13s, s13_we, s13_se, s13_lin, s13_nb)
+            union = moe_experts.union_of(moe_experts.ex1_poll_slt(mb))
+            a1 = moe_experts.ex1k_xq(mb, task1)
+            if active1:
+                moe_experts.ex1k_finish(mb, task1, a1, loads1, e1, union, w13, w13s, s13_we, s13_se, s13_lin, s13_nb)
+            task, active = schedule.stage_task(PLAN, "exr")
+            if active:
+                moe_experts.exr_stage(mb, task, union, False, "exr")
+        else:
+            # A CTA's ex1 and ex2 tasks run in parts: the slot table, the A operand, ex1's items (products over the
+            # whole K, SiLU and the quant into h1), then ex2's weights ahead of ex2's gather. The ex2 lane's first
+            # expert comes from route alone, so its weights go out before the gather.
+            e2 = moe_experts.ex2_first_expert(mb, task2)
+            union = moe_experts.union_of(moe_experts.ex1_poll_slt(mb))
+            first1 = moe_experts.ex1_first(task1, union, w13, w13s, s13_we, s13_se, s13_lin, s13_nb)
+            a1 = moe_experts.ex1_xq(mb)
+            if active1:
+                moe_experts.ex1_stage(mb, task1, a1, union, first1, w13, w13s, s13_we, s13_se, s13_lin, s13_nb)
+        loads2 = moe_experts.ex2_issue(mb, task2, active2, e2, w2, w2s, s2_we, s2_se, s2_lin, s2_nb)
+        if active2:
+            moe_experts.ex2_finish(mb, task2, loads2, e2, union, w2, w2s, s2_we, s2_se, s2_lin, s2_nb, RANK)
     task, active = schedule.stage_task(PLAN, "comb1")
     if active:
-        moe_tail.comb_stages(mb, task, pen_gain, RANK)
+        moe_tail.comb_stages(mb, task, pen_gain, RANK, BF16_EXPERTS)
     task, active = schedule.stage_task(PLAN, "unpool")
     if active:
         moe_tail.unpool_stages(mb, task, w_post, post_gain, alpha2, beta2, RANK)

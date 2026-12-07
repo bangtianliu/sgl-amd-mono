@@ -53,10 +53,18 @@ SUMS = tl.constexpr(4)
 OUT_TASKS = tl.constexpr(16)
 POST_EPS = tl.constexpr(1e-8)
 PRE_EPS = tl.constexpr(1e-5)
-AH_AT = tl.constexpr(int(HIDDEN) // 2)  # where ``alpha h'`` starts in ``ffn``
-SUMS_AT = tl.constexpr(3 * int(HIDDEN) // 2)  # where the sums start in ``ffn``
+AH_AT = tl.constexpr(int(HIDDEN) // 2)  # where ``alpha h'`` starts in a row of ``ffz``
+SUMS_AT = tl.constexpr(0)  # where the sums start in ``ffn``
+# As muse_spark/moe_experts.py: ``rr``'s zero-sentinel words a row.
+RR_ROW_WORDS = tl.constexpr(int(WORLD) * int(TOP_K) * int(OWNED_OUT) // 2)
+# ``ffz`` is a fixed region (``Plan.fixed``): zero-sentinel words of every row a launch may serve, [row][p: BF16 pairs,
+# then FP32 alpha h' a column]; each word's one reader (an out task) re-arms it. The sums, which every out task of a
+# row reads, stay tagged pairs in ``ffn``.
+FFZ_ROWS = tl.constexpr(16)  # rows a launch serves at most (layer.MAX_ROWS)
+FFZ_ROW_WORDS = tl.constexpr(int(HIDDEN) // 2 + int(HIDDEN))
+FIXED = ("ffz", )
 
-PEERS = ("ss3", "cmb", "ffn")
+PEERS = ("ss3", "cmb", "ffn", "ffz")
 
 
 def regions() -> tuple[tuple[str, int], ...]:
@@ -64,8 +72,9 @@ def regions() -> tuple[tuple[str, int], ...]:
     return (
         ("ss3", world * int(COMB_TASKS) * k),  # FP32 [rank][task][route]
         ("cmb", int(POOLED) // 2),  # BF16 pairs of the combined row
-        # BF16 pairs of p, FP32 alpha h' [column], then the FP32 sums: [rank][task][sum].
-        ("ffn", int(SUMS_AT) + world * int(UNPOOL_TASKS) * int(SUMS)),
+        # The FP32 sums: [rank][task][sum].
+        ("ffn", world * int(UNPOOL_TASKS) * int(SUMS)),
+        ("ffz", int(FFZ_ROWS) * int(FFZ_ROW_WORDS) // 2),  # zero-sentinel words (see FIXED), 2 a pair
         # BF16 words of the next attention input, and a flag per out task: the input of the fused next-layer QKV
         # projection (qnext, not enabled by the runner yet).
         ("anx", int(HIDDEN) // 4),
@@ -83,8 +92,8 @@ def stages(bases: dict[str, int], rows: int, out_per_row: int, publish: bool) ->
     return (
         Stage("comb1", c, comb, reads=("rr", "route"), writes=("ss3", )),
         Stage("comb2", c, comb, reads=("ss3", ), writes=("cmb", )),
-        Stage("unpool", u, unpool, reads=("cmb", "hp"), writes=("ffn", )),
-        Stage("out", out_per_row * rows, out, reads=("ffn", ), writes=("anx", "anxf") if publish else ()),
+        Stage("unpool", u, unpool, reads=("cmb", "hp"), writes=("ffn", "ffz")),
+        Stage("out", out_per_row * rows, out, reads=("ffn", "ffz"), writes=("anx", "anxf") if publish else ()),
     )
 
 
@@ -110,6 +119,7 @@ def comb_stages(mb, task, pen_gain, RANK: tl.constexpr):
         pen_gain: FP32 ``bf16(w + 1)`` of the post-expert norm, owned columns.
     """
     row, task, _ = schedule.row_task(mb.plan, task, COMB_TASKS)
+    launch_mb = mb
     mb = mb.row(row)
     nw: tl.constexpr = tlx.num_warps()
     L3: tl.constexpr = _comb_layout(nw)
@@ -278,7 +288,9 @@ def unpool_stages(mb, task, w, post_gain, alpha, beta, RANK: tl.constexpr):
     R: tl.constexpr = schedule.rows(mb.plan) // H
     nw: tl.constexpr = tlx.num_warps()
     # The task's row group: the mailbox view of its first row.
-    mb = mb.row((task // UNPOOL_TASKS) * R)
+    launch_mb = mb
+    row0 = (task // UNPOOL_TASKS) * R
+    mb = mb.row(row0)
     task = task % UNPOOL_TASKS
     tiles = bf16.load_weight_tiles(
         w,
@@ -361,16 +373,15 @@ def unpool_stages(mb, task, w, post_gain, alpha, beta, RANK: tl.constexpr):
         ),
     )
     col = RANK * OWNED + task * UNPOOL_COLS + 2 * j3
-    idx = mb.row_offset(r3) + tl.where(
-        k == 0,
-        col // 2,
-        tl.where(k < 3, AH_AT + col + k - 1, SUMS_AT + (RANK * UNPOOL_TASKS + task) * SUMS + j3),
-    )
+    # p and alpha h' as zero-sentinel words (``ffz``, one reader each), the sums as tagged pairs (``ffn``).
+    zidx = pin((row0 + tl.minimum(r3, R - 1)) * FFZ_ROW_WORDS + tl.where(k == 0, col // 2, AH_AT + col + k - 1), L3)
+    sidx = pin(mb.row_offset(r3) + SUMS_AT + (RANK * UNPOOL_TASKS + task) * SUMS + j3, L3)
     word = pin(vals.to(tl.int32, bitcast=True), L3)
-    put = pin(((k < 3) | ((k == 3) & (j3 < SUMS))) & (r3 < R), L3)
-    idx = pin(idx, L3)
+    zput = pin((k < 3) & (r3 < R), L3)
+    sput = pin((k == 3) & (j3 < SUMS) & (r3 < R), L3)
     for p in tl.static_range(WORLD):
-        mb.put_peer_pinned("ffn", p, idx, word, L3, mask=put)
+        launch_mb.zs_put_peer_pinned("ffz", p, zidx, word, L3, mask=zput)
+        mb.put_peer_pinned("ffn", p, sidx, word, L3, mask=sput)
 
 
 @triton.jit
@@ -404,6 +415,7 @@ def out_stage(
         PUBLISH: Also publish the words in ``anx`` and raise ``anxf`` (the fused next-layer QKV projection).
     """
     row, task, _ = schedule.row_task(mb.plan, task, PER_ROW)
+    launch_mb = mb
     mb = mb.row(row)
     a_out = a_out + row * HIDDEN
     LANES: tl.constexpr = blocked([1], [64], [tlx.num_warps()], [0])
@@ -418,7 +430,16 @@ def out_stage(
     in_hi = tl.load(in_gain + c + 1)
     # Each unpool task puts its columns and its sums in one store, so the columns' poll after the sums' barely waits.
     inv, inv2 = _ffn_norms(mb)
-    pw, ah_lo, ah_hi = mb.poll_group(("ffn", "ffn", "ffn"), (i, AH_AT + c, AH_AT + c + 1), LANES)
+    # This task's p and alpha h' words (``ffz``), in one round trip: [word, kind] with the 4 kinds (p, lo, hi, p
+    # again) in each thread's registers.
+    QL: tl.constexpr = blocked([1, 4], [64, 1], [tlx.num_warps(), 1], [1, 0])
+    qi = pin(task * WORDS + tl.arange(0, WORDS), sliced(1, QL))[:, None]
+    qk = pin(tl.arange(0, 4), sliced(0, QL))[None, :]
+    q_at = pin(row * FFZ_ROW_WORDS + tl.where(qk == 1, AH_AT + 2 * qi, tl.where(qk == 2, AH_AT + 2 * qi + 1, qi)), QL)
+    got = launch_mb.zs_poll_pinned("ffz", q_at, QL)
+    pw = convert(tl.sum(tl.where(qk == 0, got, 0), axis=1), LANES)
+    ah_lo = convert(tl.sum(tl.where(qk == 1, got, 0), axis=1), LANES)
+    ah_hi = convert(tl.sum(tl.where(qk == 2, got, 0), axis=1), LANES)
     # y as unpool computed it: the BF16 projection times the gain.
     y_lo = (pw << 16).to(tl.float32, bitcast=True) * post_lo
     y_hi = (pw & -65536).to(tl.float32, bitcast=True) * post_hi
@@ -444,3 +465,6 @@ def out_stage(
         # whole row the same way), written through: the draft reads the tap past the caches.
         t_at = tap + row.to(tl.int64) * tap_row + tap_col
         tl.store(t_at.to(tl.pointer_type(tl.int32), bitcast=True) + i, _bf16_word(h_lo, h_hi), cache_modifier=".wt")
+    # Every thread's ffz words were read: re-arm them.
+    barrier()
+    launch_mb.zs_rearm_pinned("ffz", q_at, QL)

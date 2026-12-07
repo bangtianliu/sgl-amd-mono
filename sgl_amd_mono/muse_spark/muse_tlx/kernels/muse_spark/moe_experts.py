@@ -73,6 +73,7 @@ EX2_AHEAD = tl.constexpr(2)
 A_PAD = tl.constexpr(16)
 WORLD = tl.constexpr(8)
 PEERS = ("rr", )
+FIXED = ()
 
 
 # ---------------------------------------------------------------------------------------------------- host side

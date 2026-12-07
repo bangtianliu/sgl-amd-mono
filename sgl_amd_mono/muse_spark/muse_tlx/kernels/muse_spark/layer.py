@@ -153,7 +153,7 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
               (qkvg.next_stages(_bases(rows, nq, "qnext")) if next_qkvg else ()))
     peers = attn_tail.PEERS + moe_route.PEERS + moe_pool.PEERS + moe_experts.PEERS + moe_tail.PEERS
     return Plan(grid=256, stages=stages, regions=regions, rows=rows, chain=chain, world=int(WORLD), peers=peers,
-                fixed=attn_tail.FIXED)
+                fixed=attn_tail.FIXED + moe_experts.FIXED + moe_tail.FIXED)
 
 
 @triton.jit(do_not_specialize=["layer", "code_offset", "code_quads"])

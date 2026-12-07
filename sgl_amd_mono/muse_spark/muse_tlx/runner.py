@@ -612,6 +612,7 @@ class MuseTlxRunner:
             experts = (w13, w13s, stand_in(torch.bfloat16, (BF16_EP_INTER, 1)), w2s)
         else:
             experts = tuple(stand_in(torch.uint8, stride) for _, stride in prepared_layout(self.npes).values())  # fmt: skip
+        if not bound:
             k_cache, v_cache = stand_in(self.kv[0]), stand_in(self.kv[0])
         # several requests read the runner's tables (``_step_tables``): at the bind, their
         # row stride (Triton keys it as TABLE_STRIDE, both multiples of 16)

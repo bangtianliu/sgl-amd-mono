@@ -175,7 +175,9 @@ def ep_probe(runner, i, full, rows, q_len, step):
     words = s.view(torch.int32)
     at = 2 * (r * plan.row_pairs + plan.offset("mid")) + torch.arange(TOP_K * INTER // 2, device=s.device)[None, :]
     mid = words[at].contiguous().view(BF).reshape(rows, TOP_K, INTER)
-    at = r * plan.row_pairs + plan.offset("rr") + torch.arange(TP * TOP_K * R.OWNED // 2 // 2, device=s.device)[None, :]  # fmt: skip
+    # rr is a peer region: the launch writes its copy by layer parity (``mailbox.Peers``)
+    rr = plan.offset("rr") + (i & 1) * plan.peer_copy("rr")
+    at = r * plan.row_pairs + rr + torch.arange(TP * TOP_K * R.OWNED // 2 // 2, device=s.device)[None, :]  # fmt: skip
     rr = (s[at] & 0xFFFFFFFF).to(torch.int32).contiguous().view(BF).reshape(rows, TP, TOP_K, R.OWNED // 2)  # fmt: skip
     return dict(mid=mid, rr=rr)
 

@@ -15,6 +15,12 @@ Memory rules on gfx950 (coarse-grained VRAM):
 Across ranks (attn_tail): ``Peers``, ``load_peers``, ``put_peer``, ``store_words_peer``,
 ``raise_flag_peers`` and the system-scope (``sc0 sc1``) polls of peer regions.
 
+Zero-sentinel words (``zs_put_peer_pinned``, ``zs_poll_pinned``, ``zs_rearm_pinned``): a 4-byte word is its own
+ready flag, half a tagged pair's bytes. The producer stores the value complemented (:func:`zs_enc`: never 0), so a
+word that reads 0 has not arrived. Every word has one reader, which re-arms it (stores 0) in the launch that wrote it.
+A zero-sentinel region is a ``Plan.fixed`` region (its words never move with the plan's rows) and a peer region (two
+copies by launch parity), so the next store to a word comes two launches later: no fence.
+
 ``tl.inline_asm_elementwise`` needs one shape for all of its operands, so :func:`poll_many` polls each run of up to
 four consecutive tensors of one shape in one asm (one round trip), and tensors of different shapes in separate round
 trips.
@@ -429,6 +435,106 @@ def _pre_poll(ptrs, tag, SCOPE: tl.constexpr):
     barrier()
 
 
+# --- Zero-sentinel words ----------------------------------------------------------------------------------------------
+# A word that would be all ones becomes another NaN pair first (``SENT_NAN``, FlyDSL's ``sent_word``): ``~w`` is then
+# never 0. True zeros (0x00000000, -0 halves) encode as non-zero words, so they never read as "not arrived".
+SENT_NAN = tl.constexpr(-4128832)  # 0xFFC0FFC0: a NaN in each BF16 half
+
+
+@triton.jit
+def zs_enc(w):
+    """The zero-sentinel word of 32-bit ``w``: ``~w``, and ``~SENT_NAN`` for ``w`` all ones (never 0)."""
+    w = w.to(tl.int32, bitcast=True)
+    return (w ^ -1) + (w == -1).to(tl.int32) * (SENT_NAN ^ -1)
+
+
+@triton.constexpr_function
+def _zs_store_asm(P):
+    """Store ``P`` words per thread under the thread's predicate, system scope. Operands (pack = P): outputs $0..
+    (=&s i64; $0 holds the saved EXEC); inputs ptrs $P.., words $2P.., predicate $3P.. ($3P is used)."""
+    P = int(P)
+    lines = [f"v_cmp_ne_u32 vcc, 0, ${3 * P}", "s_and_saveexec_b64 $0, vcc", "s_cbranch_execz 1f"]
+    lines += [f"global_store_dword ${P + k}, ${2 * P + k}, off sc0 sc1" for k in range(P)]
+    lines += ["1:", "s_or_b64 exec, exec, $0"]
+    return "\n".join(lines)
+
+
+@triton.jit
+def _zs_store_pinned(ptrs, words, mask, LAYOUT: tl.constexpr):
+    """Store the int32 ``words`` at ``ptrs`` (int32 pointers) in layout ``LAYOUT``, the first copy of each value only
+    (as :func:`_put_pinned`), at system scope."""
+    LIN: tl.constexpr = as_linear(LAYOUT, ptrs.shape)
+    P: tl.constexpr = _elems_per_thread(LIN)
+    LANE_DUP: tl.constexpr = _broadcast_mask(LIN.lane_bases)
+    WARP_DUP: tl.constexpr = _broadcast_mask(LIN.warp_bases)
+    tid = tlx.thread_id(0)
+    owner = (((tid % 64) & LANE_DUP) | ((tid // 64) & WARP_DUP)) == 0
+    if mask is None:
+        pred = owner.to(tl.int32)
+    else:
+        pred = pin((owner & mask).to(tl.int32), LAYOUT)
+    asm_in_layout(_zs_store_asm(P), _put_constraints(P), [pin(ptrs, LAYOUT), pin(words, LAYOUT), pred],
+                  dtype=tl.int64, is_pure=False, pack=P)
+
+
+@triton.constexpr_function
+def _zs_poll_asm(P):
+    """Spin until none of a thread's ``P`` words is 0, in one round trip, re-loading only the zero words. Operands
+    (pack = P): outputs the words $0.. (=&v i32), then acc and the saved EXEC (=&s i64: two outputs when P == 1,
+    else two of one output's P registers), then retries (=&s i32); inputs the pointers. Traps after
+    ``MAX_RETRIES`` retries."""
+    P = int(P)
+    words = [f"${k}" for k in range(P)]
+    acc, save = f"${P}", f"${P + 1}"
+    retries = f"${P + 2}" if P == 1 else f"${2 * P}"
+    first = P + 3 if P == 1 else 3 * P
+    ptrs = [f"${first + k}" for k in range(P)]
+    lines = [f"s_mov_b32 {retries}, 0"]
+    lines += [f"global_load_dword {w}, {a}, off sc0 sc1" for w, a in zip(words, ptrs)]
+    lines += ["1:", "s_waitcnt vmcnt(0)", f"s_mov_b64 {acc}, 0"]
+    for w in words:
+        lines += [f"v_cmp_eq_u32 vcc, 0, {w}", f"s_or_b64 {acc}, {acc}, vcc"]
+    lines += [f"s_cmp_eq_u64 {acc}, 0", "s_cbranch_scc1 2f"]
+    lines += [
+        f"s_add_u32 {retries}, {retries}, 1",
+        f"s_cmp_gt_u32 {retries}, {MAX_RETRIES}",
+        "s_cbranch_scc1 3f",
+        "s_sleep 1",
+        f"s_mov_b64 {save}, exec",
+    ]
+    for w, a in zip(words, ptrs):
+        lines += [
+            f"v_cmp_eq_u32 vcc, 0, {w}",
+            f"s_and_b64 exec, {save}, vcc",
+            f"global_load_dword {w}, {a}, off sc0 sc1",
+            f"s_mov_b64 exec, {save}",
+        ]
+    lines += ["s_branch 1b", "3:", "s_trap 2", "2:"]
+    return "\n".join(lines)
+
+
+@triton.constexpr_function
+def _zs_poll_constraints(P):
+    P = int(P)
+    if P == 1:
+        return "=&v,=&s,=&s,=&s,v,~{vcc},~{scc}"
+    return ",".join(["=&v"] * P + ["=&s"] * P + ["=&s"] * P + ["v"] * P) + ",~{vcc},~{scc}"
+
+
+@triton.constexpr_function
+def _zs_poll_dtypes(P):
+    return (tl.int32, tl.int64, tl.int64, tl.int32) if int(P) == 1 else (tl.int32, tl.int64, tl.int32)
+
+
+@triton.jit
+def _zs_poll_pinned(ptrs, LAYOUT: tl.constexpr):
+    """The words at ``ptrs`` (int32 pointers, in ``LAYOUT``) once none is 0, decoded (``~word``)."""
+    P: tl.constexpr = elems(LAYOUT, ptrs.shape)
+    out = asm_multi(_zs_poll_asm(P), _zs_poll_constraints(P), [pin(ptrs, LAYOUT)], dtype=_zs_poll_dtypes(P),
+                    is_pure=False, pack=P)
+    return pin(out[0], LAYOUT) ^ -1
+
+
 @triton.constexpr_function
 def _peer_layout(world, num_warps):
     return blocked([world], [64], [num_warps], [0])
@@ -622,6 +728,31 @@ class Mailbox:
         i = lanes()
         ptrs = self.peers.translate_lanes(self.scratch + self._base(region) + index + i * 0, i)
         _put(ptrs, tl.full(i.shape, 1, tl.int32), self.tag, i < W, "sys")
+
+    @triton.jit
+    def zs_put_peer_pinned(self, region: tl.constexpr, peer, index, words, LAYOUT: tl.constexpr, mask=None):
+        """Store the 32-bit ``words`` (in ``LAYOUT``) as zero-sentinel words (:func:`zs_enc`) at word ``index`` of
+        rank ``peer``'s copy of zero-sentinel region ``region``, system scope. ``self`` is the launch's mailbox (not
+        a :meth:`row` view): ``index`` includes the row."""
+        tl.static_assert(schedule.is_peer(self.plan, region), "zs_put_peer_pinned needs a peer region")
+        tl.static_assert(schedule.is_fixed(self.plan, region), "zero-sentinel words need a fixed region")
+        ptrs = self.peers.translate(self._words(region) + index, peer)
+        _zs_store_pinned(ptrs, zs_enc(words), mask, LAYOUT)
+
+    @triton.jit
+    def zs_poll_pinned(self, region: tl.constexpr, index, LAYOUT: tl.constexpr):
+        """Spin until the zero-sentinel words at word ``index`` of ``region`` (in ``LAYOUT``; a replicated layout
+        polls a copy a thread) have all arrived, system scope; return them decoded. Re-arm them after every thread
+        that polls them has met at a barrier (:meth:`zs_rearm_pinned`)."""
+        tl.static_assert(schedule.is_fixed(self.plan, region), "zero-sentinel words need a fixed region")
+        return _zs_poll_pinned(self._words(region) + index, LAYOUT)
+
+    @triton.jit
+    def zs_rearm_pinned(self, region: tl.constexpr, index, LAYOUT: tl.constexpr):
+        """Re-arm (store 0 to) the zero-sentinel words at word ``index`` of ``region``, the first copy of each in
+        ``LAYOUT``. No fence: the next store to them comes two launches later (``region`` is a peer region)."""
+        tl.static_assert(schedule.is_fixed(self.plan, region), "zero-sentinel words need a fixed region")
+        _zs_store_pinned(self._words(region) + index, tl.zeros(index.shape, tl.int32), None, LAYOUT)
 
     @triton.jit
     def load_words(self, region: tl.constexpr, index, LAYOUT: tl.constexpr = None):

@@ -3,10 +3,11 @@
 * router, 16 tasks of 16 experts (for each pair of rows past one row): each rank computes the logits' partial
   sums over its 1024 owned hidden columns, split into the ``alpha h`` term (``lg2``, ready before attention ends)
   and the ``beta b`` term (``lg``), and puts them into every rank. It sums ``b`` from the ranks' o_proj partials
-  (``red``) itself, so it does not wait for tail1.
+  (``red``, zero-sentinel words) itself, so it does not wait for tail1.
 * topk, one task per row: the logits from every rank's partial sums and the norm scales from ``ss1``, the
   sigmoid scores plus the bias, and the 8 best choices by an asm loop over the wave; it publishes the 8 expert ids
-  and their normalized weights in ``route``.
+  and their normalized weights in ``route``. Its waits on ``lg`` and ``ss1`` follow every read of its row's
+  ``red`` words on this rank (the router's and tail1's), so topk re-arms them.
 
 Notes:
   * topk polls ``lg`` and ``ss1`` in two asm calls: their index tensors have different shapes, and one
@@ -22,7 +23,7 @@ import triton.language as tl
 import triton.language.extra.tlx as tlx
 
 from .. import schedule
-from .._tlx import asm_multi, fma_in_layout
+from .._tlx import asm_multi, barrier, fma_in_layout
 from ..glayouts import blocked, pin, sliced
 from ..plan import Stage, placement
 
@@ -41,6 +42,7 @@ ROUTER_ROWS = tl.constexpr(16)
 ROW_PAIR = tl.constexpr(2)
 ROUTER_SCALE = tl.constexpr(0.17677669529663687)
 LOWEST_CHOICE = tl.constexpr(-3.4028234663852886e38)  # -FLT_MAX
+RED_ROW_WORDS = tl.constexpr(8 * 1024 // 2)  # attn_tail.RED_ROW_WORDS: a row's zero-sentinel words of red
 
 PEERS = ("lg", "lg2")
 
@@ -144,7 +146,7 @@ def _router_row(mb, task, w, pre_gain, h, alpha, beta, RANK: tl.constexpr):
     # b of each column in the columns' own layout: every column polls its pair of red from the 8 ranks and takes
     # its half (the router sums b itself, without a hop through tail1).
     src = pin(tl.arange(0, WORLD), sliced(1, wl))[:, None]
-    got = mb.poll_pinned("red", pin(src * (OWNED // 2) + k[None, :] // 2, wl), wl)
+    got = mb.zs_poll_pinned("red", pin(src * (OWNED // 2) + k[None, :] // 2, wl), wl)
     lo, hi = _owned_b(got, src, wl, 0)
     v = tl.where(k % 2 == 0, lo, hi) * bg
     word = cvt(tl.sum(weights * v[None, :], axis=1).to(tl.int32, bitcast=True), PL)
@@ -185,7 +187,8 @@ def _router_rows(mb, task, w, pre_gain, h, alpha, beta, RANK: tl.constexpr):
     br = pin(tl.arange(0, RP), sliced(1, sliced(2, bl)))[:, None, None]
     bs = pin(tl.arange(0, WORLD), sliced(0, sliced(2, bl)))[None, :, None]
     bj = pin(tl.arange(0, OWNED // 2), sliced(0, sliced(1, bl)))[None, None, :]
-    got = mb.poll_pinned("red", pin(mb.row_offset(first + br) + bs * (OWNED // 2) + bj, bl), bl)
+    # Padding rows past R read the last row (it is never written past R).
+    got = mb.zs_poll_pinned("red", pin(tl.minimum(first + br, R - 1) * RED_ROW_WORDS + bs * (OWNED // 2) + bj, bl), bl)
     lo, hi = _owned_b(got, bs, bl, 1)
     b_smem = tlx.local_view(tlx.local_alloc((RP * OWNED, ), tl.float32, 1), 0)
     tlx.local_store(b_smem, tl.reshape(tl.join(lo, hi), [RP * OWNED]))
@@ -306,6 +309,7 @@ def _reg0(x):
 
 @triton.jit
 def topk_stage(mb, task, bias):
+    launch_mb = mb  # red's words are addressed from the launch's mailbox (a fixed region)
     mb = mb.row(task)
     nw: tl.constexpr = tlx.num_warps()
     ll: tl.constexpr = blocked([WORLD, 1], [1, 64], [1, nw], [0, 1])
@@ -361,3 +365,8 @@ def topk_stage(mb, task, bias):
     first = slot < TOP_K
     mb.put("route", slot, _reg0(ids), mask=first)
     mb.put("route", TOP_K + slot, _reg0(weight.to(tl.int32, bitcast=True)), mask=first)
+    # Re-arm row task's red words: every wave has passed its lg / ss1 polls (the barrier), and those follow this
+    # rank's router and tail1 reads of them. No fence: the next store to them comes two launches later.
+    barrier()
+    rl: tl.constexpr = blocked([RED_ROW_WORDS // (64 * nw)], [64], [nw], [0])
+    launch_mb.zs_rearm_pinned("red", task * RED_ROW_WORDS + pin(tl.arange(0, RED_ROW_WORDS), rl), rl)

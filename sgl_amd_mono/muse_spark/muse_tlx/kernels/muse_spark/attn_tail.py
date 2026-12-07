@@ -5,7 +5,9 @@ reduces only those columns of the output projection (a reduce-scatter).
 
 * oproj, 128 tasks of 64 output columns: the rank's ``o_proj`` partial (BF16 ``[8192, 1024]``, 128 KiB a task) of
   the gated head-norm output ``z``, rounded to BF16 like the regular path's partial. A task puts its columns of every
-  row into the owner rank's ``red`` slot of this rank.
+  row into the owner rank's ``red`` slot of this rank, as zero-sentinel words (``Mailbox.zs_put_peer_pinned``: 4
+  bytes a pair of columns, not a tagged 8-byte pair). tail1 and the router read them; topk, which waits on both
+  (``ss1``, ``lg``), re-arms its row's words (``moe_route.topk_stage``).
 * tail1, tail2, 8 tasks of 128 owned columns per row on the same CTAs (each task keeps its values in registers from
   one stage to the next):
 
@@ -43,12 +45,17 @@ POST_EPS = tl.constexpr(1e-8)
 PRE_EPS = tl.constexpr(1e-5)
 
 PEERS = ("red", "ss1", "xin", "xflag")
+# ``red`` is a fixed region (``Plan.fixed``): zero-sentinel words of every row a launch may serve, [row][source
+# rank][owned column pair], whatever the plan's rows.
+FIXED = ("red", )
+RED_ROWS = tl.constexpr(16)  # rows a launch serves at most (layer.MAX_ROWS)
+RED_ROW_WORDS = tl.constexpr(WORLD * OWNED // 2)
 
 
 def regions() -> tuple[tuple[str, int], ...]:
     world, owned, tasks = int(WORLD), int(OWNED), int(TAIL_TASKS)
     return (
-        ("red", world * owned // 2),  # BF16 pairs [source rank][owned column]
+        ("red", int(RED_ROWS) * world * owned // 4),  # zero-sentinel words of BF16 pairs, 2 a pair (see FIXED)
         ("ss1", world * tasks * int(SUMS)),  # FP32 partial sums [rank][task][sum]
         ("hp", owned),  # FP32 owned slice of the residual after attention (h')
         # Words of BF16 pairs of the whole MoE input, rank-major (2 words a pair of the region), and a flag per tail
@@ -126,7 +133,7 @@ def oproj_stage(mb, task, w, RANK: tl.constexpr):
     owner = task // cols_per_rank
     at = RANK * (OWNED // 2) + (task % cols_per_rank) * (OPROJ_COLS // 2) + p
     # One put serves every row; the padding rows past R are masked.
-    mb.put_peer_pinned("red", owner, mb.row_offset(r) + at, word, WL, mask=(r < R) & (p >= 0))
+    mb.zs_put_peer_pinned("red", owner, r * RED_ROW_WORDS + at, word, WL, mask=(r < R) & (p >= 0))
 
 
 @triton.constexpr_function
@@ -171,6 +178,7 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, RANK: tl.constexpr):
         pre_gain: FP32 ``bf16(w + 1)`` of the pre-FFN norm, owned columns.
     """
     row, task, _ = schedule.row_task(mb.plan, task, TAIL_TASKS)
+    launch_mb = mb  # red's words are addressed from the launch's mailbox (a fixed region)
     mb = mb.row(row)
     h = h + row * OWNED
     nw: tl.constexpr = tlx.num_warps()
@@ -186,7 +194,8 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, RANK: tl.constexpr):
     ah_hi = tl.load(alpha + c + 1) * tl.load(h + c + 1)
     gain_lo = tl.load(pre_gain + c)
     gain_hi = tl.load(pre_gain + c + 1)
-    got = mb.poll_pinned("red", pin(src[:, None] * (OWNED // 2) + task * (TAIL_COLS // 2) + j[None, :], rl), rl)
+    red_at = pin(row * RED_ROW_WORDS + src[:, None] * (OWNED // 2) + task * (TAIL_COLS // 2) + j[None, :], rl)
+    got = launch_mb.zs_poll_pinned("red", red_at, rl)
     lo_all = (got << 16).to(tl.float32, bitcast=True)
     hi_all = (got & -65536).to(tl.float32, bitcast=True)
     # The rank order of the regular path's reduction: 0, then 1, ...

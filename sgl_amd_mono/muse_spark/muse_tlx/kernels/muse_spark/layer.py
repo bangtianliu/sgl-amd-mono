@@ -210,8 +210,11 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
     (router_w, router_bias, w_pool, w13, w13s, s13_we, s13_se, s13_lin, s13_nb, w2, w2s, s2_we, s2_se, s2_lin, s2_nb,
      pre_exp_gain, pen_gain, w_post, post_gain, alpha2, beta2, in_gain, h_next, a_out) = moe_ops
 
-    if AG > 1:
-        # AOG: the attn task's first KV steps go out at entry, ahead of the CTA's gate task and the q poll.
+    # AOG: the attn task's first KV steps go out at entry, ahead of the CTA's gate task and the q poll, where the ring
+    # fits beside the qkvg and gate stages' LDS (up to 8 rows: their x rows take 64 KB); past 8 rows (128 KB) they go
+    # out after the gate task.
+    AOG_EARLY: tl.constexpr = AG > 1 and schedule.rows(PLAN) <= 8
+    if AOG_EARLY:
         k_ring, v_ring = attention.aog_ring(k_cache)
         task, active = schedule.stage_task(PLAN, "attn")
         if active:
@@ -236,6 +239,12 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
             qkvg.gate_stage(mb, GT1 + GT2 + task, w_qkvg, a_in, HIDDEN)
     G: tl.constexpr = schedule.grid(PLAN)
     if AG > 1:
+        if not AOG_EARLY:
+            k_ring, v_ring = attention.aog_ring(k_cache)
+            task, active = schedule.stage_task(PLAN, "attn")
+            if active:
+                attention.aog_prologue(mb, task, seq_len, page_table, table_stride, k_cache, v_cache, k_ring, v_ring,
+                                       SPLITS, KV_PAGE)
         task, active = schedule.stage_task(PLAN, "attn")
         if active:
             attention.aog_stage(mb, task, seq_len, page_table, table_stride, k_cache, v_cache, k_ring, v_ring, SPLITS,

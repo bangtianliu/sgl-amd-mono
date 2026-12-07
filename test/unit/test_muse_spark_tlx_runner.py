@@ -123,10 +123,9 @@ def test_a_page_table_is_int32_unit_stride_rows_of_the_layers_pool():
 # ------------------------------------------------------------------ residual ownership
 def test_whole_rows_at_sglangs_layers_draft_taps_and_check_mode():
     layers = frozenset(range(1, 61))
-    assert not R.whole_rows(1, layers, tapped=False, checked=False)
-    assert R.whole_rows(60, layers, tapped=False, checked=False)  # layer 61 is SGLang's
-    assert R.whole_rows(30, layers, tapped=True, checked=False)
-    assert R.whole_rows(30, layers, tapped=False, checked=True)
+    assert not R.whole_rows(1, layers, checked=False)
+    assert R.whole_rows(60, layers, checked=False)  # layer 61 is SGLang's
+    assert R.whole_rows(30, layers, checked=True)
     assert R.owned(3) == slice(3072, 4096)
 
 
@@ -207,14 +206,18 @@ def _fake_kernel(calls):
     """The launch's effect on its outputs: whole rows (every column) or the rank's owned
     columns of the residual, and the next attention input, marked with the layer."""
 
-    def launch(i, *, rows, chain, whole, **ops):
-        calls.append(dict(ops, i=i, rows=rows, whole=whole, h_val=ops["h"].clone()))
+    def launch(i, *, rows, chain, whole, tap=None, tap_slot=None, **ops):
+        calls.append(dict(ops, i=i, rows=rows, whole=whole, tap=tap, tap_slot=tap_slot, h_val=ops["h"].clone()))  # fmt: skip
         assert ops["h"].data_ptr() != ops["h_out"].data_ptr()
         assert ops["a"].data_ptr() != ops["a_out"].data_ptr()
         assert ops["h"].shape == (rows, R.OWNED) and ops["h"].is_contiguous()
         assert ops["h_out"].shape == (rows, R.HIDDEN if whole else R.OWNED)
         ops["h_out"].fill_(float(i))
         ops["a_out"].fill_(float(i))
+        if tap is not None:
+            # the kernel's tap: bf16(h'') of every column into the aux slot
+            assert not whole and tap.shape == (rows, tap.shape[1], R.HIDDEN)
+            tap[:, tap_slot].fill_(float(i))
 
     return launch
 
@@ -238,16 +241,19 @@ def test_the_residual_stays_owned_between_kernel_layers(rows):
                 # the next layer is a kernel layer: the caller's stream comes back unread
                 assert stream is stream_in and r._owned is not None
             if i == 2:
-                # a DFlash2 tap: whole rows, copied to the aux slot
+                # a DFlash2 tap: owned columns kept, the launch stores the aux slot itself
+                assert stream is stream_in and r._owned is not None
                 assert torch.equal(aux[:, R.HIDDEN :], torch.full_like(aux[:, R.HIDDEN :], 2.0))  # fmt: skip
+                assert aux[:, : R.HIDDEN].eq(0).all()
         r.end_step()
     assert [c["i"] for c in calls] == [1, 2, 3, 4] and r._owned is None
-    assert [c["whole"] for c in calls] == [False, True, False, True]
+    assert [c["whole"] for c in calls] == [False, False, False, True]
+    assert [c["tap_slot"] for c in calls] == [None, 1, None, None]
     # layer 1 reads its columns of SGLang's layer 0 output (rank 1: 1024 .. 2048)
     assert calls[0]["h_val"].eq(0.0).all()
-    # layer 2 reads layer 1's owned columns in place; layer 3 reads them off the whole rows
+    # every kernel layer reads the previous one's owned columns in place (the tap included)
     assert calls[1]["h"].data_ptr() == calls[0]["h_out"].data_ptr()
-    assert calls[2]["h_val"].eq(2.0).all()
+    assert calls[2]["h"].data_ptr() == calls[1]["h_out"].data_ptr()
     assert calls[3]["h"].data_ptr() == calls[2]["h_out"].data_ptr()
     # layer 5 (SGLang's) got layer 4's whole rows and attention input
     assert modules[5].calls == 1 and modules[0].calls == 1
@@ -374,16 +380,20 @@ def test_the_fault_armed_rank_skips_exactly_its_launch_after_after_launches(
     assert called == [n for n in range(6) if n not in skipped]
 
 
+# (whole rows, tap): whole rows untapped (a tap there is copied), owned columns with or without the kernel's tap
+_WT = ((True, False), (False, False), (False, True))
+
+
 def test_the_build_compiles_both_kinds_whole_and_owned_for_each_width():
     r, _, _ = _kernel_runner(layers=6)
     # decode: 1 to 16 one-token requests (chain 1); DFlash2 verify: one or two requests of 8 rows
     for rows in (1, 2, 4, 8, 16):
-        assert r.variants(rows, 1) == {(f, rows, 1, w) for f in (False, True) for w in (False, True)}  # fmt: skip
+        assert r.variants(rows, 1) == {(f, rows, 1, w, t) for f in (False, True) for w, t in _WT}  # fmt: skip
     for rows in (8, 16):
-        assert r.variants(rows, 8) == {(f, rows, 8, w) for f in (False, True) for w in (False, True)}  # fmt: skip
+        assert r.variants(rows, 8) == {(f, rows, 8, w, t) for f in (False, True) for w, t in _WT}  # fmt: skip
     assert r.variants(32, 1) == set() and r.variants(1, 8) == set() and r.variants(24, 8) == set()  # fmt: skip
     with mock.patch.object(R, "CHECK", True):
-        assert r.variants(1, 1) == {(False, 1, 1, True), (True, 1, 1, True)}
+        assert r.variants(1, 1) == {(False, 1, 1, True, False), (True, 1, 1, True, False)}
 
 
 def test_a_compile_uses_the_served_strides():
@@ -398,7 +408,7 @@ def test_a_compile_uses_the_served_strides():
     r.layers = {i: dataclasses_replace(w, full=i % 2 == 1) for i in r.kernel_layers}
     got = []
     with mock.patch.object(r, "_call", side_effect=lambda i, **kw: got.append(kw)):
-        r._compile((False, 1, 1, False))
+        r._compile((False, 1, 1, False, False))
     attn_ops, moe_ops = got[0]["ops"]
     assert got[0]["compile_only"] and attn_ops[5] == R.TABLE_STRIDE
     assert attn_ops[6].dtype == torch.float8_e4m3fn
@@ -445,6 +455,12 @@ class _FakeKernels:
 
     def launch_layer(self, *args, multi_req, kv_page, window):
         named = dict(zip(_LAUNCH_ARGS, args), multi_req=multi_req, kv_page=kv_page, window=window)  # fmt: skip
+        tap = named["tap"]
+        if tap is not None:
+            # launch_layer passes Triton tap_col = tap_slot x tap.shape[2] and tap_row = tap.stride(0): ints it
+            # specializes on by divisibility by 16 (and on 1), not by value
+            col, row = named["tap_slot"] * tap.shape[2], tap.stride(0)
+            named["tap_slot"] = ("tap", col % 16 == 0 and col != 1, row % 16 == 0 and row != 1)
         key = tuple(_spec(v) for n, v in named.items() if n not in _DNS)
         self.keys.setdefault(key, named)
         self.calls.append((key, named))

@@ -278,11 +278,12 @@ def page_table(meta, is_swa: bool, requests: int) -> torch.Tensor:
     return table[:requests]
 
 
-def whole_rows(i: int, kernel_layers, tapped: bool, checked: bool) -> bool:
+def whole_rows(i: int, kernel_layers, checked: bool) -> bool:
     """Whether layer ``i``'s launch writes whole residual rows (into the caller's
-    ``stream``): its next layer is SGLang's, a DFlash2 draft reads its output, or check
-    mode compares it. Else it keeps the rank's 1024 owned columns for the next launch."""
-    return i + 1 not in kernel_layers or tapped or checked
+    ``stream``): its next layer is SGLang's, or check mode compares it. Else it keeps the
+    rank's 1024 owned columns for the next launch (a DFlash2 tap included: the launch
+    stores the bf16 aux row itself, ``tap``)."""
+    return i + 1 not in kernel_layers or checked
 
 
 def owned(rank: int) -> slice:
@@ -509,15 +510,17 @@ class MuseTlxRunner:
         caches = layer.tlx_muse_spark_layer_gfx950.device_caches
         return sum(len(c[0]) for c in caches.values())
 
-    def _call(self, i: int, *, full: bool, rows: int, chain: int, whole: bool, ops, compile_only: bool):  # fmt: skip
+    def _call(self, i: int, *, full: bool, rows: int, chain: int, whole: bool, ops, compile_only: bool, tap=None, tap_slot=None):  # fmt: skip
         """``kernels.muse_spark.layer.launch_layer`` of layer ``i`` (``ops``: the pack's
         ``kernel_args``) on the current stream: ``rows`` rows of requests of ``chain``
-        (1: one-token decode requests, in the kernel's per-kind mode)."""
+        (1: one-token decode requests, in the kernel's per-kind mode). ``tap``: the
+        DFlash2 aux ``[rows, captures, HIDDEN]`` bf16 the launch stores slot ``tap_slot``
+        of (``None``: no tap)."""
         layer, _ = self._kernels()
         attn_ops, moe_ops = ops
         return layer.launch_layer(
             self.scratch, self.step, i, self.peers.addresses, attn_ops, moe_ops,
-            None, None,  # tap, tap_slot: a tapped launch writes whole rows, copied to the aux
+            tap, tap_slot,  # a DFlash2 tap: the launch stores bf16(h'') into the aux slot
             None, None, None,  # proj_in, proj_out, next_qkvg: fused next-layer QKV projection (not enabled by the runner yet)
             self.rank, full, rows, chain,
             whole, False,  # bf16_experts: layers 1-60 are MXFP4
@@ -532,7 +535,7 @@ class MuseTlxRunner:
         return [j for j in sorted(self.kernel_layers) if self.layers[j].full == full]
 
     def _compile(self, key: tuple, i: int | None = None, bound: bool = False) -> None:
-        """Compile one launch variant ``(full, rows, chain, whole)`` for this process
+        """Compile one launch variant ``(full, rows, chain, whole, tap)`` for this process
         without running it (layer ``i``, its first layer by default), on stand-in operands
         of the served dtypes, alignments and strides (Triton specializes on them): the
         experts' from ``prepared_layout``, the page table's row stride the constant
@@ -540,7 +543,7 @@ class MuseTlxRunner:
         storage sizes are in the key on AMD), the per-step tensors still stand-ins."""
         from sgl_amd_mono.muse_spark.muse_tlx.experts import prepared_layout
 
-        full, rows, chain, whole = key
+        full, rows, chain, whole, tapped = key
         if i is None:
             i = self._layers_of(key)[0]
         w, dev = self.layers[i], self.device
@@ -563,7 +566,10 @@ class MuseTlxRunner:
             k_cache=k_cache, v_cache=v_cache, h_out=stand_in(torch.float32),
             a_out=stand_in(torch.bfloat16), experts=experts,
         )  # fmt: skip
-        self._call(i, full=full, rows=rows, chain=chain, whole=whole, ops=ops, compile_only=True)  # fmt: skip
+        # the tap's stand-in: bf16, a row stride and a slot column that are multiples of 16 like
+        # the served aux's (captures x HIDDEN, slot x HIDDEN)
+        tap = torch.zeros(64, dtype=torch.bfloat16, device=dev).as_strided((1, 2, 16), (32, 16, 1)) if tapped else None  # fmt: skip
+        self._call(i, full=full, rows=rows, chain=chain, whole=whole, ops=ops, compile_only=True, tap=tap, tap_slot=1 if tapped else None)  # fmt: skip
 
     def _compile_bound(self) -> None:
         """The bind's compiles: every layer's variants on its real caches and experts
@@ -583,13 +589,13 @@ class MuseTlxRunner:
             )  # fmt: skip
 
     def _launch_layer(
-        self, i: int, *, rows: int, chain: int, whole: bool, **operands
+        self, i: int, *, rows: int, chain: int, whole: bool, tap=None, tap_slot=None, **operands
     ) -> None:
         """Layer ``i``'s persistent launch on the current stream (graph capturable)."""
         if self.fault_skip():
             return
         w = self.layers[i]
-        self._call(i, full=w.full, rows=rows, chain=chain, whole=whole, ops=w.kernel_args(**operands), compile_only=False)  # fmt: skip
+        self._call(i, full=w.full, rows=rows, chain=chain, whole=whole, ops=w.kernel_args(**operands), compile_only=False, tap=tap, tap_slot=tap_slot)  # fmt: skip
 
     def fault_skip(self) -> bool:
         """Count a launch; whether the fail-stop test hook skips it: on the armed rank,
@@ -614,9 +620,9 @@ class MuseTlxRunner:
 
     def variants(self, rows: int, q_len: int) -> set:
         """The launch variants a step of ``rows`` rows can run, ``(full, rows, chain
-        (q_len), whole rows out)``: whole rows before SGLang's layer 61, a DFlash2
-        tap (the taps are set after the build, so every kind compiles both) or in check
-        mode."""
+        (q_len), whole rows out, DFlash2 tap)``: whole rows before SGLang's layer 61 or in
+        check mode; a tapped launch keeps owned columns and stores the aux row (the taps
+        are set after the build, so every kind with a kernel successor compiles it)."""
         if not (
             self.use_kernels
             and rows <= CHAIN_ROWS
@@ -627,9 +633,10 @@ class MuseTlxRunner:
         out = set()
         for i in sorted(self.kernel_layers):
             full = self._is_full(i)
-            out.add((full, rows, q_len, True))
+            out.add((full, rows, q_len, True, False))
             if i + 1 in self.kernel_layers and not CHECK:
-                out.add((full, rows, q_len, False))
+                out.add((full, rows, q_len, False, False))
+                out.add((full, rows, q_len, False, True))
         return out
 
     def precompile(self, rows: int, q_len: int = 1) -> None:
@@ -805,7 +812,10 @@ class MuseTlxRunner:
         checked = CHECK and not capturing()
         if checked:
             self._check_positions(positions, seq_len, rows)
-        whole = whole_rows(i, self.kernel_layers, tapped, checked)
+        whole = whole_rows(i, self.kernel_layers, checked)
+        # a tap on an owned-columns launch is the kernel's (bf16(h'') stored per task); on a
+        # whole-rows one (SGLang's successor, check mode) the rows are copied
+        tap = aux.unflatten(1, (-1, HIDDEN)) if tapped and not whole else None
         # this rank's residual columns: the previous launch's, or sliced off whole rows
         # (into the other parity's buffer: the outputs never alias the inputs)
         if self._owned is not None:
@@ -820,8 +830,9 @@ class MuseTlxRunner:
             seq_len=seq_len, slot=slot_swa if is_swa else slot_full,
             page_table=table_swa if is_swa else table_full,
             table_stride=stride, k_cache=k_cache, v_cache=v_cache,
+            tap=tap, tap_slot=aux_slot if tap is not None else None,
         )  # fmt: skip
-        if tapped:
+        if tapped and tap is None:
             aux[:, aux_slot * HIDDEN : (aux_slot + 1) * HIDDEN].copy_(h_out)
         self._owned = None if whole else h_out
         return stream, a_out

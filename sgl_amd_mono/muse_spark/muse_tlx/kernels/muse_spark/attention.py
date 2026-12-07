@@ -89,12 +89,13 @@ def multi_splits(rows: int, window: int) -> int:
 
 
 def stages(bases: dict[str, int], splits: int, rows: int, chain: int, own: bool,
-           multi_req: bool = False) -> tuple[Stage, ...]:
+           multi_req: bool = False, ag: int = 1) -> tuple[Stage, ...]:
     """Head, attn and merge of ``rows`` token rows (requests of ``chain`` tokens), placed by ``bases``.
 
     ``multi_req``: the rows are ``rows`` requests of one token each (``chain`` 1), each with its own length, page-table
     row, KV slot and window; attn runs ``2 * splits`` tasks in all, ``splits`` per KV head shared out over the rows
-    by their keys (:func:`_row_splits`); the attn and merge stages then take ``MULTI``."""
+    by their keys (:func:`_row_splits`); the attn and merge stages then take ``MULTI``. ``ag`` > 1: an attn task
+    runs ``ag`` splits (:func:`aog_stage`)."""
     head, attn, merge = placement(bases, ("head", "attn", "merge"))
     proj = ("qkvg", ) if own else ()
     if multi_req:
@@ -103,6 +104,10 @@ def stages(bases: dict[str, int], splits: int, rows: int, chain: int, own: bool,
         if splits < rows:
             raise ValueError(f"{splits} splits a KV head cannot give each of {rows} rows one")
     attn_tasks = int(KV_HEADS) * splits if multi_req else rows // chain * int(KV_HEADS) * splits
+    if ag > 1:
+        if multi_req or splits % ag:
+            raise ValueError(f"AOG: {splits} splits a request in tasks of {ag}")
+        attn_tasks //= ag
     return (
         Stage("head", int(HEAD_TASKS) * rows, head, reads=proj),
         Stage("attn", attn_tasks, attn, reads=proj, writes=("part", "lse", "pflag")),
@@ -903,6 +908,229 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
                    tlx.require_layout(2 * mb.row_offset(base + qi // GROUP) + s * Q_HEADS + g * GROUP + qi % GROUP,
                                       ql1), tlx.require_layout(lse, ql1), mask=tlx.require_layout(qi < C * GROUP, ql1))
     mb.raise_flag("pflag", mb.row_offset(base) + g * SPLITS + s)
+
+
+# --- attn, AOG: attention-only CTAs, AG splits a task -------------------------------------------------------------
+#
+# A full verify layer's attention can run as AG (``AOG_SPLITS``) of the splits above a task, on CTAs that hold no
+# weight task: warp group w (warps 2w, 2w + 1, 32 MFMA rows each) runs split ``s0 + w`` with its own softmax state
+# (the ``[AG, QM, ...]`` key-group layouts of _group_keys, so a step needs no cross-warp reduction), and publishes
+# that split's ``part`` / ``lse`` words and flag exactly as attn_stage does: merge is unchanged. The task's page
+# table entries and its first ``NBUF`` steps' copies go out at the CTA's entry (aog_prologue), before the q poll and
+# any gate task on the CTA. A step is AOG_KW keys of every group's split.
+
+AOG_SPLITS = tl.constexpr(4)
+AOG_KW = tl.constexpr(64)
+AOG_NBUF = tl.constexpr(2)
+
+
+@triton.jit
+def aog_ring(k_cache, NBUF: tl.constexpr = AOG_NBUF):
+    """The AOG ring: ``NBUF`` slots of ``[AOG_SPLITS * AOG_KW, 64]`` keys and values in the cache's dtype."""
+    kv_dtype: tl.constexpr = k_cache.dtype.element_ty
+    k_ring = tlx.local_alloc((AOG_SPLITS * AOG_KW, HEAD), kv_dtype, NBUF,
+                             layout=_k_ring_layout(kv_dtype.primitive_bitwidth))
+    v_ring = tlx.local_alloc((AOG_SPLITS * AOG_KW, HEAD), kv_dtype, NBUF)
+    return k_ring, v_ring
+
+
+@triton.jit
+def _aog_bounds(mb, task, seq_len, table, table_stride, k_cache, SPLITS: tl.constexpr, KV_PAGE: tl.constexpr):
+    """``(base, g, s0, L0, per, lo0, steps, table)`` of AOG task ``task``: request ``base // C``'s KV head ``g``,
+    splits ``s0 .. s0 + AOG_SPLITS``; a split's ``per`` keys as attn_stage cuts them (a full layer), the task's first
+    key ``lo0``, and its steps of AOG_KW keys."""
+    C: tl.constexpr = schedule.chain(mb.plan)
+    NT: tl.constexpr = SPLITS // AOG_SPLITS
+    req = task // (KV_HEADS * NT)
+    g = task % (KV_HEADS * NT) // NT
+    s0 = task % NT * AOG_SPLITS
+    base = req * C
+    table = table + req.to(tl.int64) * table_stride
+    L0 = tl.load(seq_len + base) - 1
+    per = (L0 + SPLITS - 1) // SPLITS
+    PAGES: tl.constexpr = (k_cache.dtype.element_ty.primitive_bitwidth == 16) and (KV_PAGE == PAGE)
+    if PAGES:
+        # attn_stage's GROUPED rule: a BF16 cache's long splits are whole pages.
+        per = tl.where(L0 >= LONG_KEYS, (per + PAGE - 1) // PAGE * PAGE, per)
+    per = wave_uniform_i32(per)
+    lo0 = wave_uniform_i32(s0 * per)
+    steps = wave_uniform_i32((per + AOG_KW - 1) // AOG_KW)
+    return base, g, s0, L0, per, lo0, steps, table
+
+
+@triton.jit
+def _aog_issue(k_ring, v_ring, slot, k_cache, v_cache, table, g, lo0, per, L0, c, cl: tl.constexpr,
+               KV_PAGE: tl.constexpr):
+    """Step ``c``'s keys and values of every group's split into ring slot ``slot``, one commit group: slot row
+    ``w AOG_KW + j`` is key ``lo0 + w per + c AOG_KW + j``, clamped to its split's last key (its score is masked)."""
+    r = tlx.require_layout(tl.arange(0, AOG_SPLITS * AOG_KW), slice_of(cl, 1))
+    lo_w = lo0 + r // AOG_KW * per
+    hi_w = tl.minimum(lo_w + per, L0)
+    j = tl.maximum(tl.minimum(lo_w + c * AOG_KW + r % AOG_KW, hi_w - 1), 0)
+    page = tlx.buffer_load(table, j // KV_PAGE)
+    row = (page.to(tl.int64) * KV_PAGE + j % KV_PAGE) * KV_STRIDE + g * HEAD
+    at = tlx.require_layout(row[:, None] + tl.arange(0, HEAD)[None, :], cl)
+    tlx.async_load(k_cache + at, tlx.local_view(k_ring, slot))
+    tlx.async_load(v_cache + at, tlx.local_view(v_ring, slot))
+    tlx.async_load_commit_group()
+
+
+@triton.jit
+def aog_prologue(mb, task, seq_len, table, table_stride, k_cache, v_cache, k_ring, v_ring, SPLITS: tl.constexpr,
+                 KV_PAGE: tl.constexpr = PAGE, NBUF: tl.constexpr = AOG_NBUF):
+    """AOG task ``task``'s first ``NBUF`` steps (those it has) into the ring: no dependence on the launch, so they go
+    out at the CTA's entry and land while the weight tasks stream."""
+    tl.static_assert(NBUF == 2, "AOG: a 2-slot ring")
+    NW: tl.constexpr = tlx.num_warps()
+    cl: tl.constexpr = _copy_layout(NW, k_cache.dtype.element_ty.primitive_bitwidth, [AOG_SPLITS * AOG_KW, HEAD])
+    base, g, s0, L0, per, lo0, steps, table = _aog_bounds(mb, task, seq_len, table, table_stride, k_cache, SPLITS,
+                                                          KV_PAGE)
+    _aog_issue(k_ring, v_ring, 0, k_cache, v_cache, table, g, lo0, per, L0, 0, cl, KV_PAGE)
+    if steps > 1:
+        _aog_issue(k_ring, v_ring, 1, k_cache, v_cache, table, g, lo0, per, L0, 1, cl, KV_PAGE)
+
+
+@triton.jit
+def aog_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, k_ring, v_ring, SPLITS: tl.constexpr,
+              KV_PAGE: tl.constexpr = PAGE, NBUF: tl.constexpr = AOG_NBUF):
+    """AOG task ``task`` of a full layer (aog_prologue issued its first steps): q (and, on the task holding the
+    request's last split, the launch's k and v) from the qkvg partials, then the ``AOG_SPLITS`` splits, each warp
+    group its own, then their words and flags as attn_stage publishes a split's."""
+    C: tl.constexpr = schedule.chain(mb.plan)
+    QM: tl.constexpr = _qm(C)
+    NW: tl.constexpr = tlx.num_warps()
+    G: tl.constexpr = AOG_SPLITS
+    KW: tl.constexpr = AOG_KW
+    tl.static_assert(QM == 16 * (NW // 2) and NW == 2 * G, "AOG: 64 MFMA rows, two warps a split")
+    KT: tl.constexpr = 16
+    kv_dtype: tl.constexpr = k_cache.dtype.element_ty
+    cl: tl.constexpr = _copy_layout(NW, kv_dtype.primitive_bitwidth, [G * KW, HEAD])
+    qk3: tl.constexpr = _group_layout(NW, 32, G)
+    pv3: tl.constexpr = _group_layout(NW, 16, G)
+    q3l: tl.constexpr = dot_operand(0, qk3, 8)
+    k3l: tl.constexpr = dot_operand(1, qk3, 8)
+    p3l: tl.constexpr = dot_operand(0, pv3, 4)
+    v3l: tl.constexpr = dot_operand(1, pv3, 4)
+    base, g, s0, L0, per, lo0, steps, table = _aog_bounds(mb, task, seq_len, table, table_stride, k_cache, SPLITS,
+                                                          KV_PAGE)
+
+    # q of the 8 heads of every row (and the launch's k, v on the request's last split), as attn_stage polls and
+    # prepares them (a full layer: no RoPE).
+    q3: tl.constexpr = _pair_layout(3, NW, [QM, HEAD // 2, 4])
+    k3: tl.constexpr = _pair_layout(3, NW, [KT, HEAD // 2, 4])
+    qr = tl.arange(0, QM)[:, None]
+    qp = tl.arange(0, HEAD // 2)[None, :]
+    eq = tl.arange(0, 4)[None, None, :]
+    q_tok = tl.minimum(qr // GROUP, C - 1)
+    q_head = qr % GROUP
+    kr = tl.arange(0, KT)[:, None]
+    k_tok = tl.minimum(kr, C - 1)
+    q_at = _pair_index(qp[:, :, None], eq, GATE_ROW, ((g * GROUP + q_head) * HEAD)[:, :, None])
+    k_at = _pair_index(qp[:, :, None], eq, GATE_ROW, K_ROW + g * HEAD)
+    v_at = _pair_index(qp[:, :, None], eq, GATE_ROW, V_ROW + g * HEAD)
+    last = s0 + G == SPLITS
+    got_k = tlx.require_layout(tl.zeros([KT, HEAD // 2, 4], tl.int32), k3)
+    got_v = got_k
+    if last:
+        got_q, got_k, got_v = mb.poll_many(
+            ("qkvg", "qkvg", "qkvg"),
+            (
+                tlx.require_layout(mb.row_offset(base + q_tok)[:, :, None] + q_at, q3),
+                tlx.require_layout(mb.row_offset(base + k_tok)[:, :, None] + k_at, k3),
+                tlx.require_layout(mb.row_offset(base + k_tok)[:, :, None] + v_at, k3),
+            ),
+            (regs_per_thread(q3), regs_per_thread(k3), regs_per_thread(k3)),
+        )
+    else:
+        (got_q, ) = mb.poll_many(("qkvg", ), (tlx.require_layout(mb.row_offset(base + q_tok)[:, :, None] + q_at, q3), ),
+                                 (regs_per_thread(q3), ))
+    q_lo, q_hi = _pair_values(got_q, eq, 2)
+    inv_q = tl.rsqrt(tl.sum(q_lo * q_lo + q_hi * q_hi, axis=1) / HEAD + EPS)[:, None]
+    q_lo = q_lo * inv_q * Q_GAIN
+    q_hi = q_hi * inv_q * Q_GAIN
+    q = tl.reshape(tl.join(q_lo, q_hi), [QM, HEAD])
+    q = where_in_layout(tl.arange(0, QM)[:, None] < C * GROUP, q, 0.0)
+    q = tlx.require_layout(q.to(tl.bfloat16), slice_of(q3l, 0))
+    # Every group's copy of q: one conversion, then a broadcast in registers.
+    q_w = tlx.require_layout(q[None, :, :] + tlx.require_layout(tl.zeros([G, QM, HEAD], tl.bfloat16), q3l), q3l)
+    # The launch's k and v as the cache holds them, in every group's slice (only the last group's keys are
+    # unmasked; the others' copies keep their masked products finite).
+    cur_k = tlx.local_view(tlx.local_alloc((G * KT, HEAD), tl.bfloat16, 1), 0)
+    cur_v = tlx.local_view(tlx.local_alloc((G * KT, HEAD), tl.bfloat16, 1), 0)
+    if last:
+        k_lo, k_hi = _pair_values(got_k, eq, 2)
+        inv_k = tl.rsqrt(tl.sum(k_lo * k_lo + k_hi * k_hi, axis=1) / HEAD + EPS)[:, None]
+        k_lo = k_lo * inv_k * 1.0
+        k_hi = k_hi * inv_k * 1.0
+        v_lo, v_hi = _pair_values(got_v, eq, 2)
+        kk = _to_cache(tl.reshape(tl.join(k_lo, k_hi), [KT, HEAD]), kv_dtype, KV_PAGE).to(tl.bfloat16)
+        vv = _to_cache(tl.reshape(tl.join(v_lo, v_hi), [KT, HEAD]), kv_dtype, KV_PAGE).to(tl.bfloat16)
+        for w in tl.static_range(G):
+            tlx.local_store(tlx.local_slice(cur_k, [w * KT, 0], [KT, HEAD]), kk)
+            tlx.local_store(tlx.local_slice(cur_v, [w * KT, 0], [KT, HEAD]), vv)
+
+    # The steps: every group its own split's keys lo_w .. hi_w.
+    ww = tlx.require_layout(tl.arange(0, G), slice_of(slice_of(qk3, 2), 1))[:, None, None]
+    jw = tlx.require_layout(tl.arange(0, KW), slice_of(slice_of(qk3, 1), 0))[None, None, :]
+    lo_w = lo0 + ww * per
+    hi_w = tl.minimum(lo_w + per, L0)
+    m = tlx.require_layout(tl.full([G, QM], float("-inf"), tl.float32), slice_of(qk3, 2))
+    l = tlx.require_layout(tl.zeros([G, QM], tl.float32), slice_of(qk3, 2))
+    acc = tlx.require_layout(tl.zeros([G, QM, HEAD], tl.float32), pv3)
+    for c in range(0, steps):
+        m = tlx.require_layout(m, slice_of(qk3, 2))
+        l = tlx.require_layout(l, slice_of(qk3, 2))
+        acc = tlx.require_layout(acc, pv3)
+        slot = c % NBUF
+        # Outstanding: this step's group and, if the task has it, the next one's.
+        if c + 1 < steps:
+            tlx.async_load_wait_group(1)
+        else:
+            tlx.async_load_wait_group(0)
+        barrier()
+        kbuf = local_reshape(tlx.local_view(k_ring, slot), [G, KW, HEAD])
+        keys = widen_in(local_load_in(tlx.local_trans(kbuf, (0, 2, 1)), k3l), k3l, tl.bfloat16)
+        scores = tlx.require_layout(tl.zeros([G, QM, KW], tl.float32), qk3)
+        scores = tlx.require_layout(tl.dot(q_w, keys, scores), qk3)
+        valid = lo_w + c * KW + jw < hi_w  # [G, 1, KW]
+        m, l, p, alpha = _group_softmax(scores, valid, m, l, qk3, True)
+        acc = _group_pv(p, alpha, local_reshape(tlx.local_view(v_ring, slot), [G, KW, HEAD]), acc, pv3, p3l)
+        if c + NBUF < steps:
+            # Every wave is done with the slot; step c + NBUF's copies refill it.
+            barrier()
+            _aog_issue(k_ring, v_ring, slot, k_cache, v_cache, table, g, lo0, per, L0, c + NBUF, cl, KV_PAGE)
+    tlx.async_load_wait_group(0)
+
+    # The launch's tokens (the request's last split only): token u is the key at L0 + u; row t attends u <= t.
+    barrier()
+    if last:
+        u = tlx.require_layout(tl.arange(0, KT), slice_of(slice_of(qk3, 1), 0))[None, None, :]
+        qi = tlx.require_layout(tl.arange(0, QM), slice_of(slice_of(qk3, 2), 0))[None, :, None]
+        qi_tok = tl.minimum(qi // GROUP, C - 1)
+        own = (ww == G - 1) & (u <= qi_tok) & (u < C)
+        keys = local_load_in(tlx.local_trans(local_reshape(cur_k, [G, KT, HEAD]), (0, 2, 1)), k3l)
+        values = local_load_in(local_reshape(cur_v, [G, KT, HEAD]), v3l)
+        m, l, acc = _group_softmax_step(q_w, keys, values, own, m, l, acc, qk3, pv3, p3l, True)
+
+    # Each group's split: FP32 acc / l and its LSE as plain words, then the splits' flags.
+    l_acc = tlx.require_layout(l, slice_of(pv3, 2))
+    out = acc / tl.where(l_acc > 0, l_acc, 1.0)[:, :, None]
+    lse = tl.where(l > 0, m + tl.log2(tl.where(l > 0, l, 1.0)), float("-inf"))
+    w3 = tlx.require_layout(tl.arange(0, G), slice_of(slice_of(pv3, 2), 1))[:, None, None]
+    r3 = tlx.require_layout(tl.arange(0, QM), slice_of(slice_of(pv3, 2), 0))[None, :, None]
+    c3 = tlx.require_layout(tl.arange(0, HEAD), slice_of(slice_of(pv3, 1), 0))[None, None, :]
+    part = (((s0 + w3) * KV_HEADS + g) * GROUP + r3 % GROUP) * HEAD + c3
+    mb.store_words("part", tlx.require_layout(2 * mb.row_offset(base + r3 // GROUP) + part, pv3),
+                   tlx.require_layout(out, pv3),
+                   mask=tlx.require_layout((r3 < C * GROUP) & (c3 >= 0) & (w3 >= 0), pv3))
+    ql: tl.constexpr = slice_of(qk3, 2)
+    w2 = tlx.require_layout(tl.arange(0, G), slice_of(ql, 1))[:, None]
+    q2 = tlx.require_layout(tl.arange(0, QM), slice_of(ql, 0))[None, :]
+    mb.store_words("lse",
+                   tlx.require_layout(2 * mb.row_offset(base + q2 // GROUP) + (s0 + w2) * Q_HEADS + g * GROUP +
+                                      q2 % GROUP, ql), tlx.require_layout(lse, ql),
+                   mask=tlx.require_layout((q2 < C * GROUP) & (w2 >= 0), ql))
+    mb.raise_flags("pflag", mb.row_offset(base) + g * SPLITS + s0, G)
 
 
 # --- merge --------------------------------------------------------------------------------------------------------

@@ -753,6 +753,18 @@ class Mailbox:
         _put(ptrs, payload, self.tag, mask, "sys")
 
     @triton.jit
+    def put_peer_once(self, region: tl.constexpr, peer, index, payload, LAYOUT: tl.constexpr, mask=None):
+        """:meth:`put_peer` of ``index`` / ``payload`` in a layout ``LAYOUT`` that may hold copies of a value. On a
+        uTLX whose ``_put`` is the asm store (no triton-ext #197) the asm would store every copy, so there it is
+        :meth:`put_peer_pinned` (the first copy of each value only); elsewhere ``tl.atomic_store`` already stores
+        each value once."""
+        if utlx() and not UTLX_ATOMIC_STORE:
+            self.put_peer_pinned(region, peer, pin(index, LAYOUT), pin(payload, LAYOUT), LAYOUT,
+                                 mask=None if mask is None else pin(mask, LAYOUT))
+        else:
+            self.put_peer(region, peer, index, payload, mask=mask)
+
+    @triton.jit
     def put_peer_pinned(self, region: tl.constexpr, peer, index, payload, LAYOUT: tl.constexpr, mask=None,
                         EACH: tl.constexpr = False, UNIFORM: tl.constexpr = False):
         """:meth:`put_peer` stored in layout ``LAYOUT`` (see :meth:`put_pinned`)."""

@@ -146,7 +146,7 @@ def _router_row(mb, task, w, pre_gain, h, alpha, beta, RANK: tl.constexpr):
     e_p = cvt(e, PL)
     word2 = cvt(tl.sum(weights * ahg[None, :], axis=1).to(tl.int32, bitcast=True), PL)
     for p in tl.static_range(WORLD):
-        mb.put_peer("lg2", p, RANK * EXPERTS + e_p, word2)
+        mb.put_peer_once("lg2", p, RANK * EXPERTS + e_p, word2, PL)
     # b of each column in the columns' own layout: every column polls its pair of red from the 8 ranks and takes
     # its half (the router sums b itself, without a hop through tail1).
     src = pin(tl.arange(0, WORLD), sliced(1, wl))[:, None]
@@ -155,7 +155,7 @@ def _router_row(mb, task, w, pre_gain, h, alpha, beta, RANK: tl.constexpr):
     v = tl.where(k % 2 == 0, lo, hi) * bg
     word = cvt(tl.sum(weights * v[None, :], axis=1).to(tl.int32, bitcast=True), PL)
     for p in tl.static_range(WORLD):
-        mb.put_peer("lg", p, RANK * EXPERTS + e_p, word)
+        mb.put_peer_once("lg", p, RANK * EXPERTS + e_p, word, PL)
 
 
 @triton.jit
@@ -185,7 +185,7 @@ def _router_rows(mb, task, w, pre_gain, h, alpha, beta, RANK: tl.constexpr):
     put_c = pin(tlx.release_layout(put), cl)
     word2 = pin(tlx.release_layout(lg2.to(tl.int32, bitcast=True)), cl)
     for p in tl.static_range(WORLD):
-        mb.put_peer("lg2", p, at_c, word2, mask=put_c)
+        mb.put_peer_once("lg2", p, at_c, word2, cl, mask=put_c)
     # Every row's b, summed here from the ranks' partials in red (one poll), through LDS into the column layout.
     bl: tl.constexpr = blocked([1, 1, 1], [1, 1, 64], [1, 1, nw], [2, 1, 0])
     br = pin(tl.arange(0, RP), sliced(1, sliced(2, bl)))[:, None, None]
@@ -203,7 +203,7 @@ def _router_rows(mb, task, w, pre_gain, h, alpha, beta, RANK: tl.constexpr):
         lg = pin(tl.where(pin(tl.broadcast_to(col == r, [ROUTER_ROWS, RP]), wl), pin(tl.sum(pin(weights * v[None, :], wl), axis=1)[:, None], wl), lg), wl)
     word = pin(tlx.release_layout(lg.to(tl.int32, bitcast=True)), cl)
     for p in tl.static_range(WORLD):
-        mb.put_peer("lg", p, at_c, word, mask=put_c)
+        mb.put_peer_once("lg", p, at_c, word, cl, mask=put_c)
 
 
 # ----------------------------------------------------------------------------------------- top 8

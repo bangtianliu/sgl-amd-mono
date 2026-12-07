@@ -132,8 +132,12 @@ def oproj_stage(mb, task, w, RANK: tl.constexpr):
     cols_per_rank: tl.constexpr = OWNED // OPROJ_COLS
     owner = task // cols_per_rank
     at = RANK * (OWNED // 2) + (task % cols_per_rank) * (OPROJ_COLS // 2) + p
-    # One put serves every row; the padding rows past R are masked.
-    mb.zs_put_peer_pinned("red", owner, r * RED_ROW_WORDS + at, word, WL, mask=(r < R) & (p >= 0))
+    # One put serves every row. With padding rows past R, a thread's words can lie on both sides of R (rows w and
+    # w + 8 at 16 rows), so the mask takes a predicate a word.
+    if R == RP:
+        mb.zs_put_peer_pinned("red", owner, r * RED_ROW_WORDS + at, word, WL)
+    else:
+        mb.zs_put_peer_pinned("red", owner, r * RED_ROW_WORDS + at, word, WL, mask=(r < R) & (p >= 0), EACH=True)
 
 
 @triton.constexpr_function

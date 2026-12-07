@@ -788,40 +788,57 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
     q_at = _pair_index(qp[:, :, None], eq, GATE_ROW, ((g * GROUP + q_head) * HEAD)[:, :, None])
     k_at = _pair_index(qp[:, :, None], eq, GATE_ROW, K_ROW + g * HEAD)
     v_at = _pair_index(qp[:, :, None], eq, GATE_ROW, V_ROW + g * HEAD)
+    # Only the last split attends the launch's tokens (below), so only it polls and prepares the launch's k and v.
+    if MULTI:
+        last_kv = s == nsplit - 1
+    else:
+        last_kv = s == SPLITS - 1
+    got_k = tlx.require_layout(tl.zeros([KT, HEAD // 2, 4], tl.int32), k3)
+    got_v = got_k
     if OWN:
-        got_q, got_k, got_v = mb.poll_many(
-            ("qkvg", "qkvg", "qkvg"),
-            (
-                tlx.require_layout(mb.row_offset(base + q_tok)[:, :, None] + q_at, q3),
-                tlx.require_layout(mb.row_offset(base + k_tok)[:, :, None] + k_at, k3),
-                tlx.require_layout(mb.row_offset(base + k_tok)[:, :, None] + v_at, k3),
-            ),
-            (regs_per_thread(q3), regs_per_thread(k3), regs_per_thread(k3)),
-        )
+        if last_kv:
+            got_q, got_k, got_v = mb.poll_many(
+                ("qkvg", "qkvg", "qkvg"),
+                (
+                    tlx.require_layout(mb.row_offset(base + q_tok)[:, :, None] + q_at, q3),
+                    tlx.require_layout(mb.row_offset(base + k_tok)[:, :, None] + k_at, k3),
+                    tlx.require_layout(mb.row_offset(base + k_tok)[:, :, None] + v_at, k3),
+                ),
+                (regs_per_thread(q3), regs_per_thread(k3), regs_per_thread(k3)),
+            )
+        else:
+            (got_q, ) = mb.poll_many(("qkvg", ),
+                                     (tlx.require_layout(mb.row_offset(base + q_tok)[:, :, None] + q_at, q3), ),
+                                     (regs_per_thread(q3), ))
     else:
         got_q = tl.load(proj + tlx.require_layout(((base + q_tok) * PROJ_WORDS)[:, :, None] + q_at, q3))
-        got_k = tl.load(proj + tlx.require_layout(((base + k_tok) * PROJ_WORDS)[:, :, None] + k_at, k3))
-        got_v = tl.load(proj + tlx.require_layout(((base + k_tok) * PROJ_WORDS)[:, :, None] + v_at, k3))
+        if last_kv:
+            got_k = tl.load(proj + tlx.require_layout(((base + k_tok) * PROJ_WORDS)[:, :, None] + k_at, k3))
+            got_v = tl.load(proj + tlx.require_layout(((base + k_tok) * PROJ_WORDS)[:, :, None] + v_at, k3))
     q_lo, q_hi = _pair_values(got_q, eq, 2)
     inv_q = tl.rsqrt(tl.sum(q_lo * q_lo + q_hi * q_hi, axis=1) / HEAD + EPS)[:, None]
     q_lo = q_lo * inv_q * Q_GAIN
     q_hi = q_hi * inv_q * Q_GAIN
-    k_lo, k_hi = _pair_values(got_k, eq, 2)
-    inv_k = tl.rsqrt(tl.sum(k_lo * k_lo + k_hi * k_hi, axis=1) / HEAD + EPS)[:, None]
-    k_lo = k_lo * inv_k * 1.0
-    k_hi = k_hi * inv_k * 1.0
     if ROPE:
         q_lo, q_hi = tl.fma(q_lo, cq, -(q_hi * sq)), tl.fma(q_hi, cq, q_lo * sq)
-        k_lo, k_hi = tl.fma(k_lo, ck, -(k_hi * sk)), tl.fma(k_hi, ck, k_lo * sk)
     q = tl.reshape(tl.join(q_lo, q_hi), [QM, HEAD])
     q = where_in_layout(tl.arange(0, QM)[:, None] < C * GROUP, q, 0.0)
     q = tlx.require_layout(q.to(tl.bfloat16), q_layout)
-    v_lo, v_hi = _pair_values(got_v, eq, 2)
-    # The launch's k and v as the cache holds them: rounded once to its dtype.
+    # The launch's k and v as the cache holds them: rounded once to its dtype (the last split's only).
     cur_k = tlx.local_view(tlx.local_alloc((KT, HEAD), tl.bfloat16, 1), 0)
     cur_v = tlx.local_view(tlx.local_alloc((KT, HEAD), tl.bfloat16, 1), 0)
-    tlx.local_store(cur_k, _to_cache(tl.reshape(tl.join(k_lo, k_hi), [KT, HEAD]), kv_dtype, KV_PAGE).to(tl.bfloat16))
-    tlx.local_store(cur_v, _to_cache(tl.reshape(tl.join(v_lo, v_hi), [KT, HEAD]), kv_dtype, KV_PAGE).to(tl.bfloat16))
+    if last_kv:
+        k_lo, k_hi = _pair_values(got_k, eq, 2)
+        inv_k = tl.rsqrt(tl.sum(k_lo * k_lo + k_hi * k_hi, axis=1) / HEAD + EPS)[:, None]
+        k_lo = k_lo * inv_k * 1.0
+        k_hi = k_hi * inv_k * 1.0
+        if ROPE:
+            k_lo, k_hi = tl.fma(k_lo, ck, -(k_hi * sk)), tl.fma(k_hi, ck, k_lo * sk)
+        v_lo, v_hi = _pair_values(got_v, eq, 2)
+        tlx.local_store(cur_k, _to_cache(tl.reshape(tl.join(k_lo, k_hi), [KT, HEAD]), kv_dtype,
+                                         KV_PAGE).to(tl.bfloat16))
+        tlx.local_store(cur_v, _to_cache(tl.reshape(tl.join(v_lo, v_hi), [KT, HEAD]), kv_dtype,
+                                         KV_PAGE).to(tl.bfloat16))
 
     # Row t's first attended key (a sliding layer's window).
     qi = tlx.require_layout(tl.arange(0, QM), slice_of(qk, 1))

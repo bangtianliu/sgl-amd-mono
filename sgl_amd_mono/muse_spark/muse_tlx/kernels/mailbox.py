@@ -451,7 +451,11 @@ def zs_enc(w):
 @triton.constexpr_function
 def _zs_store_asm(P):
     """Store ``P`` words per thread under the thread's predicate, system scope. Operands (pack = P): outputs $0..
-    (=&s i64; $0 holds the saved EXEC); inputs ptrs $P.., words $2P.., predicate $3P.. ($3P is used)."""
+    (=&s i64; $0 holds the saved EXEC); inputs ptrs $P.., words $2P.., predicate $3P.. ($3P is used).
+
+    One predicate for all ``P`` words: a caller with a mask that differs between a thread's words takes
+    :func:`_zs_store_asm_each` (``EACH``); :func:`_zs_store_pinned` asserts it (a word left unstored hangs its
+    reader's poll)."""
     P = int(P)
     lines = [f"v_cmp_ne_u32 vcc, 0, ${3 * P}", "s_and_saveexec_b64 $0, vcc", "s_cbranch_execz 1f"]
     lines += [f"global_store_dword ${P + k}, ${2 * P + k}, off sc0 sc1" for k in range(P)]
@@ -459,8 +463,20 @@ def _zs_store_asm(P):
     return "\n".join(lines)
 
 
+@triton.constexpr_function
+def _zs_store_asm_each(P):
+    """:func:`_zs_store_asm` with a predicate a word (``$3P + k`` for word ``k``, saved EXEC in ``$k``): for a
+    ``mask`` that differs between a thread's words (``_zs_store_asm`` takes the first word's for all ``P``)."""
+    P = int(P)
+    lines = []
+    for k in range(P):
+        lines += [f"v_cmp_ne_u32 vcc, 0, ${3 * P + k}", f"s_and_saveexec_b64 ${k}, vcc", f"s_cbranch_execz {k + 1}f",
+                  f"global_store_dword ${P + k}, ${2 * P + k}, off sc0 sc1", f"{k + 1}:", f"s_or_b64 exec, exec, ${k}"]
+    return "\n".join(lines)
+
+
 @triton.jit
-def _zs_store_pinned(ptrs, words, mask, LAYOUT: tl.constexpr):
+def _zs_store_pinned(ptrs, words, mask, LAYOUT: tl.constexpr, EACH: tl.constexpr = False):
     """Store the int32 ``words`` at ``ptrs`` (int32 pointers) in layout ``LAYOUT``, the first copy of each value only
     (as :func:`_put_pinned`), at system scope."""
     LIN: tl.constexpr = as_linear(LAYOUT, ptrs.shape)
@@ -469,12 +485,14 @@ def _zs_store_pinned(ptrs, words, mask, LAYOUT: tl.constexpr):
     WARP_DUP: tl.constexpr = _broadcast_mask(LIN.warp_bases)
     tid = tlx.thread_id(0)
     owner = (((tid % 64) & LANE_DUP) | ((tid // 64) & WARP_DUP)) == 0
+    tl.static_assert(EACH or mask is None or P == 1,
+                     "a masked zero-sentinel store of several words a thread takes EACH=True (one predicate a word)")
     if mask is None:
         pred = owner.to(tl.int32)
     else:
         pred = pin((owner & mask).to(tl.int32), LAYOUT)
-    asm_in_layout(_zs_store_asm(P), _put_constraints(P), [pin(ptrs, LAYOUT), pin(words, LAYOUT), pred],
-                  dtype=tl.int64, is_pure=False, pack=P)
+    asm_in_layout(_zs_store_asm_each(P) if EACH else _zs_store_asm(P), _put_constraints(P),
+                  [pin(ptrs, LAYOUT), pin(words, LAYOUT), pred], dtype=tl.int64, is_pure=False, pack=P)
 
 
 @triton.constexpr_function
@@ -730,14 +748,15 @@ class Mailbox:
         _put(ptrs, tl.full(i.shape, 1, tl.int32), self.tag, i < W, "sys")
 
     @triton.jit
-    def zs_put_peer_pinned(self, region: tl.constexpr, peer, index, words, LAYOUT: tl.constexpr, mask=None):
+    def zs_put_peer_pinned(self, region: tl.constexpr, peer, index, words, LAYOUT: tl.constexpr, mask=None,
+                           EACH: tl.constexpr = False):
         """Store the 32-bit ``words`` (in ``LAYOUT``) as zero-sentinel words (:func:`zs_enc`) at word ``index`` of
         rank ``peer``'s copy of zero-sentinel region ``region``, system scope. ``self`` is the launch's mailbox (not
         a :meth:`row` view): ``index`` includes the row."""
         tl.static_assert(schedule.is_peer(self.plan, region), "zs_put_peer_pinned needs a peer region")
         tl.static_assert(schedule.is_fixed(self.plan, region), "zero-sentinel words need a fixed region")
         ptrs = self.peers.translate(self._words(region) + index, peer)
-        _zs_store_pinned(ptrs, zs_enc(words), mask, LAYOUT)
+        _zs_store_pinned(ptrs, zs_enc(words), mask, LAYOUT, EACH)
 
     @triton.jit
     def zs_poll_pinned(self, region: tl.constexpr, index, LAYOUT: tl.constexpr):

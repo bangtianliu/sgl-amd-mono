@@ -398,19 +398,33 @@ def utlx():
     return hasattr(tlx, "layout_ops")
 
 
+def _utlx_plugin_module(name):
+    """The uTLX plugin's module ``name`` (e.g. ``amd_ops``), or None (fbtriton, or a plugin without it)."""
+    if not hasattr(tlx, "layout_ops"):
+        return None
+    import importlib
+    try:
+        return importlib.import_module(tlx.layout_ops.__name__.rsplit(".", 1)[0] + "." + name)
+    except ImportError:
+        return None
+
+
 def _utlx_buffer_accesses():
     """Whether uTLX makes every ``tlx.buffer_load`` / ``buffer_store`` a buffer op (triton-ext #198), so a ``.cv``
     load or ``.wt`` store on a base the stock ConvertToBufferOps leaves alone is no longer an LLVM volatile access
     with an ``s_waitcnt vmcnt(0)`` after it. Detected (at import, in plain Python) by the helper #198 adds to the
     plugin's ``amd_ops``."""
-    if not hasattr(tlx, "layout_ops"):
-        return False
-    import importlib
-    try:
-        amd = importlib.import_module(tlx.layout_ops.__name__.rsplit(".", 1)[0] + ".amd_ops")
-    except ImportError:
-        return False
-    return hasattr(amd, "_buffer_access_ptrs")
+    amd = _utlx_plugin_module("amd_ops")
+    return amd is not None and hasattr(amd, "_buffer_access_ptrs")
+
+
+def _utlx_atomic_store():
+    """Whether uTLX legalizes ``tt.atomic_store`` (triton-ext #197, 3634aba): its semantic then has its own
+    ``_atomic_typechecking_impl``. Detected at import, in plain Python."""
+    sem = _utlx_plugin_module("compiler.semantic")
+    cls = getattr(sem, "UTLXSemantic", None)
+    return cls is not None and "_atomic_typechecking_impl" in vars(cls)
 
 
 UTLX_BUFFER_ACCESSES = tl.constexpr(_utlx_buffer_accesses())
+UTLX_ATOMIC_STORE = tl.constexpr(_utlx_atomic_store())

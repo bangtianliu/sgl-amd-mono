@@ -35,7 +35,7 @@ import triton.language.extra.tlx as tlx
 
 from . import schedule
 from ._tlx import (aggregate, asm_in_layout, asm_multi, asm_void, barrier, lanes, regs_per_thread, utlx,
-                   UTLX_BUFFER_ACCESSES,
+                   UTLX_ATOMIC_STORE, UTLX_BUFFER_ACCESSES,
                    where_in_layout)
 from .glayouts import G, as_linear, blocked, elems, pin
 from .plan import LAYER_SLOTS as _SLOTS
@@ -63,8 +63,8 @@ def put(scratch, offsets, payload, tag, mask=None):
 def _put(ptrs, payload, tag, mask, SCOPE: tl.constexpr):
     bits = payload.to(tl.int32, bitcast=True).to(tl.int64) & 0xFFFFFFFF
     pair = (tag.to(tl.int64) << 32) | bits
-    if utlx():
-        # uTLX does not legalize tt.atomic_store: the same relaxed, scoped 64-bit store as _put_pinned's asm, a pair an
+    if utlx() and not UTLX_ATOMIC_STORE:
+        # uTLX before triton-ext #197 does not legalize tt.atomic_store: the same relaxed, scoped 64-bit store as _put_pinned's asm, a pair an
         # instance.
         if mask is None:
             pred = tl.full(ptrs.shape, 1, tl.int32)

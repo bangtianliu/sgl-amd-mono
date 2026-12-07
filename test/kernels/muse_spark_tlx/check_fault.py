@@ -58,7 +58,7 @@ def main():
     runner = model.runner(cpu)
     runner.set_deadline(args.deadline)  # before the build: the polls compile it in
     for full in (False, True):
-        key = (full, 1, 1, True)
+        key = (full, 1, 1, True, False)
         runner._compile(key)
         runner._compiled.add(key)
     torch.cuda.synchronize()

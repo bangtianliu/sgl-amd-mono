@@ -450,6 +450,45 @@ BOUNDS_BY_OUTPUT = {
 }
 
 
+def tap_check(runner, cpu, case, i, h, a, got, fails, what):
+    """``--tap``: layer ``i``'s launch of ``case`` as the runner serves a DFlash2 capture layer
+    (owned columns out, the bf16 aux row stored by the launch: ``tap``) against the same
+    launch writing whole rows (``got``): the aux slot is ``bf16(h)`` of the whole rows, the
+    other slots untouched, the owned columns and the next attention input the same, all bit
+    for bit."""
+    runner.backend.forward_metadata = case.meta()
+    stream, attn = h.clone(), a.clone()
+    aux = torch.full((case.rows, 3 * R.HIDDEN), float("nan"), dtype=BF, device=h.device)
+    with mock.patch.object(R, "whole_rows", lambda *args: False):
+        stream_out, a_out = runner.launch(
+            i=i, rows=case.rows, q_len=case.q_len, positions=None, forward_batch=case.batch(),
+            stream=stream, attn_input=attn, pre_norm_dtype=None, aux=aux, aux_slot=1,
+        )  # fmt: skip
+    torch.cuda.synchronize()
+    owned_out = runner._owned.clone()
+    runner.end_step()
+    torch.cuda.synchronize()
+    dist.barrier(group=cpu)
+    H = R.HIDDEN
+    bad = [
+        n
+        for n, ok in (
+            ("aux slot != bf16(h)", torch.equal(aux[:, H : 2 * H], got["h"].to(BF))),
+            ("other aux slots written", bool(aux[:, :H].isnan().all() and aux[:, 2 * H :].isnan().all())),
+            ("owned h != whole h's columns", torch.equal(owned_out, got["h"][:, R.owned(dist.get_rank())])),
+            ("next attention input differs", torch.equal(a_out, got["a"])),
+            ("caller's stream written", torch.equal(stream_out, h)),
+        )
+        if not ok
+    ]
+    n = torch.tensor([len(bad)], device=h.device)
+    dist.all_reduce(n, op=dist.ReduceOp.MAX)
+    for b in bad:
+        fails.append(f"{what} tap: {b} (rank {dist.get_rank()})")
+    if dist.get_rank() == 0:
+        print(f"TAP {case.name} {'full' if runner.layers[i].full else 'sliding'} rows {case.rows}: {'ok' if int(n) == 0 else 'FAIL'}", flush=True)  # fmt: skip
+
+
 def save(root, rank, name, case, h, a, got):
     """A launch's inputs and outputs, one file a rank (``ROOT/rank<r>/<name>.pt``): to
     compare two builds (compilers) of the launch byte for byte or by ULP."""
@@ -544,6 +583,7 @@ def main():
     ap.add_argument("--no-ref", action="store_true", help="run (and save / time) the launches only: no reference, no checks but the cache's untouched slots")  # fmt: skip
     ap.add_argument("--time", type=int, default=0, help="N: time each launch as a CUDA graph, the median of N replays")  # fmt: skip
     ap.add_argument("--cold", action="store_true", help="with --time: also the median of N replays each after an L2 flush")  # fmt: skip
+    ap.add_argument("--tap", type=int, default=0, help="1: also each cell as a DFlash2 capture launch (owned columns + the kernel's aux tap) against its whole-rows launch, bit for bit")  # fmt: skip
     args = ap.parse_args()
     OPTS.save, OPTS.no_ref = args.save, args.no_ref
     widths = [int(x) for x in args.widths.split(",") if x]
@@ -556,9 +596,9 @@ def main():
     )
     for rows, q in sorted(shapes):
         for full in (False, True):
-            key = (full, rows, q, True)
-            runner._compile(key)
-            runner._compiled.add(key)
+            for key in [(full, rows, q, True, False)] + ([(full, rows, q, False, True)] if args.tap else []):  # fmt: skip
+                runner._compile(key)
+                runner._compiled.add(key)
     torch.cuda.synchronize()
     dist.barrier(group=cpu)
     runner.bind(
@@ -578,6 +618,10 @@ def main():
         fill(model, case, 2000 + c + 101 * args.seed)
         for i in (SLIDING, FULL):
             kept[(case.name, i)] = cell(runner, model, cpu, case, i, 3000 + 10 * c + i + 101 * args.seed, fails, alone=True)  # fmt: skip
+            if args.tap:
+                got, (h, a) = kept[(case.name, i)]
+                kind = "full" if model.weights[i].full else "sliding"
+                tap_check(runner, cpu, case, i, h, a, got, fails, f"{case.name} {kind}")
             if args.time:
                 got, (h, a) = kept[(case.name, i)]
                 time_cell(runner, model, cpu, case, i, h, a, got, args.time, args.cold)

@@ -182,14 +182,17 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
     task, active = schedule.stage_task(PLAN, "gate")
     if active:
         qkvg.gate_stage(mb, task, w_qkvg, a_in, HIDDEN)
-    task, active = schedule.stage_task(PLAN, "head")
-    if active:
-        attention.head_stage(mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj_in, ROPE, OWN, KV_PAGE)
     G: tl.constexpr = schedule.grid(PLAN)
     attn_task, attn_rounds = schedule.stage_rounds(PLAN, "attn")
     for i in range(attn_rounds):
         attention.attn_stage(mb, attn_task + i * G, seq_len, page_table, table_stride, k_cache, v_cache, cos_sin,
                              proj_in, ROPE, OWN, SPLITS, WIN, KV_PAGE, MULTI)
+    # The head tasks (the launch's k and v to the KV cache) run after the CTA's attention tasks: nothing in the launch
+    # reads them (attention takes cached keys before the launch's first position, and the launch's own k and v from
+    # the projection), and on a CTA that also holds an attention task a head task would hold it back until qkvg ends.
+    task, active = schedule.stage_task(PLAN, "head")
+    if active:
+        attention.head_stage(mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj_in, ROPE, OWN, KV_PAGE)
     task, active = schedule.stage_task(PLAN, "merge")
     if active:
         attention.merge_stage(mb, task, SPLITS, seq_len, WIN, MULTI)

@@ -396,3 +396,21 @@ def utlx():
     """Whether ``tlx`` is uTLX (upstream Triton's TLX plugin, which has the ``layout_ops`` module) rather than
     fbtriton's."""
     return hasattr(tlx, "layout_ops")
+
+
+def _utlx_buffer_accesses():
+    """Whether uTLX makes every ``tlx.buffer_load`` / ``buffer_store`` a buffer op (triton-ext #198), so a ``.cv``
+    load or ``.wt`` store on a base the stock ConvertToBufferOps leaves alone is no longer an LLVM volatile access
+    with an ``s_waitcnt vmcnt(0)`` after it. Detected (at import, in plain Python) by the helper #198 adds to the
+    plugin's ``amd_ops``."""
+    if not hasattr(tlx, "layout_ops"):
+        return False
+    import importlib
+    try:
+        amd = importlib.import_module(tlx.layout_ops.__name__.rsplit(".", 1)[0] + ".amd_ops")
+    except ImportError:
+        return False
+    return hasattr(amd, "_buffer_access_ptrs")
+
+
+UTLX_BUFFER_ACCESSES = tl.constexpr(_utlx_buffer_accesses())

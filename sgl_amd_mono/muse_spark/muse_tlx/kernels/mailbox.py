@@ -35,6 +35,7 @@ import triton.language.extra.tlx as tlx
 
 from . import schedule
 from ._tlx import (aggregate, asm_in_layout, asm_multi, asm_void, barrier, lanes, regs_per_thread, utlx,
+                   UTLX_BUFFER_ACCESSES,
                    where_in_layout)
 from .glayouts import G, as_linear, blocked, elems, pin
 from .plan import LAYER_SLOTS as _SLOTS
@@ -199,6 +200,42 @@ def _words_load_asm(P, MASKED):
                   f"global_load_dword ${k}, ${ptrs + k}, off sc0 sc1"]
     lines += [f"s_mov_b64 exec, {save}", "s_waitcnt vmcnt(0)"]
     return "\n".join(lines)
+
+
+@triton.constexpr_function
+def _words_store_asm(P):
+    """Store ``P`` words a thread (``sc0 sc1``, write-through to system scope), each under its predicate, with no
+    wait: the publisher's ``raise_flag_peers`` waits once. Operands (pack = P): output the saved EXEC $0 (=&s i64;
+    one output's P registers), then the inputs ptrs $P.., words $2P.., predicates $3P.."""
+    P = int(P)
+    lines = ["s_mov_b64 $0, exec"]
+    for k in range(P):
+        lines += [f"v_cmp_ne_u32 vcc, 0, ${3 * P + k}", "s_and_b64 exec, $0, vcc",
+                  f"global_store_dword ${P + k}, ${2 * P + k}, off sc0 sc1"]
+    return "\n".join(lines + ["s_mov_b64 exec, $0"])
+
+
+@triton.constexpr_function
+def _words_store_constraints(P):
+    P = int(P)
+    return ",".join(["=&s"] * P + ["v"] * (3 * P)) + ",~{vcc},~{scc}"
+
+
+@triton.jit
+def _store_words_asm(ptrs, values, LAYOUT: tl.constexpr):
+    """uTLX without buffer accesses (no triton-ext #198): the ``sc0 sc1`` stores of 32-bit ``values`` at ``ptrs``
+    (int32 pointers) in layout ``LAYOUT``, the first copy of each value only, a thread's registers in one asm and no
+    wait (uTLX would make each a volatile store and wait after it)."""
+    LIN: tl.constexpr = as_linear(LAYOUT, ptrs.shape)
+    P: tl.constexpr = _elems_per_thread(LIN)
+    LANE_DUP: tl.constexpr = _broadcast_mask(LIN.lane_bases)
+    WARP_DUP: tl.constexpr = _broadcast_mask(LIN.warp_bases)
+    tid = tlx.thread_id(0)
+    owner = (((tid % 64) & LANE_DUP) | ((tid // 64) & WARP_DUP)) == 0
+    pred = pin(tl.full(ptrs.shape, 0, tl.int32) + owner.to(tl.int32), LAYOUT)
+    asm_in_layout(_words_store_asm(P), _words_store_constraints(P),
+                  [pin(ptrs, LAYOUT), pin(values.to(tl.int32, bitcast=True), LAYOUT), pred], dtype=tl.int64,
+                  is_pure=False, pack=P)
 
 
 @triton.constexpr_function
@@ -754,6 +791,18 @@ class Mailbox:
         tl.static_assert(schedule.is_peer(self.plan, region), "store_words_peer needs a peer region")
         base = self.peers.translate(self._words(region), peer)
         tlx.buffer_store(values.to(tl.int32, bitcast=True), base, index, cache=".wt")
+
+    @triton.jit
+    def store_words_peer_pinned(self, region: tl.constexpr, peer, index, values, LAYOUT: tl.constexpr):
+        """:meth:`store_words_peer` of ``index`` / ``values`` in layout ``LAYOUT``. On a uTLX without buffer
+        accesses (triton-ext #198) the translated peer base misses the buffer-op conversion and each ``.wt`` store
+        would wait (``s_waitcnt vmcnt(0)``) for its round trip: the same stores in asm, without the waits."""
+        if utlx() and not UTLX_BUFFER_ACCESSES:
+            tl.static_assert(schedule.is_peer(self.plan, region), "store_words_peer needs a peer region")
+            base = self.peers.translate(self._words(region), peer)
+            _store_words_asm(base + index, values, LAYOUT)
+        else:
+            self.store_words_peer(region, peer, index, values)
 
     @triton.jit
     def raise_flag_peers(self, region: tl.constexpr, index):

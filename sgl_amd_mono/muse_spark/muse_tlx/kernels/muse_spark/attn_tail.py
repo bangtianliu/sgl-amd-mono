@@ -246,5 +246,5 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, RANK: tl.constexpr):
     word = (u_lo.to(tl.bfloat16).to(tl.int16, bitcast=True).to(tl.int32) & 0xFFFF) | (
         u_hi.to(tl.bfloat16).to(tl.int16, bitcast=True).to(tl.int32) << 16)
     for p in tl.static_range(WORLD):
-        mb.store_words_peer("xin", p, RANK * (OWNED // 2) + c // 2, word)
+        mb.store_words_peer_pinned("xin", p, RANK * (OWNED // 2) + c // 2, word, cl)
     mb.raise_flag_peers("xflag", RANK * TAIL_TASKS + task)

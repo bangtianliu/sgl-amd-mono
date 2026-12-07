@@ -176,6 +176,10 @@ L_PAIRS3 = tl.constexpr(G(gl.BlockedLayout([1, 1, 2], [1, 64, 1], [NW, 1, 1], [2
 L_PAIRS4 = tl.constexpr(G(gl.BlockedLayout([1, 1, 2, 2], [1, 64, 1, 1], [NW, 1, 1, 1], [3, 2, 1, 0])))
 # A slot's 16 row picks in LDS (ex2, past one row): a row a wave.
 L_PICKS_ROW = tl.constexpr(G(gl.BlockedLayout([1, 1], [1, 64], [NW, 1], [1, 0])))
+# [ex2bc] ex2's BF16 pair words [M_DUP, BLOCK_N // 2] as the transposed MFMA accumulator holds them: lane l of warp w
+# has row l % 16 and columns 16 w + 4 (l // 16) .. + 3, i.e. pairs 8 w + 2 (l // 16) and the next. The pairs come
+# from the accumulator in registers (reshape, split), with no layout conversion.
+L_EP = tl.constexpr(G(gl.BlockedLayout([1, 2], [16, 4], [1, NW], [0, 1])))
 
 
 @triton.constexpr_function
@@ -1100,17 +1104,20 @@ def _ex2_compute_picked(mb, task, loads, a, picks_smem, k: tl.constexpr, RANK: t
     p_smem, s_smem = a
     owner = (blk * BLOCK_N) // OWNED_OUT
     acc = _mma_rows(p_smem, s_smem, loads[0], k * M_DUP)
-    lo, hi = tl.split(pin(tl.reshape(acc.to(tl.bfloat16), [M_DUP, BLOCK_N // 2, 2]), L_PAIRS3))
+    # [ex2bc] (b) The pairs in registers: the accumulator's layout carried through reshape / split, the words pinned
+    # to L_EP (the same register map), put in place (put_peer_pinned) rather than re-laid out for the store.
+    lo, hi = tl.split(tl.reshape(acc.to(tl.bfloat16), [M_DUP, BLOCK_N // 2, 2]))
     word = (lo.to(tl.int16, bitcast=True).to(tl.int32) & 0xFFFF) | (hi.to(tl.int16, bitcast=True).to(tl.int32) << 16)
-    # A pair a lane, a row a wave (the split's layout): one put writes a row's 64 pairs, 512 contiguous bytes.
-    word = pin(word, L_PICKS_ROW)
-    mm = ar(M_DUP, _sl(1, L_PICKS_ROW))[:, None]
-    p = ar(BLOCK_N // 2, _sl(0, L_PICKS_ROW))[None, :]
-    row16 = local_load(tlx.local_slice(picks_smem, [k, 0], [1, M_DUP]), L_PICKS_ROW)
-    pick_of = cvt(tl.reshape(row16, [M_DUP]), _sl(1, L_PICKS_ROW))[:, None]
+    word = pin(word, L_EP)
+    mm = ar(M_DUP, _sl(1, L_EP))[:, None]
+    p = ar(BLOCK_N // 2, _sl(0, L_EP))[None, :]
+    # [ex2bc] (c) The slot's row picks loaded from LDS straight into [M_DUP, 1] of L_EP (a transposed view), not
+    # loaded as a row and converted.
+    pick_of = local_load(tlx.local_trans(tlx.local_slice(picks_smem, [k, 0], [1, M_DUP]), (1, 0)), L_EP)
     col = (blk * BLOCK_N) % OWNED_OUT
     at = ((RANK * TOP_K + pick_of) * OWNED_OUT + col) // 2 + p
-    mb.put_peer("rr", owner, mb.row_offset(mm) + at, word, mask=(pick_of >= 0) & (p >= 0))
+    mask = pin(tl.broadcast_to((pick_of >= 0) & (p >= 0), [M_DUP, BLOCK_N // 2]), L_EP)
+    mb.put_peer_pinned("rr", owner, pin(mb.row_offset(mm) + at, L_EP), word, L_EP, mask=mask)
 
 
 @triton.jit

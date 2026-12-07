@@ -379,9 +379,16 @@ def unpool_stages(mb, task, w, post_gain, alpha, beta, RANK: tl.constexpr):
     word = pin(vals.to(tl.int32, bitcast=True), L3)
     zput = pin((k < 3) & (r3 < R), L3)
     sput = pin((k == 3) & (j3 < SUMS) & (r3 < R), L3)
+    # Past 8 rows a thread holds rows r and r + 8 (P = 2). The masks' kind / pair terms are the thread's lanes', one
+    # value for both; r < R is too when R == RP, else (9 .. 15 rows) the two rows can lie on both sides of R: a
+    # predicate a word.
     for p in tl.static_range(WORLD):
-        launch_mb.zs_put_peer_pinned("ffz", p, zidx, word, L3, mask=zput)
-        mb.put_peer_pinned("ffn", p, sidx, word, L3, mask=sput)
+        if R == RP:
+            launch_mb.zs_put_peer_pinned("ffz", p, zidx, word, L3, mask=zput)
+            mb.put_peer_pinned("ffn", p, sidx, word, L3, mask=sput, UNIFORM=True)
+        else:
+            launch_mb.zs_put_peer_pinned("ffz", p, zidx, word, L3, mask=zput, EACH=True)
+            mb.put_peer_pinned("ffn", p, sidx, word, L3, mask=sput, EACH=True)
 
 
 @triton.jit

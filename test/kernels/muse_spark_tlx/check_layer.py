@@ -247,6 +247,7 @@ def pre_route(w, case, h, a, cache, what):
     that picked each) and their count. Collective."""
     ids = ref_route(w, ffn_input(w, ref_attention_half(w, case, a, h, cache)["hp"]).to(BF))[0].cpu()
     if dist.get_rank() == 0:
+        print(f"PREROUTE {what} ids {ids.tolist()}", flush=True)
         for r in range(TP):
             local = {}
             for row, e in (ids // LOCAL_EXPERTS == r).nonzero().tolist():

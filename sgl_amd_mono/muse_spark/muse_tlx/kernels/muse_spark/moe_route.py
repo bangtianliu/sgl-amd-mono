@@ -7,7 +7,9 @@
 * topk, one task per row: the logits from every rank's partial sums and the norm scales from ``ss1``, the
   sigmoid scores plus the bias, and the 8 best choices by an asm loop over the wave; it publishes the 8 expert ids
   and their normalized weights in ``route``. Its waits on ``lg`` and ``ss1`` follow every read of its row's
-  ``red`` words on this rank (the router's and tail1's), so topk re-arms them.
+  ``red`` words on this rank (the router's and tail1's), so ``route`` marks them free.
+* rearm, one task per row (up to 8 rows), on otherwise idle CTAs: waits for its row's ``route`` and re-arms the
+  row's ``red`` words. Past 8 rows topk re-arms them itself.
 
 Notes:
   * topk polls ``lg`` and ``ss1`` in two asm calls: their index tensors have different shapes, and one
@@ -52,12 +54,14 @@ def regions():
 
 
 def stages(bases, rows):
-    router, topk = placement(bases, ("router", "topk"))
+    """Router and topk of ``rows`` token rows, and red's re-arm if ``bases`` places one."""
+    rearm = (Stage("rearm", rows, bases["rearm"], reads=("route", )), ) if "rearm" in bases else ()
+    router, topk = placement({k: v for k, v in bases.items() if k != "rearm"}, ("router", "topk"))
     return (
         Stage("router", int(ROUTER_TASKS) * (1 if rows == 1 else -(-rows // int(ROW_PAIR))), router, reads=("red", ),
               writes=("lg", "lg2")),
         Stage("topk", rows, topk, reads=("lg", "lg2", "ss1"), writes=("route", )),
-    )
+    ) + rearm
 
 
 # ----------------------------------------------------------------------------------------- attn_tail helpers
@@ -365,8 +369,28 @@ def topk_stage(mb, task, bias):
     first = slot < TOP_K
     mb.put("route", slot, _reg0(ids), mask=first)
     mb.put("route", TOP_K + slot, _reg0(weight.to(tl.int32, bitcast=True)), mask=first)
-    # Re-arm row task's red words: every wave has passed its lg / ss1 polls (the barrier), and those follow this
-    # rank's router and tail1 reads of them. No fence: the next store to them comes two launches later.
-    barrier()
+    if not schedule.has_stage(launch_mb.plan, "rearm"):
+        # Re-arm row task's red words: every wave has passed its lg / ss1 polls (the barrier), and those follow this
+        # rank's router and tail1 reads of them. No fence: the next store to them comes two launches later.
+        barrier()
+        _rearm_row(launch_mb, task)
+
+
+@triton.jit
+def _rearm_row(mb, row):
+    """Re-arm row ``row``'s red words (``mb``: the launch's mailbox), a wave's share each."""
+    nw: tl.constexpr = tlx.num_warps()
     rl: tl.constexpr = blocked([RED_ROW_WORDS // (64 * nw)], [64], [nw], [0])
-    launch_mb.zs_rearm_pinned("red", task * RED_ROW_WORDS + pin(tl.arange(0, RED_ROW_WORDS), rl), rl)
+    mb.zs_rearm_pinned("red", row * RED_ROW_WORDS + pin(tl.arange(0, RED_ROW_WORDS), rl), rl)
+
+
+@triton.jit
+def rearm_stage(mb, task):
+    """Rearm task ``task``: once row ``task``'s ``route`` is published (topk waited on every read of the row's red on
+    this rank), re-arm the row's red words. Every wave polls the route pairs itself, then stores its share: no
+    barrier."""
+    nw: tl.constexpr = tlx.num_warps()
+    ql: tl.constexpr = blocked([1], [64], [nw], [0])
+    q = pin(tl.arange(0, 2 * TOP_K), ql)
+    mb.row(task).poll_pinned("route", q, ql)
+    _rearm_row(mb, task)

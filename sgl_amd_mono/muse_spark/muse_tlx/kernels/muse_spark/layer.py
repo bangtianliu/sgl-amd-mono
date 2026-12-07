@@ -41,6 +41,7 @@ BASES = {
     "topk": 152,
     "pool": 192,
     "slt": 152,
+    "rearm": 16,
     "xq": 240,
     "ex1": 0,
     "exr": 192,
@@ -51,7 +52,8 @@ BASES = {
 }
 # Up to 8 rows the comb tasks take CTAs 0 .. 63, so the 128 unpool tasks on CTAs 64 .. 191 follow ex2 tasks only
 # (behind a comb task, an unpool poll would also wait for comb's cmb puts).
-CHAINED_BASES = {**BASES, "tail": 64, "router": 160, "pool": 224, "merge": 128, "exr": 0, "comb": 0, "unpool": 64}
+CHAINED_BASES = {**BASES, "tail": 64, "router": 160, "pool": 224, "merge": 128, "exr": 0, "comb": 0, "unpool": 64,
+                 "rearm": 128}
 NEXT_BASES = {**CHAINED_BASES, "qnext": 192, "out": 96, "exr": 128}
 # WIDE: past 8 rows the attention tail takes CTAs 64 .. 191 (8 tasks a row),
 # so the router and topk move to CTAs 192 .., the pool's two row groups to 208 .., xq to 160 .. and comb to 192 ...
@@ -63,6 +65,13 @@ def _bases(rows: int, next_qkvg: bool, *names: str) -> dict[str, int]:
     if rows > 8:
         table = {**table, **WIDE}
     return {name: table[name] for name in names}
+
+
+# red's re-arm (moe_route.rearm_stage) runs on CTAs that are idle from merge (or oproj) to the experts, up to 8 rows:
+# on topk's CTAs it would delay the slot table, which shares topk's first CTA and waits for the re-arm's stores.
+# Past 8 rows the WIDE topk leaves the slot table's CTA, and topk re-arms (no idle CTAs).
+def _route_bases(rows: int, next_qkvg: bool) -> dict[str, int]:
+    return _bases(rows, next_qkvg, "router", "topk", *(("rearm", ) if rows <= 8 else ()))
 
 
 MAX_ROWS = 16  # past 8 rows: the slot table of 128 picks, ex2 in two batches, the WIDE placement
@@ -136,7 +145,7 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
     stages = ((Stage("code", CODE_TASKS, CODE_BASE), ) + qkvg.stages(qg, own_qkvg) +
               attention.stages(_bases(rows, nq, "head", "attn", "merge"), splits, rows, chain, own_qkvg, multi_req) +
               attn_tail.stages(_bases(rows, nq, "oproj", "tail"), rows) +
-              moe_route.stages(_bases(rows, nq, "router", "topk"), rows) +
+              moe_route.stages(_route_bases(rows, nq), rows) +
               moe_pool.stages(_bases(rows, nq, "pool"), rows) +
               moe_experts.stages(_bases(rows, nq, *_expert_stages(rows)), rows, _exr_parts(rows, next_qkvg),
                                  bf16_experts) +
@@ -205,6 +214,11 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
     task, active = schedule.stage_task(PLAN, "xq")
     if active:
         moe_experts.xq_stage(mb, task, pre_exp_gain)
+    # red's re-arm, on CTAs that run none of the stages since topk (its code here keeps the stamps of those stages).
+    if schedule.has_stage(PLAN, "rearm"):
+        task, active = schedule.stage_task(PLAN, "rearm")
+        if active:
+            moe_route.rearm_stage(mb, task)
     task1, active1 = schedule.stage_task(PLAN, "ex1")
     task2, active2 = schedule.stage_task(PLAN, "ex2")
     task2 = tl.where(active2, task2, 0)

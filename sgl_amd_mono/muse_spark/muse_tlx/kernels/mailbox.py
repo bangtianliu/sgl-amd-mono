@@ -122,18 +122,37 @@ def _put_asm(P, SCOPE, RUN):
 
 
 @triton.constexpr_function
+def _put_asm_each(P, SCOPE):
+    """:func:`_put_asm` with a predicate a pair (``$3P + k`` for pair ``k``, saved EXEC in ``$k``): for a ``mask``
+    that differs between a thread's pairs (``_put_asm`` takes the first pair's for all ``P``)."""
+    P = int(P)
+    lines = []
+    for k in range(P):
+        lines += [f"v_cmp_ne_u32 vcc, 0, ${3 * P + k}", f"s_and_saveexec_b64 ${k}, vcc", f"s_cbranch_execz {k + 1}f",
+                  f"global_store_dwordx2 ${P + k}, ${2 * P + k}, off {_STORE_BITS[SCOPE]}", f"{k + 1}:",
+                  f"s_or_b64 exec, exec, ${k}"]
+    return "\n".join(lines)
+
+
+@triton.constexpr_function
 def _put_constraints(P):
     P = int(P)
     return ",".join(["=&s"] * P + ["v"] * (3 * P)) + ",~{vcc},~{scc}"
 
 
 @triton.jit
-def _put_pinned(ptrs, payload, tag, mask, SCOPE: tl.constexpr, LAYOUT: tl.constexpr):
+def _put_pinned(ptrs, payload, tag, mask, SCOPE: tl.constexpr, LAYOUT: tl.constexpr, EACH: tl.constexpr = False,
+                UNIFORM: tl.constexpr = False):
     """:func:`_put` of ``ptrs`` / ``payload`` in layout ``LAYOUT`` (a ``_tlx.linear_layout`` or a Gluon layout
     ``glayouts.G``), stored in that layout: one EXEC mask that keeps the first copy of each value (and ``mask``),
-    then the thread's stores."""
+    then the thread's stores. A ``mask`` that may differ between a thread's ``P`` pairs takes ``EACH`` (a predicate
+    a pair, :func:`_put_asm_each`): the plain asm stores all ``P`` under the first pair's, and a pair left unstored
+    hangs its reader's poll. ``UNIFORM``: the caller's mask is one value across a thread's pairs (say why at the call),
+    so the plain asm is exact."""
     LIN: tl.constexpr = as_linear(LAYOUT, ptrs.shape)
     P: tl.constexpr = _elems_per_thread(LIN)
+    tl.static_assert(EACH or UNIFORM or mask is None or P == 1,
+                     "a masked put of several pairs a thread takes EACH=True (one predicate a pair) or UNIFORM=True")
     RUN: tl.constexpr = _contiguous_run(LIN)
     LANE_DUP: tl.constexpr = _broadcast_mask(LIN.lane_bases)
     WARP_DUP: tl.constexpr = _broadcast_mask(LIN.warp_bases)
@@ -150,8 +169,8 @@ def _put_pinned(ptrs, payload, tag, mask, SCOPE: tl.constexpr, LAYOUT: tl.conste
     if RUN:
         # Every register of a thread's run carries the run's first address.
         ptrs = ptrs - tl.arange(0, ptrs.shape[0]) % P
-    asm_in_layout(_put_asm(P, SCOPE, RUN), _put_constraints(P), [pin(ptrs, LAYOUT), pair, pred], dtype=tl.int64,
-                  is_pure=False, pack=P)
+    asm_in_layout(_put_asm_each(P, SCOPE) if EACH else _put_asm(P, SCOPE, RUN), _put_constraints(P),
+                  [pin(ptrs, LAYOUT), pair, pred], dtype=tl.int64, is_pure=False, pack=P)
 
 
 # Load modifiers of a poll by scope: agent scope bypasses the vL1D; system scope also bypasses the L2.
@@ -681,11 +700,12 @@ class Mailbox:
         _put(self.scratch + self._base(region) + index, payload, self.tag, mask, _put_scope(self.plan, region))
 
     @triton.jit
-    def put_pinned(self, region: tl.constexpr, index, payload, LAYOUT: tl.constexpr, mask=None):
+    def put_pinned(self, region: tl.constexpr, index, payload, LAYOUT: tl.constexpr, mask=None,
+                   EACH: tl.constexpr = False):
         """:meth:`put` of ``index`` / ``payload`` that are in layout ``LAYOUT``, stored in that layout (see
         ``_put_pinned``): a put of a value in the layout a reduction left it in."""
         _put_pinned(self.scratch + self._base(region) + index, payload, self.tag, mask, _put_scope(self.plan, region),
-                    LAYOUT)
+                    LAYOUT, EACH)
 
     @triton.jit
     def put_peer(self, region: tl.constexpr, peer, index, payload, mask=None):
@@ -696,11 +716,12 @@ class Mailbox:
         _put(ptrs, payload, self.tag, mask, "sys")
 
     @triton.jit
-    def put_peer_pinned(self, region: tl.constexpr, peer, index, payload, LAYOUT: tl.constexpr, mask=None):
+    def put_peer_pinned(self, region: tl.constexpr, peer, index, payload, LAYOUT: tl.constexpr, mask=None,
+                        EACH: tl.constexpr = False, UNIFORM: tl.constexpr = False):
         """:meth:`put_peer` stored in layout ``LAYOUT`` (see :meth:`put_pinned`)."""
         tl.static_assert(schedule.is_peer(self.plan, region), "put_peer needs a peer region")
         ptrs = self.peers.translate(self.scratch + self._base(region) + index, peer)
-        _put_pinned(ptrs, payload, self.tag, mask, "sys", LAYOUT)
+        _put_pinned(ptrs, payload, self.tag, mask, "sys", LAYOUT, EACH, UNIFORM)
 
     @triton.jit
     def _words(self, region: tl.constexpr):

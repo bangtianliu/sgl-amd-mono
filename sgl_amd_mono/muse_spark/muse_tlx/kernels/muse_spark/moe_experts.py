@@ -1118,7 +1118,8 @@ def _ex2_compute_picked(mb, task, loads, a, picks_smem, k: tl.constexpr, RANK: t
     col = (blk * BLOCK_N) % OWNED_OUT
     at = ((RANK * TOP_K + pick_of) * OWNED_OUT + col) // 2 + p
     mask = pin(tl.broadcast_to((pick_of >= 0) & (p >= 0), [M_DUP, BLOCK_N // 2]), L_EP)
-    mb.put_peer_pinned("rr", owner, pin(mb.row_offset(mm) + at, L_EP), word, L_EP, mask=mask)
+    # A thread's pairs are adjacent pairs of one row (L_EP's register basis [0, 1]) and the mask is the row's pick.
+    mb.put_peer_pinned("rr", owner, pin(mb.row_offset(mm) + at, L_EP), word, L_EP, mask=mask, UNIFORM=True)
 
 
 @triton.jit

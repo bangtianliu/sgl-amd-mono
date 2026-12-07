@@ -62,6 +62,11 @@ from common import (
     WINDOW,
     Case,
     Model,
+    _rms,
+    ep_probe,
+    RMS_EPS,
+    INTER,
+    ref_expert,
     ffn_input,
     fill,
     finish,
@@ -162,6 +167,7 @@ def launch(runner, cpu, i, case, h, a):
         h=stream.clone(), a=a_out.clone(), slots=slots,
         k=rows_of(k, slots).clone(), v=rows_of(v, slots).clone(),
         **mailbox(runner, i, runner.layers[i].full, case.rows, case.q_len, step),
+        **(ep_probe(runner, i, runner.layers[i].full, case.rows, case.q_len, step) if OPTS.sentinel else {}),
     )  # fmt: skip
     runner.end_step()
     torch.cuda.synchronize()
@@ -193,6 +199,47 @@ def check_routing(got_ids, ref_ids, biased, tie, fails, what):
         if worst_ < bound_ - tie[t].item():
             fails.append(f"{what} row {t}: picks {sorted(got)} vs SGLang's {sorted(ref)} (score {worst_:.5f} < {bound_:.5f} - {tie[t].item():.2g})")  # fmt: skip
     return flips
+
+
+SENTINEL_ULP = 8  # an expert's mid / y against SGLang's, ULPs of the group's largest (FP32 sum orders)
+
+
+def sentinel_check(model, i, x, got, fails, what):
+    """The BF16 EP launch's own ``mid`` (this rank's experts) and ``rr`` (its pooled columns of
+    every pick) against SGLang's expert, elementwise; the sentinels (``expert_bf16``: the last
+    local expert's last w13 values and last w2 value, the tiles' highest offsets) by name."""
+    w, rank, dev = model.weights[i], model.rank, model.dev
+    pooled = (x.to(BF).to(torch.float64) @ w.pool.to(torch.float64).T).to(BF)
+    xn = _rms(pooled, RMS_EPS, w.pre_exp).to(BF)
+    ids = got["ids"].long()
+    refs = {}
+    mid_ulp = y_ulp = 0.0
+    lines = []
+    for t in range(ids.shape[0]):
+        for s in range(TOP_K):
+            e = int(ids[t, s])
+            if e not in refs:  # every row's, once an expert
+                refs[e] = ref_expert(w, i, xn, e, dev)
+            mid, y = (v[t : t + 1] for v in refs[e])
+            if e // LOCAL_EXPERTS == rank:
+                g = got["mid"][t, s]
+                u = scaled_ulps(g, mid[0], BF, INTER).max().item()
+                mid_ulp = max(mid_ulp, u)
+                if e % LOCAL_EXPERTS == LOCAL_EXPERTS - 1:
+                    lines.append(f"mid[{t},{e}][4095] {g[-1].item():.6g} ref {mid[0, -1].item():.6g}")
+                    if mag_ulps(g[-1:], mid[0, -1:], BF).item() > 2:
+                        fails.append(f"{what} sentinel: mid[{t}, expert {e}][4095] {g[-1].item():.6g}, SGLang's {mid[0, -1].item():.6g}")  # fmt: skip
+            gy = got["rr"][t, e // LOCAL_EXPERTS, s]
+            ry = y[0, rank * R.OWNED // 2 : (rank + 1) * R.OWNED // 2]
+            y_ulp = max(y_ulp, scaled_ulps(gy, ry, BF, ry.numel()).max().item())
+            if rank == TP - 1 and e % LOCAL_EXPERTS == LOCAL_EXPERTS - 1:
+                lines.append(f"y[{t},{e}][4095] {gy[-1].item():.6g} ref {ry[-1].item():.6g}")
+                if mag_ulps(gy[-1:], ry[-1:], BF).item() > 2:
+                    fails.append(f"{what} sentinel: y[{t}, expert {e}][4095] {gy[-1].item():.6g}, SGLang's {ry[-1].item():.6g}")  # fmt: skip
+    for n, u in (("mid", mid_ulp), ("y", y_ulp)):
+        if u > SENTINEL_ULP:
+            fails.append(f"{what} sentinel: {n} {u:.3g} ULPs off SGLang's (bound {SENTINEL_ULP})")
+    print(f"SENTINEL {what} rank {rank}: mid max {mid_ulp:.3g} ulp, y max {y_ulp:.3g} ulp; " + "; ".join(lines[:4]), flush=True)  # fmt: skip
 
 
 def cell(runner, model, cpu, case, i, seed, fails, alone):
@@ -237,6 +284,8 @@ def cell(runner, model, cpu, case, i, seed, fails, alone):
     want_w = route_weights(sc, picks)
     want_wk = route_weights(sc_k, picks)
     h_ref, a_ref = ref_ffn(w, i, x.to(BF), new, picks, want_w, dev)
+    if OPTS.sentinel:
+        sentinel_check(model, i, x, got, fails, what)
     own = R.owned(model.rank)
     s = {
         "K": stats(got["k"].float(), ref["k8"].float(), FP8),  # (no FP8 masks: as FP32)
@@ -576,7 +625,7 @@ def time_cell(runner, model, cpu, case, i, h, a, got, replays, cold):
         print(f"TIME {case.name} {kind} rows {case.rows}: warm median {t[0].item():.1f} us ({replays} replays)" + (f", cold median {t[1].item():.1f} us" if cold else "") + f", {experts} distinct experts", flush=True)  # fmt: skip
 
 
-OPTS = argparse.Namespace(save=None, no_ref=False)
+OPTS = argparse.Namespace(save=None, no_ref=False, sentinel=False)
 
 
 def main():
@@ -590,13 +639,15 @@ def main():
     ap.add_argument("--time", type=int, default=0, help="N: time each launch as a CUDA graph, the median of N replays")  # fmt: skip
     ap.add_argument("--bf16-experts", action="store_true", help="the kernel layers' experts BF16 (as layers 0 and 61): the launch's expert-parallel path")  # fmt: skip
     ap.add_argument("--top-experts", action="store_true", help="bias the router to every rank's last local expert (ids 31, 63, .., 255): every row picks those 8")  # fmt: skip
+    ap.add_argument("--sentinel", action="store_true", help="with --bf16-experts: the last local experts' last weights large, and every expert's mid / y checked elementwise")  # fmt: skip
     ap.add_argument("--cold", action="store_true", help="with --time: also the median of N replays each after an L2 flush")  # fmt: skip
     ap.add_argument("--tap", type=int, default=0, help="1: also each cell as a DFlash2 capture launch (owned columns + the kernel's aux tap) against its whole-rows launch, bit for bit")  # fmt: skip
     args = ap.parse_args()
-    OPTS.save, OPTS.no_ref = args.save, args.no_ref
+    OPTS.save, OPTS.no_ref, OPTS.sentinel = args.save, args.no_ref, args.sentinel
+    assert not args.sentinel or args.bf16_experts, "--sentinel checks the BF16 EP experts"
     widths = [int(x) for x in args.widths.split(",") if x]
     rank, dev, cpu = setup()
-    model = Model(rank, dev, bf16_experts=args.bf16_experts, top_experts=args.top_experts)
+    model = Model(rank, dev, bf16_experts=args.bf16_experts, top_experts=args.top_experts, sentinel=args.sentinel)
     runner = model.runner(cpu)
     runner.set_deadline(DEADLINE_S)
     shapes = (

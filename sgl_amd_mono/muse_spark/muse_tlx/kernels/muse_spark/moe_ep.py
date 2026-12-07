@@ -159,10 +159,13 @@ def _slot_rows(union, expert, R: tl.constexpr, RP: tl.constexpr):
 @triton.jit
 def _ug_tiles(w13, le, task):
     """Gate|up block ``task`` of local expert ``le``: N wave 0 reads gate rows ``16 task ..``, wave 1 the same up
-    rows (``EP_INTER`` rows later), over the whole K, 4 K-split waves."""
+    rows (``EP_INTER`` rows later), over the whole K, 4 K-split waves.
+
+    The 32 experts' tiles are 2 GiB, and a buffer load's resource covers 2 GiB - 2 bytes (its byte offset an i32):
+    the expert's own base (a 64-bit scalar address) keeps the offsets within one expert's 64 MiB."""
     return bf16.load_weight_tiles(
-        w13,
-        nb0=le * (2 * EP_INTER // 16) + task,
+        w13 + le.to(tl.int64) * (2 * EP_INTER * POOLED),
+        nb0=task,
         K=POOLED,
         kit0=0,
         KITS=POOLED // 32,
@@ -233,9 +236,10 @@ def _dn_share(task, n):
 
 @triton.jit
 def _dn_tiles(w2, le, block):
+    """Down block ``block`` of local expert ``le``, from the expert's own base (as ``_ug_tiles``)."""
     return bf16.load_weight_tiles(
-        w2,
-        nb0=le * (POOLED // 16) + block,
+        w2 + le.to(tl.int64) * (POOLED * EP_INTER),
+        nb0=block,
         K=EP_INTER,
         kit0=0,
         KITS=EP_INTER // 32,

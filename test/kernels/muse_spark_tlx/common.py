@@ -190,9 +190,11 @@ class Weights:
 class Model:
     """Rank ``rank``'s four decoder layers as SGLang's modules (the runner reads these
     attributes), and the kernel layers' ``Weights``. ``bf16_experts``: the kernel layers'
-    experts BF16 (as SGLang's layers 0 and 61), the launch's EP path (``moe_ep``)."""
+    experts BF16 (as SGLang's layers 0 and 61), the launch's EP path (``moe_ep``).
+    ``top_experts``: the router's bias +1 on every rank's last local expert (ids 31, 63, .., 255),
+    so every row picks those 8 (the highest expert offsets of every rank's weights)."""
 
-    def __init__(self, rank, dev, bf16_experts=False):
+    def __init__(self, rank, dev, bf16_experts=False, top_experts=False):
         self.rank, self.dev = rank, dev
         table = cos_sin(dev)
         self.weights = {}
@@ -234,6 +236,8 @@ class Model:
                 cos_sin=table,
                 bf16_experts=bf16_experts,
             )
+            if top_experts:
+                w.bias[LOCAL_EXPERTS - 1 :: LOCAL_EXPERTS] += 1.0
             self.weights[i] = w
             attn.qkv_proj = SimpleNamespace(weight=w.qkvg)
             attn.o_proj = SimpleNamespace(weight=w.o)

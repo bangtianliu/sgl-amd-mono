@@ -52,11 +52,13 @@ from common import (
     FULL,
     HEAD_DIM,
     HIDDEN,
+    LOCAL_EXPERTS,
     LOCAL_KV_HEADS,
     MAX_PAGES,
     SLIDING,
     SLOTS,
     TOP_K,
+    TP,
     WINDOW,
     Case,
     Model,
@@ -296,6 +298,10 @@ def cell(runner, model, cpu, case, i, seed, fails, alone):
             f"CELL {case.name} {kind} rows {case.rows}: top-8 flips {int(nflip)}",
             flush=True,
         )
+        # the experts the launch ran: distinct, and per rank its highest local expert id (EP: a rank's 32)
+        e = sorted(set(got["ids"].flatten().tolist()))
+        top = [max([x % LOCAL_EXPERTS for x in e if x // LOCAL_EXPERTS == r], default=-1) for r in range(TP)]
+        print(f"  experts  {len(e)} distinct; highest local id per rank {top}", flush=True)
         for name, v in s.items():
             print(f"  {name:8s} {fmt(v)}", flush=True)
     if alone and case.requests > 1:
@@ -583,13 +589,14 @@ def main():
     ap.add_argument("--no-ref", action="store_true", help="run (and save / time) the launches only: no reference, no checks but the cache's untouched slots")  # fmt: skip
     ap.add_argument("--time", type=int, default=0, help="N: time each launch as a CUDA graph, the median of N replays")  # fmt: skip
     ap.add_argument("--bf16-experts", action="store_true", help="the kernel layers' experts BF16 (as layers 0 and 61): the launch's expert-parallel path")  # fmt: skip
+    ap.add_argument("--top-experts", action="store_true", help="bias the router to every rank's last local expert (ids 31, 63, .., 255): every row picks those 8")  # fmt: skip
     ap.add_argument("--cold", action="store_true", help="with --time: also the median of N replays each after an L2 flush")  # fmt: skip
     ap.add_argument("--tap", type=int, default=0, help="1: also each cell as a DFlash2 capture launch (owned columns + the kernel's aux tap) against its whole-rows launch, bit for bit")  # fmt: skip
     args = ap.parse_args()
     OPTS.save, OPTS.no_ref = args.save, args.no_ref
     widths = [int(x) for x in args.widths.split(",") if x]
     rank, dev, cpu = setup()
-    model = Model(rank, dev, bf16_experts=args.bf16_experts)
+    model = Model(rank, dev, bf16_experts=args.bf16_experts, top_experts=args.top_experts)
     runner = model.runner(cpu)
     runner.set_deadline(DEADLINE_S)
     shapes = (

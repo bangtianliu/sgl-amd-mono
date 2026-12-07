@@ -582,13 +582,14 @@ def main():
     ap.add_argument("--save", default=None, help="DIR: save every launch's inputs and outputs, DIR/rank<r>/<case>_<kind>.pt")  # fmt: skip
     ap.add_argument("--no-ref", action="store_true", help="run (and save / time) the launches only: no reference, no checks but the cache's untouched slots")  # fmt: skip
     ap.add_argument("--time", type=int, default=0, help="N: time each launch as a CUDA graph, the median of N replays")  # fmt: skip
+    ap.add_argument("--bf16-experts", action="store_true", help="the kernel layers' experts BF16 (as layers 0 and 61): the launch's expert-parallel path")  # fmt: skip
     ap.add_argument("--cold", action="store_true", help="with --time: also the median of N replays each after an L2 flush")  # fmt: skip
     ap.add_argument("--tap", type=int, default=0, help="1: also each cell as a DFlash2 capture launch (owned columns + the kernel's aux tap) against its whole-rows launch, bit for bit")  # fmt: skip
     args = ap.parse_args()
     OPTS.save, OPTS.no_ref = args.save, args.no_ref
     widths = [int(x) for x in args.widths.split(",") if x]
     rank, dev, cpu = setup()
-    model = Model(rank, dev)
+    model = Model(rank, dev, bf16_experts=args.bf16_experts)
     runner = model.runner(cpu)
     runner.set_deadline(DEADLINE_S)
     shapes = (

@@ -168,6 +168,40 @@ def _to_host(t: torch.Tensor) -> torch.Tensor:
     return t.to("cpu")
 
 
+def bf16_experts(module) -> bool:
+    """Whether decoder layer ``module``'s routed experts are BF16 (SGLang's unquantized
+    layers 0 and 61): the launch runs them expert-parallel (``moe_ep``)."""
+    experts = getattr(getattr(module, "mlp", None), "experts", None)
+    w13 = getattr(experts, "w13_weight", None)
+    return w13 is not None and w13.dtype == torch.bfloat16
+
+
+# a BF16 EP layer's experts: a rank's 32 whole experts' w13 [8192, 4096] and w2 [4096, 4096]
+BF16_EP_LOCAL, BF16_EP_HIDDEN, BF16_EP_INTER = 32, 4096, 4096
+BF16_EP_BYTES = BF16_EP_LOCAL * 3 * BF16_EP_INTER * BF16_EP_HIDDEN * 2
+
+
+def bf16_expert_tiles(experts, rank: int, npes: int, layout: dict) -> tuple:
+    """A BF16 EP layer's launch operands ``(w13, w13 scales, w2, w2 scales)``: the rank's
+    32 experts' w13 (gate rows, then up rows) and w2 in N16 tiles (``bf16_tiles``) of
+    ``[32 x rows, 4096]``, so expert ``e``'s tile block ``n`` is block ``e x rows / 16 + n``;
+    the scales are stand-ins of the MXFP4 layout's strides (the launch keys on them, and
+    reads none)."""
+    from sgl_amd_mono.muse_spark.muse_tlx.kernels.weights import bf16_tiles
+
+    w13, w2 = experts.w13_weight.data, experts.w2_weight.data
+    want13 = (BF16_EP_LOCAL, 2 * BF16_EP_INTER, BF16_EP_HIDDEN)
+    want2 = (BF16_EP_LOCAL, BF16_EP_HIDDEN, BF16_EP_INTER)
+    if npes * BF16_EP_LOCAL != 256 or tuple(w13.shape) != want13 or tuple(w2.shape) != want2:
+        raise ValueError(f"BF16 experts w13 {tuple(w13.shape)} w2 {tuple(w2.shape)} over {npes} ranks, the launch takes {want13} {want2} over 8")  # fmt: skip
+    dev = w13.device
+    scales = [torch.zeros(64, dtype=torch.uint8, device=dev).as_strided((1,) * len(st), st) for _, st in (layout["s13"], layout["s2"])]  # fmt: skip
+    return (
+        bf16_tiles(w13.reshape(-1, BF16_EP_HIDDEN)), scales[0],
+        bf16_tiles(w2.reshape(-1, BF16_EP_INTER)), scales[1],
+    )  # fmt: skip
+
+
 def sglang_reads_stored_experts() -> bool:
     """Whether SGLang's own MoE reads the stored MXFP4 experts. Upstream SGLang never does:
     its Muse Spark MoE reads the a4w4 preshuffled copy, and the stored one is the
@@ -302,6 +336,8 @@ class MuseTlxRunner:
         self.use_kernels = USE_KERNELS
         # the layers a launch runs: every layer but the bf16-expert ends
         self.kernel_layers = frozenset(range(1, len(self.modules) - 1))
+        # the kernel layers whose experts are BF16 (EP: a rank's 32 whole experts, ``moe_ep``)
+        self.bf16_layers = frozenset(i for i in self.kernel_layers if bf16_experts(self.modules[i]))  # fmt: skip
         # the launches' (cache dtype, keys a page, window): the build's, from the server args
         self.kv = kv
         self.deadline_s = None
@@ -385,9 +421,10 @@ class MuseTlxRunner:
                 chain,
                 True,  # own_qkvg
                 False,  # next_qkvg
-                False,  # bf16_experts
+                bf16,
                 layer.served_multi_req(full, rows, chain),
             ).scratch_pairs  # fmt: skip
+            for bf16 in {False, bool(self.bf16_layers)}
             for full in (False, True)
             for rows in range(1, CHAIN_ROWS + 1)
             for chain in range(1, rows + 1)
@@ -428,7 +465,7 @@ class MuseTlxRunner:
         import time
 
         t0, moved = time.time(), 0
-        for i in sorted(self.kernel_layers):
+        for i in sorted(self.kernel_layers - self.bf16_layers):
             experts = getattr(getattr(self.modules[i], "mlp", None), "experts", None)
             params = [getattr(experts, n, None) for n in STORED_EXPERTS]
             if (
@@ -467,8 +504,11 @@ class MuseTlxRunner:
 
         lay = ex.prepared_layout(self.npes)
         per_layer = ex.layer_bytes(self.npes)
-        # + one layer's temporaries (and its stored experts, when they come from host)
-        need = per_layer * len(self.kernel_layers) + (6 if self._host_layers else 4) * per_layer  # fmt: skip
+        mx_layers = self.kernel_layers - self.bf16_layers
+        # + one layer's temporaries (and its stored experts, when they come from host);
+        # a BF16 EP layer's tiles are a copy of its stored experts
+        need = per_layer * len(mx_layers) + BF16_EP_BYTES * len(self.bf16_layers)
+        need += (6 if self._host_layers else 4) * per_layer if mx_layers else 0
         free = torch.cuda.mem_get_info(self.device)[0]
         free += torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(self.device)  # fmt: skip
         ok = torch.tensor([int(free >= need)], dtype=torch.int32)
@@ -481,7 +521,13 @@ class MuseTlxRunner:
                 "(or another rank less): lower --mem-fraction-static"
             )
         t0 = time.time()
-        for i in sorted(self.kernel_layers):
+        for i in sorted(self.bf16_layers):
+            experts = self.modules[i].mlp.experts
+            start = int(self.modules[i].mlp.local_expert_start)
+            if start != self.rank * BF16_EP_LOCAL:
+                raise ValueError(f"layer {i}: BF16 experts from {start} on rank {self.rank}: EP's contiguous {BF16_EP_LOCAL} a rank")  # fmt: skip
+            self.layers[i] = dataclasses.replace(self.layers[i], experts=bf16_expert_tiles(experts, self.rank, self.npes, lay))  # fmt: skip
+        for i in sorted(mx_layers):
             experts = self.modules[i].mlp.experts
             start = int(self.modules[i].mlp.local_expert_start)
             local = experts.w13_weight.shape[0]
@@ -500,7 +546,7 @@ class MuseTlxRunner:
         torch.cuda.synchronize(self.device)
         logger.info(
             "Muse Spark TLX monokernels: rank %d expert slices %.1f GiB in %.1f s",
-            self.rank, per_layer * len(self.kernel_layers) / 2**30, time.time() - t0,
+            self.rank, (per_layer * len(mx_layers) + BF16_EP_BYTES * len(self.bf16_layers)) / 2**30, time.time() - t0,
         )  # fmt: skip
 
     def jit_entries(self) -> int:
@@ -523,7 +569,7 @@ class MuseTlxRunner:
             tap, tap_slot,  # a DFlash2 tap: the launch stores bf16(h'') into the aux slot
             None, None, None,  # proj_in, proj_out, next_qkvg: fused next-layer QKV projection (not enabled by the runner yet)
             self.rank, full, rows, chain,
-            whole, False,  # bf16_experts: layers 1-60 are MXFP4
+            whole, i in self.bf16_layers,  # bf16_experts: EP BF16 experts (moe_ep)
             compile_only,
             multi_req=None,  # the per-kind mode (layer.served_multi_req)
             kv_page=self.kv[1], window=self.kv[2],
@@ -544,8 +590,10 @@ class MuseTlxRunner:
         from sgl_amd_mono.muse_spark.muse_tlx.experts import prepared_layout
 
         full, rows, chain, whole, tapped = key
-        if i is None:
-            i = self._layers_of(key)[0]
+        if i is None:  # the first layer of each expert kind
+            for j in {j in self.bf16_layers: j for j in reversed(self._layers_of(key))}.values():
+                self._compile(key, j, bound)
+            return
         w, dev = self.layers[i], self.device
 
         def stand_in(dtype, stride=(1,)):
@@ -554,6 +602,14 @@ class MuseTlxRunner:
         if bound:
             experts = w.experts
             k_cache, v_cache = self.caches[i][:2]
+        elif i in self.bf16_layers:  # BF16 N16 tiles [32 x rows, 4096], the MXFP4 scales' strides
+            lay = prepared_layout(self.npes)
+            w13s, w2s = (stand_in(torch.uint8, lay[n][1]) for n in ("s13", "s2"))
+            # w13's tiles are 2 GiB, past the 2 GiB - 1 a buffer op reaches (a key on AMD):
+            # the stand-in's storage too (allocated, never written)
+            w13 = torch.empty(BF16_EP_BYTES * 2 // 3 // 2, dtype=torch.bfloat16, device=dev)
+            w13 = w13.as_strided((1, 1), (BF16_EP_HIDDEN, 1))
+            experts = (w13, w13s, stand_in(torch.bfloat16, (BF16_EP_INTER, 1)), w2s)
         else:
             experts = tuple(stand_in(torch.uint8, stride) for _, stride in prepared_layout(self.npes).values())  # fmt: skip
             k_cache, v_cache = stand_in(self.kv[0]), stand_in(self.kv[0])

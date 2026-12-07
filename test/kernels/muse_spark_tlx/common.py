@@ -135,6 +135,14 @@ def expert_bytes(layer, e, dev):
     )
 
 
+def expert_bf16(layer, e, dev):
+    """Expert ``e`` of ``layer`` as SGLang stores an unquantized (BF16, layers 0 and 61)
+    expert: w13 ``[2 INTER, MOE_HIDDEN]`` (gate rows, then up rows) and w2
+    ``[MOE_HIDDEN, INTER]``, from its own seed (as ``expert_bytes``)."""
+    g = gen(dev, 1_000_000 * layer + e)
+    return randn(g, 2 * INTER, MOE_HIDDEN, scale=0.02), randn(g, MOE_HIDDEN, INTER, scale=0.02)
+
+
 def dequant(packed, scales):
     """Packed E2M1 ``[N, K / 2]`` with E8M0 scales ``[N, K / 32]``: FP64 ``[N, K]``."""
     n = packed.shape[0]
@@ -176,13 +184,15 @@ class Weights:
     alpha2: torch.Tensor
     beta2: torch.Tensor
     cos_sin: torch.Tensor
+    bf16_experts: bool = False  # BF16 experts, expert-parallel (as layers 0 and 61)
 
 
 class Model:
     """Rank ``rank``'s four decoder layers as SGLang's modules (the runner reads these
-    attributes), and the kernel layers' ``Weights``."""
+    attributes), and the kernel layers' ``Weights``. ``bf16_experts``: the kernel layers'
+    experts BF16 (as SGLang's layers 0 and 61), the launch's EP path (``moe_ep``)."""
 
-    def __init__(self, rank, dev):
+    def __init__(self, rank, dev, bf16_experts=False):
         self.rank, self.dev = rank, dev
         table = cos_sin(dev)
         self.weights = {}
@@ -222,12 +232,21 @@ class Model:
                 alpha2=torch.rand(HIDDEN, generator=gc, device=dev) * 0.5 + 0.5,
                 beta2=torch.rand(HIDDEN, generator=gc, device=dev) * 0.5,
                 cos_sin=table,
+                bf16_experts=bf16_experts,
             )
             self.weights[i] = w
             attn.qkv_proj = SimpleNamespace(weight=w.qkvg)
             attn.o_proj = SimpleNamespace(weight=w.o)
-            local = [expert_bytes(i, e, dev) for e in range(LOCAL_EXPERTS * rank, LOCAL_EXPERTS * (rank + 1))]  # fmt: skip
-            experts = SimpleNamespace(
+            if bf16_experts:
+                w13 = torch.empty(LOCAL_EXPERTS, 2 * INTER, MOE_HIDDEN, dtype=BF, device=dev)  # fmt: skip
+                w2 = torch.empty(LOCAL_EXPERTS, MOE_HIDDEN, INTER, dtype=BF, device=dev)
+                for k in range(LOCAL_EXPERTS):
+                    w13[k], w2[k] = expert_bf16(i, LOCAL_EXPERTS * rank + k, dev)
+                experts = SimpleNamespace(native_dropped=True, w13_weight=_param(w13), w2_weight=_param(w2))  # fmt: skip
+                local = []
+            else:
+                local = [expert_bytes(i, e, dev) for e in range(LOCAL_EXPERTS * rank, LOCAL_EXPERTS * (rank + 1))]  # fmt: skip
+            experts = experts if bf16_experts else SimpleNamespace(
                 native_dropped=False,
                 **{
                     n: _param(torch.stack([x[k] for x in local]))
@@ -632,7 +651,18 @@ def ref_ffn(w, layer, x, new, ids, weights, dev):
     xn = _rms(pooled, RMS_EPS, w.pre_exp).to(BF)
     xq = mx_dequant(xn.float())
     out = torch.zeros(rows, MOE_HIDDEN, dtype=F32, device=dev)
-    for e in sorted(set(ids.flatten().tolist())):
+    for e in sorted(set(ids.flatten().tolist())) if w.bf16_experts else ():
+        # SGLang's unquantized fused MoE: gate | up, SiLU(gate) up and the down sum each
+        # rounded to BF16
+        w13, w2 = (t.to(F64) for t in expert_bf16(layer, e, dev))
+        for t, s in (ids == e).nonzero().tolist():
+            gu = (xn[t].to(F64) @ w13.T).to(BF).float()
+            g, u = gu[:INTER], gu[INTER:]
+            mid = (g * torch.sigmoid(g) * u).to(BF).to(F64)
+            y = (mid @ w2.T).to(BF)
+            v = (y.float() * w.pen.float()).to(BF).float()
+            out[t] += float(weights[t, s]) / torch.sqrt(v.pow(2).mean() + POST_EPS) * v
+    for e in () if w.bf16_experts else sorted(set(ids.flatten().tolist())):
         w13, s13, w2, s2 = expert_bytes(layer, e, dev)
         d13, d2 = dequant(w13, s13), dequant(w2, s2)
         for t, s in (ids == e).nonzero().tolist():
@@ -660,7 +690,7 @@ def mailbox(runner, i, full, rows, q_len, step):
     from sgl_amd_mono.muse_spark.muse_tlx.kernels.muse_spark import layer
     from sgl_amd_mono.muse_spark.muse_tlx.kernels.plan import launch_tag
 
-    plan = layer.layer_plan(full, rows, q_len, True, False, False, layer.served_multi_req(full, rows, q_len))  # fmt: skip
+    plan = layer.layer_plan(full, rows, q_len, True, False, i in runner.bf16_layers, layer.served_multi_req(full, rows, q_len))  # fmt: skip
     tag = launch_tag(step, i)
     s = runner.scratch
 

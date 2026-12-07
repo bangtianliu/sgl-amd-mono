@@ -52,11 +52,13 @@ class LayerWeights:
     beta2: torch.Tensor  # FP32 [HIDDEN]
     in_gain: torch.Tensor  # FP32 [HIDDEN], the next layer's input norm
     cos_sin: torch.Tensor  # FP32 [positions, 64] (any table on a NoPE layer)
-    # (w13, w13 scales, w2, w2 scales): experts.prepare's, from the first bind
+    # (w13, w13 scales, w2, w2 scales): experts.prepare's (a BF16 EP layer's: its tiles and
+    # stand-in scales), from the first bind
     experts: tuple | None = None
 
     def kernel_args(self, *, h, a, seq_len, slot, page_table, table_stride, k_cache, v_cache, h_out, a_out, experts=None):  # fmt: skip
-        """The launch's ``(attn_ops, moe_ops)`` (MXFP4 experts).
+        """The launch's ``(attn_ops, moe_ops)`` (the experts: MXFP4 slices, or a BF16 EP
+        layer's tiles, ``runner.bf16_expert_tiles``).
         ``experts`` overrides ``self.experts`` (the build compiles on stand-ins)."""
         w13, w13s, w2, w2s = experts if experts is not None else self.experts
         attn_ops = (

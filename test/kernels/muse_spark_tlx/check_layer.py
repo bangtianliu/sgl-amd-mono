@@ -242,6 +242,18 @@ def sentinel_check(model, i, x, got, fails, what):
     print(f"SENTINEL {what} rank {rank}: mid max {mid_ulp:.3g} ulp, y max {y_ulp:.3g} ulp; " + "; ".join(lines[:4]), flush=True)  # fmt: skip
 
 
+def pre_route(w, case, h, a, cache, what):
+    """The launch's routing as the reference sees it before the launch: per rank, its local expert ids (the rows
+    that picked each) and their count. Collective."""
+    ids = ref_route(w, ffn_input(w, ref_attention_half(w, case, a, h, cache)["hp"]).to(BF))[0].cpu()
+    if dist.get_rank() == 0:
+        for r in range(TP):
+            local = {}
+            for row, e in (ids // LOCAL_EXPERTS == r).nonzero().tolist():
+                local.setdefault(int(ids[row, e]) % LOCAL_EXPERTS, []).append(row)
+            print(f"PREROUTE {what} rank {r}: {len(local)} local experts " + " ".join(f"{le}:{len(rs)}" for le, rs in sorted(local.items())), flush=True)  # fmt: skip
+
+
 def cell(runner, model, cpu, case, i, seed, fails, alone):
     """One (step, layer): the launch against the reference; with ``alone``, each request
     of a decode step against itself launched alone. Returns the rows' values (for the
@@ -252,6 +264,8 @@ def cell(runner, model, cpu, case, i, seed, fails, alone):
     what = f"{case.name} {kind}"
     h, a = inputs(case, seed, dev)
     before = [c.view(torch.uint8).clone() for c in model.caches[i]]
+    if OPTS.pre_route:
+        pre_route(w, case, h, a, model.caches[i], what)
     got = launch(runner, cpu, i, case, h, a)
     # no slot but the rows' changed
     keep = torch.ones(SLOTS, dtype=torch.bool, device=dev)
@@ -640,10 +654,12 @@ def main():
     ap.add_argument("--bf16-experts", action="store_true", help="the kernel layers' experts BF16 (as layers 0 and 61): the launch's expert-parallel path")  # fmt: skip
     ap.add_argument("--top-experts", action="store_true", help="bias the router to every rank's last local expert (ids 31, 63, .., 255): every row picks those 8")  # fmt: skip
     ap.add_argument("--sentinel", action="store_true", help="with --bf16-experts: the last local experts' last weights large, and every expert's mid / y checked elementwise")  # fmt: skip
+    ap.add_argument("--pre-route", action="store_true", help="before each launch: the reference's routing (pre-launch cache, so near ties may differ), per rank its local expert ids and their rows")  # fmt: skip
     ap.add_argument("--cold", action="store_true", help="with --time: also the median of N replays each after an L2 flush")  # fmt: skip
     ap.add_argument("--tap", type=int, default=0, help="1: also each cell as a DFlash2 capture launch (owned columns + the kernel's aux tap) against its whole-rows launch, bit for bit")  # fmt: skip
     args = ap.parse_args()
     OPTS.save, OPTS.no_ref, OPTS.sentinel = args.save, args.no_ref, args.sentinel
+    OPTS.pre_route = args.pre_route
     assert not args.sentinel or args.bf16_experts, "--sentinel checks the BF16 EP experts"
     widths = [int(x) for x in args.widths.split(",") if x]
     rank, dev, cpu = setup()

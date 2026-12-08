@@ -111,11 +111,11 @@ CODE_BASE = 192
 # once, and every CTA holds an attention task.
 GATE_BASE_FULL = 160
 
-# AOG (attention.aog_stage): a full verify layer's attention on attention-only CTAs 192 .. 255, AOG_SPLITS splits a
-# task. Every CTA still streams weights from entry (the stream is HBM-bound): qkvg on 0 .. 159 as before, the gate
-# in three stages, one task on each attention CTA (its q wait; the task's KV copies go out first) and two on each of
-# CTAs 160 .. 191. Only the front's bases differ: the tail's are untouched.
-AOG_ATTN_BASE = 192
+# AOG (attention.aog_stage): a full verify layer's attention on the last CTAs, AOG_SPLITS splits a task. Every CTA
+# still streams weights from entry (the stream is HBM-bound): qkvg on 0 .. 159 as before. With 64 attention CTAs
+# (192 .. 255) the gate is three stages, one task on each attention CTA (its q wait; the task's KV copies go out
+# first) and two on each of CTAs 160 .. 191; with 128 (128 .. 255) the gate is one task on each of CTAs 0 .. 127, off
+# the attention CTAs. Only the front's bases differ: the tail's are untouched.
 AOG_GATE2_BASE = 160
 
 
@@ -164,17 +164,19 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
         qg["gate"] = GATE_BASE_FULL
     abases = _bases(rows, nq, "head", "attn", "merge")
     if ag > 1:
-        abases["attn"] = AOG_ATTN_BASE
         attn_ctas = rows // chain * int(attention.KV_HEADS) * splits // ag
+        abases["attn"] = 256 - attn_ctas
         gate_tasks = qkvg.stages(qg, own_qkvg)[-1].tasks
-        g2 = (gate_tasks - attn_ctas) // 2
-        assert attn_ctas == 256 - AOG_ATTN_BASE and g2 * 2 + attn_ctas == gate_tasks, (attn_ctas, gate_tasks)
-        qg["gate"] = AOG_ATTN_BASE
-        front = qkvg.stages(qg, own_qkvg)[:-1] + (
-            Stage("gate", attn_ctas, AOG_ATTN_BASE, writes=("gate", )),
-            Stage("gate2", g2, AOG_GATE2_BASE, writes=("gate", )),
-            Stage("gate3", g2, AOG_GATE2_BASE, writes=("gate", )),
-        )
+        if attn_ctas == 64:
+            g2 = (gate_tasks - attn_ctas) // 2
+            assert g2 * 2 + attn_ctas == gate_tasks, (attn_ctas, gate_tasks)
+            gate = (Stage("gate", attn_ctas, 256 - attn_ctas, writes=("gate", )),
+                    Stage("gate2", g2, AOG_GATE2_BASE, writes=("gate", )),
+                    Stage("gate3", g2, AOG_GATE2_BASE, writes=("gate", )))
+        else:
+            assert attn_ctas == 128 and gate_tasks == 128, (attn_ctas, gate_tasks)
+            gate = (Stage("gate", gate_tasks, 0, writes=("gate", )), )
+        front = qkvg.stages(qg, own_qkvg)[:-1] + gate
     else:
         front = qkvg.stages(qg, own_qkvg)
     stages = ((Stage("code", CODE_TASKS, CODE_BASE), ) + front +

@@ -913,13 +913,13 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
 # --- attn, AOG: attention-only CTAs, AG splits a task -------------------------------------------------------------
 #
 # A full verify layer's attention can run as AG (``AOG_SPLITS``) of the splits above a task, on CTAs that hold no
-# weight task: warp group w (warps 2w, 2w + 1, 32 MFMA rows each) runs split ``s0 + w`` with its own softmax state
+# weight task: warp group w (NW / AG warps) runs split ``s0 + w`` with its own softmax state
 # (the ``[AG, QM, ...]`` key-group layouts of _group_keys, so a step needs no cross-warp reduction), and publishes
 # that split's ``part`` / ``lse`` words and flag exactly as attn_stage does: merge is unchanged. The task's page
 # table entries and its first ``NBUF`` steps' copies go out at the CTA's entry (aog_prologue), before the q poll and
 # any gate task on the CTA. A step is AOG_KW keys of every group's split.
 
-AOG_SPLITS = tl.constexpr(4)
+AOG_SPLITS = tl.constexpr(2)
 AOG_KW = tl.constexpr(64)
 AOG_NBUF = tl.constexpr(2)
 
@@ -1001,7 +1001,7 @@ def aog_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, k_ring, 
     NW: tl.constexpr = tlx.num_warps()
     G: tl.constexpr = AOG_SPLITS
     KW: tl.constexpr = AOG_KW
-    tl.static_assert(QM == 16 * (NW // 2) and NW == 2 * G, "AOG: 64 MFMA rows, two warps a split")
+    tl.static_assert(QM == 16 * (NW // 2) and NW % G == 0, "AOG: 64 MFMA rows, NW / G warps a split")
     KT: tl.constexpr = 16
     kv_dtype: tl.constexpr = k_cache.dtype.element_ty
     cl: tl.constexpr = _copy_layout(NW, kv_dtype.primitive_bitwidth, [G * KW, HEAD])

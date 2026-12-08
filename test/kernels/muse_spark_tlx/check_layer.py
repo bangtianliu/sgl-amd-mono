@@ -481,12 +481,13 @@ MULTI_Z_ULP = bound("multi_z_ulp", 8)
 # chain1's MoE half against each request alone. The router takes one row (``_router_row``)
 # or rows in pairs (``_router_rows``, every launch of more than one row), each its own
 # FP32 reduction order, so a row's logits and route weights differ by FP32 ULPs from the
-# row launched alone (measured <= 3; bound 4). The experts' weighted sum then rounds to
+# row launched alone (measured <=3 random logits; --top-experts near-ties: fb 4, u198 5;
+# bound 8). The experts' weighted sum then rounds to
 # BF16 and may round the other way: at most a BF16 ULP of the row's scale in the next
 # attention input (measured 0.25), and in the FP32 residual, a BF16 ULP's worth (2^16
 # FP32 ULPs) at the row's scale (measured 1.7e4). (ULPs at the row's scale,
 # ``scaled_ulps``.)
-CHAIN1_MOE_ULP = {"weights": bound("chain1_weights_ulp", 4), "h": bound("chain1_h_ulp", 2**16), "a": bound("chain1_a_ulp", 1)}  # fmt: skip
+CHAIN1_MOE_ULP = {"weights": bound("chain1_weights_ulp", 8), "h": bound("chain1_h_ulp", 2**16), "a": bound("chain1_a_ulp", 1)}  # fmt: skip
 # The launch's outputs against the reference, by output: (figure, bound). Each is SGLang's
 # rounding against the launch's, measured over the sweep (widths 1-16, verify 8, both
 # layer kinds, every rank, four seed sets: the least cosine / largest figure) with margin:

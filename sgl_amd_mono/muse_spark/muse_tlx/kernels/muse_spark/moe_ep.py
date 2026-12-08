@@ -307,4 +307,4 @@ def _dn_put(mb, out, block, pick, routed, R: tl.constexpr, RANK: tl.constexpr):
     ok = pin(tl.reshape(tl.broadcast_to(routed[:, None], [RP, 8]), [RP, 8]), WL)
     owner = block // (OWNED_OUT // 16)
     at = mb.row_offset(row) + ((RANK * TOP_K + pk) * OWNED_OUT + (block % (OWNED_OUT // 16)) * 16) // 2 + p
-    mb.put_peer_pinned("rr", owner, at, word, WL, mask=ok & (row < R))
+    mb.put_peer_pinned("rr", owner, at, word, WL, mask=ok & (row < R), EACH=True)  # rows r, r + 8 a thread at 16

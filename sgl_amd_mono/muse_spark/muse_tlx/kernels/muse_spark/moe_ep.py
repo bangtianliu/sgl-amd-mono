@@ -208,7 +208,9 @@ def _ug_epilogue(mb, out, task, pick, routed, le, R: tl.constexpr):
     RP: tl.constexpr = out.shape[0]
     nw: tl.constexpr = tlx.num_warps()
     o3 = tl.reshape(out, [RP, 2, 16])
-    half = tl.arange(0, 2)[None, :, None]
+    # the halves' index at o3's full shape: stock u's ``tl.where`` does not broadcast a [1, 2, 1] condition
+    # against o3's linear layout (arith.select shape error)
+    half = tl.broadcast_to(tl.arange(0, 2)[None, :, None], [RP, 2, 16])
     gate = tl.sum(tl.where(half == 0, o3, 0.0), axis=1)
     up = tl.sum(tl.where(half == 1, o3, 0.0), axis=1)
     gate = gate.to(tl.bfloat16).to(tl.float32)

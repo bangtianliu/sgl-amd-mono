@@ -146,11 +146,12 @@ def _exr_parts(rows: int, next_qkvg: bool) -> int:
 
 
 def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: bool, bf16_experts: bool,
-               multi_req: bool = False, kv_page: int = 16) -> Plan:
+               multi_req: bool = False, kv_page: int = 16, warm_next: bool = False) -> Plan:
     """The plan of one layer's launch: ``rows`` rows of requests of ``chain`` tokens. ``own_qkvg``: the launch
     computes its own projection (else it reads one, ``proj_in``); ``next_qkvg``: it also runs the next layer's
     (qnext). ``multi_req`` (``chain`` 1): the rows are one-token requests whose attn tasks are shared out over the
-    rows by their keys (``attention.stages(..., multi_req=True)``, :func:`attn_splits`)."""
+    rows by their keys (``attention.stages(..., multi_req=True)``, :func:`attn_splits`). ``warm_next``: the launch
+    has a next kernel layer, whose q | k | v rows it warms into the MALL (MWT)."""
     if not 1 <= rows <= MAX_ROWS or rows % chain:
         raise ValueError(f"a launch serves 1 to {MAX_ROWS} rows of requests of {chain}, got {rows}")
     if next_qkvg and rows == 1:
@@ -182,6 +183,11 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
         front = qkvg.stages(qg, own_qkvg)[:-1] + gate
     else:
         front = qkvg.stages(qg, own_qkvg)
+    # MWT (8 or 16 rows of verify requests on the FP8 serving cache, MXFP4 experts, with a next kernel layer): on the
+    # unpool CTAs (64 .. 191), after their ex2 task and before their unpool task, which waits for comb2's rows (at
+    # least the comb1 hop, 6-7 us after the last ex2): their 160 KiB of touches fit that wait.
+    mwt = rows in (8, 16) and chain == 8 and own_qkvg and not nq and kv_page == 16 and not bf16_experts and warm_next
+    mw = qkvg.mw_stages(_bases(rows, nq, "unpool")["unpool"]) if mwt else ()
     stages = ((Stage("code", CODE_TASKS, CODE_BASE), ) + front +
               attention.stages(abases, splits, rows, chain, own_qkvg, multi_req, ag) +
               attn_tail.stages(_bases(rows, nq, "oproj", "tail"), rows) +
@@ -189,7 +195,7 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
               moe_pool.stages(_bases(rows, nq, "pool"), rows) +
               (moe_ep.stages(_bases(rows, nq, "slt", "xb", "ug", "dn"), rows) if bf16_experts else
                moe_experts.stages(_bases(rows, nq, *_expert_stages(rows)), rows, _exr_parts(rows, next_qkvg),
-                                  bf16_experts)) +
+                                  bf16_experts)) + mw +
               moe_tail.stages(_bases(rows, nq, "comb", "unpool", "out"), rows, 8 if next_qkvg else 16, next_qkvg,
                               bf16_experts) +
               (qkvg.next_stages(_bases(rows, nq, "qnext")) if next_qkvg else ()))
@@ -341,6 +347,11 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
         loads2 = moe_experts.ex2_issue(mb, task2, active2, e2, w2, w2s, s2_we, s2_se, s2_lin, s2_nb)
         if active2:
             moe_experts.ex2_finish(mb, task2, loads2, e2, union, w2, w2s, s2_we, s2_se, s2_lin, s2_nb, RANK)
+    # MWT: the next layer's q | k | v rows into the MALL (w_next), on the unpool CTAs between ex2 and unpool.
+    if schedule.has_stage(PLAN, "mw"):
+        task, active = schedule.stage_task(PLAN, "mw")
+        if active:
+            qkvg.mw_stage(task, w_next, scratch, layer < 0)
     task, active = schedule.stage_task(PLAN, "comb1")
     if active:
         moe_tail.comb_stages(mb, task, pen_gain, RANK, BF16_EXPERTS)
@@ -360,25 +371,28 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
 
 def launch_layer(scratch, step, layer, bases, attn_ops, moe_ops, tap, tap_slot, proj_in, proj_out, next_qkvg,
                  rank: int, full: bool, rows: int, chain: int, whole_rows: bool, bf16_experts: bool,
-                 compile_only: bool, multi_req: bool | None = None, kv_page: int = 64, window: int = WINDOW):
+                 compile_only: bool, multi_req: bool | None = None, kv_page: int = 64, window: int = WINDOW,
+                 warm_next=None):
     """Compile layer ``layer``'s launch (``warmup``), then, unless ``compile_only``, launch it with the binary's code
     range. ``proj_in``, ``proj_out`` and ``next_qkvg``: the fused next-layer QKV projection, ``None`` without it.
 
     ``multi_req``: ``rows`` one-token requests, ``chain`` 1 (see :func:`layer_plan`; ``None``: the per-kind mode,
     :func:`served_multi_req`). ``kv_page``: tokens a KV page, 64 (BF16 cache) or 16 (SGLang's FP8 e4m3 serving
-    cache). ``window``: a sliding layer's attended keys, its own included (SGLang's ``sliding_window - 1``, 2047)."""
+    cache). ``window``: a sliding layer's attended keys, its own included (SGLang's ``sliding_window - 1``, 2047).
+    ``warm_next``: the next kernel layer's fused weight, warmed into the MALL by a verify launch (MWT), or None."""
     if multi_req is None:
         multi_req = served_multi_req(full, rows, chain)
     if kv_page not in (64, 16) or (kv_page == 16 and attn_ops[6].dtype != torch.float8_e4m3fn):
         raise ValueError("kv_page: 64, or 16 with an FP8 e4m3 cache")
-    plan = layer_plan(full, rows, chain, proj_in is None, proj_out is not None, bf16_experts, multi_req, kv_page)
+    plan = layer_plan(full, rows, chain, proj_in is None, proj_out is not None, bf16_experts, multi_req, kv_page,
+                      warm_next is not None)
     if tap is None:
         tap_args = (attn_ops[0], 0, 0)
     else:
         tap_args = (tap, tap_slot * tap.shape[2], tap.stride(0))
     proj_args = (scratch.view(torch.int32) if proj_in is None else proj_in,
                  scratch.view(torch.int32) if proj_out is None else proj_out,
-                 attn_ops[0] if next_qkvg is None else next_qkvg)
+                 next_qkvg if next_qkvg is not None else attn_ops[0] if warm_next is None else warm_next)
 
     def kernel_args(code):
         return (scratch, step, layer, bases, attn_ops, moe_ops, *tap_args, *code, *proj_args, plan.key, rank,

@@ -10,6 +10,8 @@ The rank's BF16 weight is ``[2304, 8192]``: 144 blocks of 16 rows. A task takes 
   tasks publish as plain words (``moe_tail``); their partial sums go to global memory, where the next launch's head
   and attention tasks read them with plain loads instead of polling ``qkvg``. That launch has no qkvg stage: its
   attention starts at once.
+* mw, 128 tasks (verify launches of 8 or 16 rows on the FP8 serving cache): the next layer's q | k | v rows warmed
+  into the MALL in this launch's tail, on the unpool CTAs between their ex2 and unpool tasks (:func:`mw_stage`).
 
 A task issues its weight loads first, then reads its K half of the attention input rows that the previous launch
 wrote, and publishes its 16 FP32 partial sums per row. A consumer adds the two halves and rounds the sum to BF16
@@ -25,6 +27,7 @@ import triton.language.extra.tlx as tlx
 
 from .. import bf16, schedule
 from .._tlx import barrier, glayout, lanes
+from ..glayouts import blocked, pin
 from ..plan import Stage, placement
 from .dims import GATE_ROW, HIDDEN, QKVG
 
@@ -48,6 +51,40 @@ def stages(bases: dict[str, int], own: bool) -> tuple[Stage, ...]:
     qkv, gate = placement(bases, ("qkvg", "gate"))
     return ((Stage("qkvg", int(KSPLIT * QKV_BLOCKS), qkv, writes=("qkvg", )), ) if own else
             ()) + (Stage("gate", int(KSPLIT * GATE_BLOCKS), gate, writes=("gate", )), )
+
+
+# MWT: the next layer's q | k | v rows warmed into the MALL in this launch's tail, so its front reads them from the
+# MALL instead of HBM, and only the tail's few MB stream between the warm and that read. Rows 0 .. 1279 are blocks
+# 0 .. 79, one contiguous 21 MB (a block's 16 rows x K sit together). A task reads one dword of every 128-byte line
+# of its share and drops the values (no numerics change). The tasks run on the unpool CTAs after their ex2 task
+# (``layer.layer_plan``): their unpool task first waits for comb2's rows, longer than the touches take.
+MW_TASKS = 128
+MW_LINES = tl.constexpr(int(GATE_ROW) * int(HIDDEN) * 2 // 128 // MW_TASKS)  # 1280
+assert int(MW_LINES) * MW_TASKS * 128 == int(GATE_ROW) * int(HIDDEN) * 2
+
+
+def mw_stages(base: int) -> tuple[Stage, ...]:
+    """MW, :data:`MW_TASKS` tasks from ``base``."""
+    return (Stage("mw", MW_TASKS, base), )
+
+
+@triton.jit
+def mw_stage(task, w, sink, never):
+    """MW task ``task`` (:func:`mw_stages`): read one dword of each of the :data:`MW_LINES` 128-byte lines of its
+    share of the next layer's q | k | v rows (``w``: its fused weight, BF16 ``[2304, 8192]`` in 16-row blocks).
+    ``sink``: an int64 buffer the values would go to, ``never``: a runtime false (the masked store keeps the loads,
+    and the CTA waits for them before it moves on)."""
+    wd = w.to(tl.pointer_type(tl.int32), bitcast=True)
+    NW: tl.constexpr = tlx.num_warps()
+    L: tl.constexpr = blocked([4], [64], [NW], [0])
+    BLOCK: tl.constexpr = NW * 64 * 4
+    i = pin(tl.arange(0, BLOCK), L)
+    acc = pin(tl.zeros([BLOCK], tl.int32), L)
+    for k in tl.static_range(0, MW_LINES, BLOCK):
+        line = k + i
+        at = (task * MW_LINES + line).to(tl.int64) * 32
+        acc = pin(acc ^ pin(tl.load(wd + at, mask=line < MW_LINES, other=0), L), L)
+    tl.store(sink + i, acc.to(tl.int64), mask=(i < 16) & never)
 
 
 def next_stages(bases: dict[str, int]) -> tuple[Stage, ...]:

@@ -619,6 +619,8 @@ class MuseTlxRunner:
         of (``None``: no tap)."""
         layer, _ = self._kernels()
         attn_ops, moe_ops = ops
+        # MWT: a launch with a next kernel layer (part rows out) warms that layer's q | k | v rows into the MALL
+        nxt = None if whole else self.layers.get(i + 1)
         return layer.launch_layer(
             self.scratch, self.step, i, self.peers.addresses, attn_ops, moe_ops,
             tap, tap_slot,  # a DFlash2 tap: the launch stores bf16(h'') into the aux slot
@@ -628,6 +630,7 @@ class MuseTlxRunner:
             compile_only,
             multi_req=None,  # the per-kind mode (layer.served_multi_req)
             kv_page=self.kv[1], window=self.kv[2],
+            warm_next=None if nxt is None else nxt.qkvg,
         )  # fmt: skip
 
     def _layers_of(self, key: tuple) -> list:

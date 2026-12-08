@@ -26,6 +26,7 @@ import dataclasses
 import os
 import sys
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 import torch.distributed as dist
@@ -201,6 +202,18 @@ def _norm(t):
     return SimpleNamespace(_effective_weight_cache=t)
 
 
+class FinalNorm:
+    """The model's final norm as ``MuseSpark1xRMSNorm``: its cached effective weight (the
+    pack reads it) and its forward, ``F.rms_norm`` with that weight (the runner's final norm
+    after the last kernel layer, ``MuseTlxRunner._final_norm``)."""
+
+    def __init__(self, t):
+        self._effective_weight_cache = t
+
+    def __call__(self, x):
+        return F.rms_norm(x, (HIDDEN,), self._effective_weight_cache, RMS_EPS).to(x.dtype)
+
+
 @dataclasses.dataclass
 class Weights:
     """One kernel layer's weights for the reference: this rank's q | k | v | gate and
@@ -232,15 +245,21 @@ class Model:
     attributes), and the kernel layers' ``Weights``. ``bf16_experts``: the kernel layers'
     experts BF16 (as SGLang's layers 0 and 61), the launch's EP path (``moe_ep``).
     ``top_experts``: the router's bias +1 on every rank's last local expert (ids 31, 63, .., 255),
-    so every row picks those 8 (the highest expert offsets of every rank's weights)."""
+    so every row picks those 8 (the highest expert offsets of every rank's weights).
+    ``ends``: every layer a kernel layer, as served: layer 0 full and layer 3 sliding with BF16
+    EP experts (SGLang's layers 0 and 61), 1 sliding and 2 full MXFP4 between them, and the
+    final norm after layer 3 (``final_norm``, the runner's FFN boundary of its last layer)."""
 
-    def __init__(self, rank, dev, bf16_experts=False, top_experts=False, sentinel=False):
-        self.rank, self.dev = rank, dev
+    def __init__(self, rank, dev, bf16_experts=False, top_experts=False, sentinel=False, ends=False):
+        self.rank, self.dev, self.ends = rank, dev, ends
         table = cos_sin(dev)
         self.weights = {}
         self.modules = []
+        self.full_layers = {0, FULL} if ends else {FULL, LAYERS - 1}
+        kernel = range(LAYERS) if ends else (SLIDING, FULL)
         for i in range(LAYERS):
-            full = i in (FULL, LAYERS - 1)
+            full = i in self.full_layers
+            bf = bf16_experts or (ends and i in (0, LAYERS - 1))  # this layer's experts BF16 EP
             gc = gen(dev, 1000 * i)  # replicated across the ranks
             gr = gen(dev, 1000 * i + 100 + rank)  # this rank's TP shard
             attn = SimpleNamespace(
@@ -254,7 +273,7 @@ class Model:
             )
             m = SimpleNamespace(self_attn=attn)
             self.modules.append(m)
-            if i not in (SLIDING, FULL):
+            if i not in kernel:
                 continue
             w = Weights(
                 full=full,
@@ -274,7 +293,7 @@ class Model:
                 alpha2=torch.rand(HIDDEN, generator=gc, device=dev) * 0.5 + 0.5,
                 beta2=torch.rand(HIDDEN, generator=gc, device=dev) * 0.5,
                 cos_sin=table,
-                bf16_experts=bf16_experts,
+                bf16_experts=bf,
                 sentinel=sentinel,
             )
             if top_experts:
@@ -282,7 +301,7 @@ class Model:
             self.weights[i] = w
             attn.qkv_proj = SimpleNamespace(weight=w.qkvg)
             attn.o_proj = SimpleNamespace(weight=w.o)
-            if bf16_experts:
+            if bf:
                 w13 = torch.empty(LOCAL_EXPERTS, 2 * INTER, MOE_HIDDEN, dtype=BF, device=dev)  # fmt: skip
                 w2 = torch.empty(LOCAL_EXPERTS, MOE_HIDDEN, INTER, dtype=BF, device=dev)
                 for k in range(LOCAL_EXPERTS):
@@ -291,7 +310,7 @@ class Model:
                 local = []
             else:
                 local = [expert_bytes(i, e, dev) for e in range(LOCAL_EXPERTS * rank, LOCAL_EXPERTS * (rank + 1))]  # fmt: skip
-            experts = experts if bf16_experts else SimpleNamespace(
+            experts = experts if bf else SimpleNamespace(
                 native_dropped=False,
                 **{
                     n: _param(torch.stack([x[k] for x in local]))
@@ -317,10 +336,13 @@ class Model:
             m.post_feedforward_residual_gate = SimpleNamespace(
                 _alpha=w.alpha2, _beta=w.beta2
             )
+        self.final_norm = FinalNorm((1 + randn(gen(dev, 999_999), HIDDEN, scale=0.1, dtype=F32)).to(BF))  # fmt: skip
         for i, w in self.weights.items():
-            w.next_in = self.modules[
-                i + 1
-            ].self_attn.pre_attn_norm._effective_weight_cache
+            w.next_in = (
+                self.modules[i + 1].self_attn.pre_attn_norm
+                if i + 1 < LAYERS
+                else self.final_norm
+            )._effective_weight_cache
         # each layer's K / V caches; the kernel layers' are the size of a server's
         self.caches = {
             i: tuple(
@@ -338,18 +360,22 @@ class Model:
         self.full_to_swa = torch.zeros(SLOTS, dtype=torch.int64, device=dev)
 
     def runner(self, cpu_group, kv=None):
-        """A ``MuseTlxRunner`` over these modules (FP8 e4m3 caches in 16-key pages)."""
-        return R.MuseTlxRunner(
-            modules=self.modules, boundaries=[None] * LAYERS, rank=self.rank, npes=TP,
-            cpu_group=cpu_group, device=self.dev, device_group=dist.group.WORLD,
-            kv=kv or R.kv_format("fp8_e4m3", PAGE),
-        )  # fmt: skip
+        """A ``MuseTlxRunner`` over these modules (FP8 e4m3 caches in 16-key pages): kernel
+        layers 1 and 2 (``BF16_MONO`` off), or with ``ends`` all four, the last one's FFN
+        boundary giving the final norm."""
+        last = SimpleNamespace(_pre_norm=self.final_norm) if self.ends else None
+        with mock.patch.object(R, "BF16_MONO", self.ends):
+            return R.MuseTlxRunner(
+                modules=self.modules, boundaries=[None] * (LAYERS - 1) + [last], rank=self.rank,
+                npes=TP, cpu_group=cpu_group, device=self.dev, device_group=dist.group.WORLD,
+                kv=kv or R.kv_format("fp8_e4m3", PAGE),
+            )  # fmt: skip
 
     def pool(self):
         """SGLang's SWAKVPool as the runner's ``bind`` reads it."""
         return SimpleNamespace(
             layers_mapping={
-                i: (i, not (i in (FULL, LAYERS - 1))) for i in range(LAYERS)
+                i: (i, i not in self.full_layers) for i in range(LAYERS)
             },
             get_kv_buffer=lambda lid: self.caches[lid],
             full_to_swa_index_mapping=self.full_to_swa,
@@ -464,15 +490,19 @@ def fill(model, case, seed):
     and last attended cached key's V +-``EDGE_V``. The SWA map of every key. Random per
     rank: each holds its own two KV heads."""
     g = gen(model.dev, seed + 7919 * model.rank)
-    for i in (SLIDING, FULL):
+    # the kernel layers, full ones first (without ``ends``: FULL, SLIDING, the draws' order)
+    layers = sorted(model.weights, key=lambda i: (not model.weights[i].full, i))
+    for i in layers:
         for c in model.caches[i]:
             c.view(torch.uint8).fill_(POISON_BITS)
     swa_map(case, model.full_to_swa)
     for r, length in enumerate(case.lens):
         first_row = length - case.q_len  # the step's first row's position
         fs, ss = key_slots(case, r, False), key_slots(case, r, True)
-        for i, slots in ((FULL, fs), (SLIDING, ss)):
-            lo = 0 if i == FULL else max(0, first_row - (WINDOW - 1))
+        for i in layers:
+            full = model.weights[i].full
+            slots = fs if full else ss
+            lo = 0 if full else max(0, first_row - (WINDOW - 1))
             k, v = (c.view(torch.uint8) for c in model.caches[i])
             k[slots[lo:first_row]] = randn(g, first_row - lo, LOCAL_KV_HEADS, HEAD_DIM, dtype=F32).to(FP8).view(torch.uint8)  # fmt: skip
             v[slots[lo:first_row]] = randn(g, first_row - lo, LOCAL_KV_HEADS, HEAD_DIM, scale=1.5, dtype=F32).to(FP8).view(torch.uint8)  # fmt: skip

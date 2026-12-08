@@ -50,7 +50,7 @@ class LayerWeights:
     post_gain: torch.Tensor  # FP32 [HIDDEN], post-FFN norm
     alpha2: torch.Tensor  # FP32 [OWNED]
     beta2: torch.Tensor  # FP32 [HIDDEN]
-    in_gain: torch.Tensor  # FP32 [HIDDEN], the next layer's input norm
+    in_gain: torch.Tensor  # FP32 [HIDDEN], the next layer's input norm (the final norm after the last)
     cos_sin: torch.Tensor  # FP32 [positions, 64] (any table on a NoPE layer)
     # (w13, w13 scales, w2, w2 scales): experts.prepare's (a BF16 EP layer's: its tiles and
     # stand-in scales), from the first bind
@@ -97,10 +97,11 @@ def _gain(module, i: int, what: str, copies: dict) -> torch.Tensor:
 
 
 def pack_layer(
-    layer, next_layer, i: int, rank: int, cos_sin, copies: dict
+    layer, next_norm, i: int, rank: int, cos_sin, copies: dict
 ) -> LayerWeights:
-    """Pack decoder layer ``i`` (``layer``; ``next_layer``'s input norm folds into the
-    output) for rank ``rank``. ``cos_sin``: a rotary table for a NoPE layer."""
+    """Pack decoder layer ``i`` (``layer``; ``next_norm``, its FFN boundary's norm, folds
+    into the output: the next layer's input norm, or the final norm after the last layer)
+    for rank ``rank``. ``cos_sin``: a rotary table for a NoPE layer."""
     attn, moe = layer.self_attn, layer.mlp
     own = slice(rank * OWNED, (rank + 1) * OWNED)
     pool_own = slice(rank * POOL_OWNED, (rank + 1) * POOL_OWNED)
@@ -135,9 +136,7 @@ def pack_layer(
             ).contiguous(),  # fmt: skip
             alpha2=alpha2[own],
             beta2=beta2,
-            in_gain=_gain(
-                next_layer.self_attn.pre_attn_norm, i, "next pre_attn_norm", copies
-            ).contiguous(),  # fmt: skip
+            in_gain=_gain(next_norm, i, "next pre_attn_norm", copies).contiguous(),
             cos_sin=(
                 attn.rotary_emb.cos_sin_cache.data
                 if attn.rotary_emb is not None

@@ -206,7 +206,7 @@ def test_kernels_on_need_the_builds_kv_format():
 
 def test_stage_zero_runs_every_layer_on_sglang():
     r, modules = _runner(use_kernels=False)
-    assert r.kernel_layers == frozenset({1, 2}) and r.variants(8, 8) == set()
+    assert r.kernel_layers == frozenset(range(4)) and r.variants(8, 8) == set()
     r.precompile(8, 8)
     for i in range(4):
         out = r.launch(

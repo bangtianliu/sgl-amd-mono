@@ -122,11 +122,18 @@ def test_a_page_table_is_int32_unit_stride_rows_of_the_layers_pool():
 
 # ------------------------------------------------------------------ residual ownership
 def test_whole_rows_at_sglangs_layers_draft_taps_and_check_mode():
-    layers = frozenset(range(1, 61))
+    layers = R.kernel_layer_ids(62, ends=False)
+    assert layers == frozenset(range(1, 61))
     assert not R.whole_rows(1, layers, checked=False)
     assert R.whole_rows(60, layers, checked=False)  # layer 61 is SGLang's
     assert R.whole_rows(30, layers, checked=True)
     assert R.owned(3) == slice(3072, 4096)
+    # BF16_MONO (the default): every layer a kernel layer, whole rows at the last only
+    layers = R.kernel_layer_ids(62, ends=True)
+    assert layers == frozenset(range(62))
+    assert not R.whole_rows(0, layers, checked=False)
+    assert not R.whole_rows(60, layers, checked=False)
+    assert R.whole_rows(61, layers, checked=False)
 
 
 class _Layer:
@@ -146,9 +153,10 @@ class _Layer:
         return stream + 1000 * self.i, torch.full_like(kw["attn_input"], self.i), None
 
 
-def _kernel_runner(layers=6, rows=8, check=False):
+def _kernel_runner(layers=6, rows=8, check=False, ends=False, boundaries=None):
     """A runner with the kernels on and its build stubbed: layers 0 and ``layers - 1``
-    SGLang's, the rest kernel layers alternating sliding (even) and full (odd)."""
+    SGLang's (``ends``: kernel layers too, ``BF16_MONO``), the rest kernel layers
+    alternating sliding (even) and full (odd)."""
     modules = [_Layer(i, 2047 if i % 2 == 0 else -1) for i in range(layers)]
 
     def fake_pack(self, copies):
@@ -164,12 +172,13 @@ def _kernel_runner(layers=6, rows=8, check=False):
     with (
         mock.patch.object(R, "USE_KERNELS", True),
         mock.patch.object(R, "CHECK", check),
+        mock.patch.object(R, "BF16_MONO", ends),
         mock.patch.object(R.MuseTlxRunner, "_pack_layers", fake_pack),
         mock.patch.object(R.MuseTlxRunner, "_scratch_bytes", lambda self: 1024),
         mock.patch("sgl_amd_mono.common.peer.PeerBuffer", return_value=peers),
     ):
         r = R.MuseTlxRunner(
-            modules=modules, boundaries=[None] * layers, rank=1, npes=8,
+            modules=modules, boundaries=boundaries or [None] * layers, rank=1, npes=8,
             cpu_group=None, device="cpu", kv=R.kv_format("fp8_e4m3", 16),
         )  # fmt: skip
     # bind: one SWA pool and one full pool of 64 slots, fp8 [*, 2, 64]
@@ -257,6 +266,89 @@ def test_the_residual_stays_owned_between_kernel_layers(rows):
     assert calls[3]["h"].data_ptr() == calls[2]["h_out"].data_ptr()
     # layer 5 (SGLang's) got layer 4's whole rows and attention input
     assert modules[5].calls == 1 and modules[0].calls == 1
+
+
+class _FinalNorm:
+    """The model's final norm (``MuseSpark1xRMSNorm``) as the last FFN boundary holds it;
+    records its inputs."""
+
+    def __init__(self):
+        self.seen = []
+
+    def __call__(self, x):
+        self.seen.append(x.clone())
+        return (x.float() * 2).to(torch.float32)  # the runner rounds the norm's output to bf16
+
+
+def test_bf16_mono_runs_the_ends_in_the_launch_and_sglangs_final_norm_after_it():
+    """SGLANG_AMD_MONO_MUSE_BF16_MONO: layer 0 takes the embedding's whole rows (its owned
+    columns) and hands owned columns on; the last layer writes whole rows, and its next
+    input is the final norm (the last FFN boundary's) of the stream rounded to bf16, as
+    SGLang's boundary computes it; no SGLang layer runs."""
+    rows, n = 8, 6
+    final = _FinalNorm()
+    bounds = [None] * (n - 1) + [SimpleNamespace(_pre_norm=final)]
+    r, modules, batch = _kernel_runner(layers=n, rows=rows, ends=True, boundaries=bounds)
+    assert r.kernel_layers == frozenset(range(n)) and not r.bf16_layers
+    calls = []
+    stream = torch.full((rows, R.HIDDEN), 0.3)
+    attn = torch.zeros(rows, R.HIDDEN, dtype=torch.bfloat16)
+    with mock.patch.object(r, "_launch_layer", side_effect=_fake_kernel(calls)):
+        for i in range(n):
+            stream_in = stream
+            stream, attn = r.launch(
+                i=i, rows=rows, q_len=rows, positions=None, forward_batch=batch,
+                stream=stream, attn_input=attn, pre_norm_dtype=torch.bfloat16 if i == n - 1 else None,
+            )  # fmt: skip
+            if i < n - 1:
+                assert stream is stream_in and r._owned is not None
+        r.end_step()
+    assert [c["i"] for c in calls] == list(range(n)) and not any(m.calls for m in modules)
+    assert [c["whole"] for c in calls] == [False] * (n - 1) + [True]
+    # layer 0 reads its columns of the embedding's rows; layer 1 layer 0's owned columns in place
+    assert calls[0]["h_val"].eq(0.3).all()
+    assert calls[1]["h"].data_ptr() == calls[0]["h_out"].data_ptr()
+    # the last launch wrote whole rows into the caller's stream; the norm read them in bf16
+    assert torch.equal(stream, torch.full_like(stream, float(n - 1)))
+    assert len(final.seen) == 1 and final.seen[0].dtype == torch.bfloat16
+    assert attn.dtype == torch.bfloat16 and torch.equal(attn, torch.full_like(attn, 2.0 * (n - 1)))  # fmt: skip
+    # without pre_norm_dtype (not the model's last layer): the launch's own next input
+    assert calls[-1]["a_out"].eq(n - 1).all()
+
+
+def test_the_pack_folds_the_ffn_boundarys_norm():
+    """A layer's output norm is its FFN boundary's (SGLang's: the next layer's input norm,
+    the final norm after the last layer), else the next layer's input norm; the last layer
+    needs the boundary."""
+    r, modules, _ = _kernel_runner(layers=4)
+    for m in modules:
+        m.self_attn.pre_attn_norm = SimpleNamespace(name=f"in{m.i}")
+    assert r._next_norm(1).name == "in2"
+    final = SimpleNamespace(name="final")
+    r.boundaries = [SimpleNamespace(_pre_norm=SimpleNamespace(name=f"b{i}")) for i in range(3)] + [SimpleNamespace(_pre_norm=final)]  # fmt: skip
+    assert r._next_norm(1).name == "b1" and r._next_norm(3) is final
+    r.boundaries = [None] * 4
+    with pytest.raises(RuntimeError, match="final norm"):
+        r._next_norm(3)
+
+
+def test_bf16_mono_off_keeps_the_ends_on_sglang_and_bf16_layers_are_detected():
+    """BF16_MONO off: layers 0 and n - 1 on SGLang's layer (FlyDSL's switch); on, the
+    BF16-expert ends are the EP launch's (``bf16_layers``)."""
+    def bf16_layer(i):
+        m = _Layer(i, -1)
+        m.mlp = SimpleNamespace(experts=SimpleNamespace(w13_weight=torch.zeros(1, dtype=torch.bfloat16)))  # fmt: skip
+        return m
+
+    assert R.bf16_experts(bf16_layer(0)) and not R.bf16_experts(_Layer(1, -1))
+    for ends, want in ((False, set()), (True, {0, 5})):
+        modules = [bf16_layer(i) if i in (0, 5) else _Layer(i, -1) for i in range(6)]
+        with (
+            mock.patch.object(R, "USE_KERNELS", False),
+            mock.patch.object(R, "BF16_MONO", ends),
+        ):
+            r = R.MuseTlxRunner(modules=modules, boundaries=[None] * 6, rank=0, npes=8, cpu_group=None, device="cpu")  # fmt: skip
+        assert r.kernel_layers == R.kernel_layer_ids(6, ends) and r.bf16_layers == want
 
 
 def test_check_mode_makes_every_launch_write_whole_rows():
@@ -719,6 +811,7 @@ def _construct(modules, use_kernels):
     peers = SimpleNamespace(bytes=torch.zeros(1 << 12, dtype=torch.uint8), addresses=torch.zeros(1, dtype=torch.int64))  # fmt: skip
     with (
         mock.patch.object(R, "USE_KERNELS", use_kernels),
+        mock.patch.object(R, "BF16_MONO", False),
         mock.patch.object(R.MuseTlxRunner, "_pack_layers", lambda self, c: {i: SimpleNamespace(experts=None) for i in self.kernel_layers}),
         mock.patch.object(R.MuseTlxRunner, "_scratch_bytes", lambda self: 1024),
         mock.patch("sgl_amd_mono.common.peer.PeerBuffer", return_value=peers),
@@ -940,7 +1033,7 @@ def test_pack_layer_takes_the_ranks_rows_and_columns():
         post_attention_residual_gate=_gate(4),
         post_feedforward_residual_gate=_gate(5),
     )
-    nxt = SimpleNamespace(self_attn=SimpleNamespace(pre_attn_norm=_norm(R.HIDDEN, 5.0)))
+    nxt = _norm(R.HIDDEN, 5.0)  # the FFN boundary's norm: the next layer's input norm
     rank = 5
     own, pool_own = slice(5120, 6144), slice(2560, 3072)
     p = pack.pack_layer(layer, nxt, 7, rank, None, {})

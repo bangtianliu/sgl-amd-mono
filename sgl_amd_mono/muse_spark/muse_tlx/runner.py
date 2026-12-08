@@ -7,8 +7,10 @@ input, and hands on the next pair. Layers 1-60 run one persistent launch each of
 TLX layer kernel (``kernels/``, vendored): q | k | v | gate, the KV write and the
 attention over the cache, o_proj with its TP reduction, the residual
 gate, the router and top-8, the pooler, the MXFP4 experts on this rank's slices of every
-expert, the unpooler and the FFN boundary. Layers 0 and 61 (bf16 experts) run SGLang's
-own layer.
+expert, the unpooler and the FFN boundary. Layers 0 and 61 (BF16 experts) run the same
+launch with the rank's 32 whole experts (EP, ``moe_ep``); the last one writes whole rows and
+SGLang's final norm follows it (``launch``). ``SGLANG_AMD_MONO_MUSE_BF16_MONO=0`` (FlyDSL's
+switch) runs them on SGLang's own layer instead.
 
 Between two kernel layers a rank keeps only its 1024 hidden columns of the residual
 (``_owned``) and hands the caller's ``stream`` back unread; a launch whose next layer
@@ -159,6 +161,8 @@ _KV_DTYPES = {
 
 # SGLANG_AMD_MONO_MUSE_KERNELS=0: every layer on SGLang's modules (stage 0), as for FlyDSL
 USE_KERNELS = os.environ.get("SGLANG_AMD_MONO_MUSE_KERNELS", "1") == "1"
+# SGLANG_AMD_MONO_MUSE_BF16_MONO=0: layers 0 and 61 on SGLang's modules (FlyDSL's switch, the same default)
+BF16_MONO = os.environ.get("SGLANG_AMD_MONO_MUSE_BF16_MONO", "1") == "1"
 
 # the stored MXFP4 expert tensors SGLang keeps beside its a4w4 preshuffled copy for a monokernel
 STORED_EXPERTS = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
@@ -312,6 +316,12 @@ def page_table(meta, is_swa: bool, requests: int) -> torch.Tensor:
     return table[:requests]
 
 
+def kernel_layer_ids(n: int, ends: bool) -> frozenset:
+    """The layers a launch runs of ``n``: every one, or (``ends`` false) all but the two
+    ends (0 and ``n - 1``, the BF16-expert layers), which then run SGLang's layer."""
+    return frozenset(range(n) if ends else range(1, n - 1))
+
+
 def whole_rows(i: int, kernel_layers, checked: bool) -> bool:
     """Whether layer ``i``'s launch writes whole residual rows (into the caller's
     ``stream``): its next layer is SGLang's, or check mode compares it. Else it keeps the
@@ -334,8 +344,8 @@ class MuseTlxRunner:
         self.rank, self.npes, self.device = rank, npes, torch.device(device)
         self.cpu_group, self.device_group = cpu_group, device_group
         self.use_kernels = USE_KERNELS
-        # the layers a launch runs: every layer but the bf16-expert ends
-        self.kernel_layers = frozenset(range(1, len(self.modules) - 1))
+        # the layers a launch runs: every layer, or all but the BF16-expert ends (BF16_MONO off)
+        self.kernel_layers = kernel_layer_ids(len(self.modules), BF16_MONO)
         # the kernel layers whose experts are BF16 (EP: a rank's 32 whole experts, ``moe_ep``)
         self.bf16_layers = frozenset(i for i in self.kernel_layers if bf16_experts(self.modules[i]))  # fmt: skip
         # the launches' (cache dtype, keys a page, window): the build's, from the server args
@@ -448,10 +458,20 @@ class MuseTlxRunner:
             raise RuntimeError("Muse Spark TLX monokernels: no rotary table")
         return {
             i: pack_layer(
-                self.modules[i], self.modules[i + 1], i, self.rank, tables[0], copies
+                self.modules[i], self._next_norm(i), i, self.rank, tables[0], copies
             )  # fmt: skip
             for i in sorted(self.kernel_layers)
         }
+
+    def _next_norm(self, i: int):
+        """The norm of layer ``i``'s output, its FFN boundary's: the next layer's input
+        norm, or the model's final norm after the last layer."""
+        b = self.boundaries[i]
+        if b is not None:
+            return b._pre_norm
+        if i + 1 == len(self.modules):
+            raise RuntimeError(f"Muse Spark TLX monokernels: layer {i} is the last, and no FFN boundary gives the final norm")  # fmt: skip
+        return self.modules[i + 1].self_attn.pre_attn_norm
 
     def _stage_stored_experts(self, keep: bool) -> None:
         """Drop the kernel layers' stored MXFP4 experts from the device before SGLang sizes
@@ -677,7 +697,7 @@ class MuseTlxRunner:
 
     def variants(self, rows: int, q_len: int) -> set:
         """The launch variants a step of ``rows`` rows can run, ``(full, rows, chain
-        (q_len), whole rows out, DFlash2 tap)``: whole rows before SGLang's layer 61 or in
+        (q_len), whole rows out, DFlash2 tap)``: whole rows at the last kernel layer or in
         check mode; a tapped launch keeps owned columns and stores the aux row (the taps
         are set after the build, so every kind with a kernel successor compiles it)."""
         if not (
@@ -704,6 +724,9 @@ class MuseTlxRunner:
             if key not in self._compiled:
                 self._compile(key)
                 self._compiled.add(key)
+        if self.bf16_layers and self.device.type == "cuda":
+            # the BF16 EP compiles' 2 GiB w13 stand-in goes back before SGLang sizes the KV cache
+            torch.cuda.empty_cache()
 
     # ---------------------------------------------------------------- caches
     def cache_reasons(self, backend, pool) -> list[str]:
@@ -843,7 +866,10 @@ class MuseTlxRunner:
     ):
         """Layer ``i`` on ``rows`` rows (``q_len`` a request): (stream, next layer's
         attention input). With ``aux`` and ``aux_slot >= 0``, the layer's residual out
-        (bf16) goes to ``aux[:, slot * HIDDEN : (slot + 1) * HIDDEN]``."""
+        (bf16) goes to ``aux[:, slot * HIDDEN : (slot + 1) * HIDDEN]``. ``pre_norm_dtype``
+        (the last layer's, bf16): the stream is rounded to it before the final norm, as
+        SGLang's boundary does; a kernel layer's launch then writes whole rows and the
+        norm runs here (``FusedPostNormResidualPreNorm.forward_native``'s math)."""
         if not (self.use_kernels and i in self.kernel_layers and rows % q_len == 0):
             # (a kernel layer's successor: the launch wrote whole rows, ``_owned`` is None)
             assert self._owned is None, f"layer {i}: residual columns still owned"
@@ -892,7 +918,21 @@ class MuseTlxRunner:
         if tapped and tap is None:
             aux[:, aux_slot * HIDDEN : (aux_slot + 1) * HIDDEN].copy_(h_out)
         self._owned = None if whole else h_out
+        if pre_norm_dtype is not None:
+            # the final norm of the whole rows (the launch normed the fp32 rows; SGLang
+            # rounds them to pre_norm_dtype first)
+            if not whole:
+                raise RuntimeError(f"Muse Spark TLX launch: layer {i} rounds to {pre_norm_dtype} before its norm, its launch keeps owned columns")  # fmt: skip
+            return stream, self._final_norm(i, stream, pre_norm_dtype)
         return stream, a_out
+
+    def _final_norm(self, i: int, stream, dtype):
+        """Layer ``i``'s output norm of ``stream`` rounded to ``dtype``, in bf16: SGLang's
+        boundary math (``pre_norm(new_stream.to(pre_norm_dtype)).to(bf16)``)."""
+        b = self.boundaries[i]
+        if b is None:
+            raise RuntimeError(f"Muse Spark TLX launch: layer {i} has no FFN boundary for its final norm")  # fmt: skip
+        return b._pre_norm(stream.to(dtype)).to(torch.bfloat16)
 
     def end_step(self) -> None:
         """The next step's tag, enqueued after this step's last launch; on an eager step,

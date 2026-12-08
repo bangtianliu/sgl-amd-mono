@@ -271,6 +271,7 @@ SPEC = MonoSpec(
     build=_build,
     api_version=1,  # SGLang's MONOKERNEL_API_VERSION
     config_disable_reasons=_config_disable_reasons,
-    # layers 0 and 61 run SGLang's attention, which reads every step metadata
+    # SGLang's attention (steps the launches do not take; layers 0 and 61 under
+    # SGLANG_AMD_MONO_MUSE_BF16_MONO=0) reads every step metadata
     unread_metadata=frozenset(),
 )

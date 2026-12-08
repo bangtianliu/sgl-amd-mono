@@ -28,7 +28,7 @@ import triton.language as tl
 import triton.language.extra.tlx as tlx
 
 from .. import bf16, mx, schedule
-from .._tlx import barrier, next_pow2
+from .._tlx import barrier, next_pow2, shared
 from ..glayouts import blocked, convert, pin
 from .dims import WORLD
 from .moe_experts import (K_SLICE, KSPLIT, L_CG, L_CG_G, L_CG_GJ, L_CG_J, L_CG_Q, L_LANES, OWNED_OUT, POOLED,
@@ -191,7 +191,7 @@ def ug_stage(mb, task, w13, RANK: tl.constexpr):
     f = tl.minimum(f, KSPLIT * NG - 1)
     mb.poll_many_pinned(("xbf", ), (pin((f // NG) * XQ_GROUPS + f % NG, L_LANES), ), L_LANES)
     barrier()
-    x_smem = bf16.load_local_word_rows(mb, "xb", 0, POOLED, R)
+    x_smem = _load_xb_rows(mb, R)
     for j in range(n):
         le = _local_expert(bits, j)
         out = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)  # FP32 [RP, 32]: gate 0 .. 15, up 16 .. 31
@@ -199,6 +199,25 @@ def ug_stage(mb, task, w13, RANK: tl.constexpr):
             tiles = _ug_tiles(w13, _local_expert(bits, j + 1), task)
         pick, routed = _slot_rows(union, RANK * LOCAL_EXPERTS + le, R, RP)
         _ug_epilogue(mb, out, task, pick, routed, le, R)
+
+
+@triton.jit
+def _load_xb_rows(mb, R: tl.constexpr):
+    """``bf16.load_local_word_rows(mb, "xb", 0, POOLED, R)`` with the pad words (``at >= POOLED // 2``) 0 under the
+    load's mask, not a select after it: on stock u the loaded words' layout is not the index's (arith.select layout
+    error at rows 4). Kept here so the shared helper (qkvg's FP8 path) is unchanged."""
+    KS: tl.constexpr = POOLED
+    tl.static_assert(KS % 32 == 0)
+    KP: tl.constexpr = next_pow2(KS // 32)
+    RP: tl.constexpr = next_pow2(R)
+    p = tlx.require_layout(tl.arange(0, RP * KP * 16), bf16._blocked_1d(RP * KP * 16, tlx.num_warps()))
+    row = tl.minimum(p // (KP * 16), R - 1)
+    at = p % (KP * 16)
+    got = mb.load_words_masked("xb", 2 * mb.row_offset(row) + tl.minimum(at, KS // 2 - 1), at < KS // 2)
+    words = shared([RP, KP, 16], tl.int32, mx._padded_rows([RP, KP, 16], KP * 16, 8))
+    tlx.local_store(words, tl.reshape(got, [RP, KP, 16]))
+    barrier()
+    return tlx.local_reinterpret(words, tl.bfloat16, [RP, KP, 32], layout=mx._padded_rows([RP, KP, 32], KP * 32, 16))
 
 
 @triton.jit

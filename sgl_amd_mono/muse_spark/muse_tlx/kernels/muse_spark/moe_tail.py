@@ -37,7 +37,7 @@ from .. import bf16, schedule
 from .._tlx import asm_void, barrier, fma_in_layout, next_pow2, utlx
 from ..glayouts import blocked, convert, pin, sliced
 from ..plan import Stage, placement
-from .attn_tail import OWNED
+from .attn_tail import OWNED, TAIL_COLS, TAIL_TASKS
 from .dims import HIDDEN, WORLD
 from .moe_pool import POOLED, pairs_layout
 
@@ -62,6 +62,7 @@ SUMS_AT = tl.constexpr(int(HIDDEN) // 2 + int(HIDDEN))  # where the sums start i
 RR_ROW_WORDS = tl.constexpr(int(WORLD) * int(TOP_K) * int(OWNED_OUT) // 2)
 # ``ffz`` is a fixed region (``Plan.fixed``): zero-sentinel words of every row a launch may serve, [row][p: BF16 pairs,
 # then FP32 alpha h' a column, then the FP32 sums]. p and alpha h' have one reader (an out task), which re-arms them.
+# [TR1a] alpha h' is put by tail2 (``ah_put``), in the mid; unpool puts p and the sums only.
 # The sums have every out task of the row as readers: the launch's comb tasks of the row re-arm them instead, before
 # their cmb puts (``_rearm_sums``), so no unpool put of the launch lands before; an out task polls them only after
 # its p words (whose unpool read the cmb), so it never reads an earlier launch's sums.
@@ -85,9 +86,10 @@ def regions() -> tuple[tuple[str, int], ...]:
     )
 
 
-def stages(bases: dict[str, int], rows: int, out_per_row: int, publish: bool) -> tuple[Stage, ...]:
+def stages(bases: dict[str, int], rows: int, out_per_row: int, publish: bool, ep: bool = False) -> tuple[Stage, ...]:
     """Comb1, comb2, unpool and out of ``rows`` token rows, placed by ``bases``. ``out_per_row``: out tasks a row;
-    ``publish``: the out tasks also publish the row in ``anx`` / ``anxf`` for a fused next-layer QKV projection."""
+    ``publish``: the out tasks also publish the row in ``anx`` / ``anxf`` for a fused next-layer QKV projection; ``ep``:
+    BF16 EP experts."""
     if out_per_row not in (8, 16):
         raise ValueError(f"out tasks a row: 8 or 16, got {out_per_row}")
     comb, unpool, out = placement(bases, ("comb", "unpool", "out"))
@@ -191,6 +193,21 @@ def comb_stages(mb, task, pen_gain, RANK: tl.constexpr, EP: tl.constexpr = False
     word = pin(_bf16_word(out_lo, out_hi), CL)
     for p in tl.static_range(WORLD):
         mb.put_peer_pinned("cmb", p, (RANK * OWNED_OUT + task * COMB_COLS) // 2 + jj, word, CL)
+
+
+@triton.jit
+def ah_put(launch_mb, task, ah_lo, ah_hi, RANK: tl.constexpr):
+    """[TR1a] Tail task ``task``'s ``alpha2 h'`` (``attn_tail.tail_stages``' return, owned columns ``128 (task % 8)
+    ..`` of row ``task // 8``) into every rank's ``ffz`` row, as zero-sentinel words: the words out reads, which unpool
+    no longer puts. A thread's lo / hi pair is one dwordx2, so a wave stores whole runs."""
+    row, task, _ = schedule.row_task(launch_mb.plan, task, TAIL_TASKS)
+    cl: tl.constexpr = sliced(0, blocked([1, 1], [1, 64], [1, tlx.num_warps()], [1, 0]))  # tail_stages' layout
+    j = pin(tl.arange(0, TAIL_COLS // 2), cl)
+    at = pin(row * FFZ_ROW_WORDS + AH_AT + RANK * OWNED + task * TAIL_COLS + 2 * j, cl)
+    lo = pin(ah_lo, cl).to(tl.int32, bitcast=True)
+    hi = pin(ah_hi, cl).to(tl.int32, bitcast=True)
+    for p in tl.static_range(WORLD):
+        launch_mb.zs_put2_peer_pinned("ffz", p, at, lo, hi, cl)
 
 
 @triton.jit
@@ -402,7 +419,8 @@ def unpool_stages(mb, task, w, post_gain, alpha, beta, RANK: tl.constexpr):
     zat = tl.where(k == 0, col // 2, tl.where(k < 3, AH_AT + col + k - 1, sums_at))
     zidx = pin((row0 + tl.minimum(r3, R - 1)) * FFZ_ROW_WORDS + zat, L3)
     word = pin(vals.to(tl.int32, bitcast=True), L3)
-    zput = pin(((k < 3) | ((k == 3) & (j3 < SUMS))) & (r3 < R), L3)
+    # [TR1a] Kinds 1 and 2 (alpha h') went out from tail2 (``ah_put``): p and the sums only.
+    zput = pin(((k == 0) | ((k == 3) & (j3 < SUMS))) & (r3 < R), L3)
     # Past 8 rows a thread holds rows r and r + 8 (P = 2). The mask's kind / pair terms are the thread's lanes', one
     # value for both; r < R is too when R == RP, else (9 .. 15 rows) the two rows can lie on both sides of R: a
     # predicate a word.

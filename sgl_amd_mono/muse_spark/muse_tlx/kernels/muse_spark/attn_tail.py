@@ -72,7 +72,7 @@ def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
     return (
         Stage("oproj", int(OPROJ_TASKS), oproj, reads=("z", ), writes=("red", )),
         Stage("tail1", tasks, tail, reads=("red", ), writes=("ss1", )),
-        Stage("tail2", tasks, tail, reads=("ss1", ), writes=("hp", "xin", "xflag")),
+        Stage("tail2", tasks, tail, reads=("ss1", ), writes=("hp", "xin", "xflag", "ffz")),
     )
 
 
@@ -172,7 +172,7 @@ def norm_scales(got):
 
 
 @triton.jit
-def tail_stages(mb, task, h, alpha, beta, pre_gain, RANK: tl.constexpr):
+def tail_stages(mb, task, h, alpha, beta, pre_gain, alpha2, RANK: tl.constexpr):
     """Tail tasks ``task`` of tail1 and tail2: owned columns ``128 (task % 8) ..`` (of the rank's 1024) of row ``task
     // 8``.
 
@@ -180,6 +180,10 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, RANK: tl.constexpr):
         h: The rank's FP32 residual slice ``[rows, 1024]`` (the previous launch's).
         alpha, beta: FP32 residual-gate coefficients of the owned columns.
         pre_gain: FP32 ``bf16(w + 1)`` of the pre-FFN norm, owned columns.
+        alpha2: FP32 residual-gate coefficients of the FFN (the MoE tail's), owned columns.
+
+    Returns:
+        ``alpha2 h'`` of the task's columns (lo, hi), the words the MoE tail's out reads (``moe_tail.ah_put``).
     """
     row, task, _ = schedule.row_task(mb.plan, task, TAIL_TASKS)
     launch_mb = mb  # red's words are addressed from the launch's mailbox (a fixed region)
@@ -198,6 +202,8 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, RANK: tl.constexpr):
     ah_hi = tl.load(alpha + c + 1) * tl.load(h + c + 1)
     gain_lo = tl.load(pre_gain + c)
     gain_hi = tl.load(pre_gain + c + 1)
+    a2_lo = tl.load(alpha2 + c)
+    a2_hi = tl.load(alpha2 + c + 1)
     red_at = pin(row * RED_ROW_WORDS + src[:, None] * (OWNED // 2) + task * (TAIL_COLS // 2) + j[None, :], rl)
     got = launch_mb.zs_poll_pinned("red", red_at, rl)
     lo_all = (got << 16).to(tl.float32, bitcast=True)
@@ -248,3 +254,5 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, RANK: tl.constexpr):
     for p in tl.static_range(WORLD):
         mb.store_words_peer_pinned("xin", p, RANK * (OWNED // 2) + c // 2, word, cl)
     mb.raise_flag_peers("xflag", RANK * TAIL_TASKS + task)
+    # [TR1a] unpool's product (``ah = a2 * hp``), formed here: its puts leave the MoE tail's boundary exchange.
+    return a2_lo * hp_lo, a2_hi * hp_hi

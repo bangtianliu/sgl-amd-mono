@@ -551,6 +551,28 @@ def _zs_store_pinned(ptrs, words, mask, LAYOUT: tl.constexpr, EACH: tl.constexpr
                   [pin(ptrs, LAYOUT), pin(words, LAYOUT), pred], dtype=tl.int64, is_pure=False, pack=P)
 
 
+@triton.jit
+def _zs_put2_pinned(ptrs, lo, hi, mask, LAYOUT: tl.constexpr):
+    """Store the word pairs ``(lo, hi)`` (int32, in ``LAYOUT``) as zero-sentinel words at ``ptrs`` (int64 pointers to
+    the ``lo`` word; ``hi`` is the next word), one ``global_store_dwordx2`` a pair at system scope: the tagged put's
+    asm (:func:`_put_asm`) with ``zs_enc(hi) << 32 | zs_enc(lo)`` in place of ``tag << 32 | w``. The first copy of
+    each value only (as :func:`_put_pinned`); one pair a thread, so ``mask`` is exact."""
+    LIN: tl.constexpr = as_linear(LAYOUT, ptrs.shape)
+    P: tl.constexpr = _elems_per_thread(LIN)
+    tl.static_assert(mask is None or P == 1, "a masked zs pair put stores one pair a thread")
+    LANE_DUP: tl.constexpr = _broadcast_mask(LIN.lane_bases)
+    WARP_DUP: tl.constexpr = _broadcast_mask(LIN.warp_bases)
+    pair = pin((zs_enc(hi).to(tl.int64) << 32) | (zs_enc(lo).to(tl.int64) & 0xFFFFFFFF), LAYOUT)
+    tid = tlx.thread_id(0)
+    owner = (((tid % 64) & LANE_DUP) | ((tid // 64) & WARP_DUP)) == 0
+    if mask is None:
+        pred = owner.to(tl.int32)
+    else:
+        pred = pin((owner & mask).to(tl.int32), LAYOUT)
+    asm_in_layout(_put_asm(P, "sys", False), _put_constraints(P), [pin(ptrs, LAYOUT), pair, pred], dtype=tl.int64,
+                  is_pure=False, pack=P)
+
+
 @triton.constexpr_function
 def _zs_poll_asm(P):
     """Spin until none of a thread's ``P`` words is 0, in one round trip, re-loading only the zero words. Operands
@@ -848,6 +870,15 @@ class Mailbox:
         tl.static_assert(schedule.is_fixed(self.plan, region), "zero-sentinel words need a fixed region")
         ptrs = self.peers.translate(self._words(region) + index, peer)
         _zs_store_pinned(ptrs, zs_enc(words), mask, LAYOUT, EACH)
+
+    @triton.jit
+    def zs_put2_peer_pinned(self, region: tl.constexpr, peer, index, lo, hi, LAYOUT: tl.constexpr, mask=None):
+        """:meth:`zs_put_peer_pinned` of the word pairs ``(lo, hi)`` at words ``index`` and ``index + 1`` (``index``
+        even), one ``dwordx2`` a pair: a wave's pairs are then whole runs, not two strided dword stores."""
+        tl.static_assert(schedule.is_peer(self.plan, region), "zs_put2_peer_pinned needs a peer region")
+        tl.static_assert(schedule.is_fixed(self.plan, region), "zero-sentinel words need a fixed region")
+        ptrs = self.peers.translate(self._words(region) + index, peer).to(tl.pointer_type(tl.int64), bitcast=True)
+        _zs_put2_pinned(ptrs, lo, hi, mask, LAYOUT)
 
     @triton.jit
     def zs_poll_pinned(self, region: tl.constexpr, index, LAYOUT: tl.constexpr):

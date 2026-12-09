@@ -190,7 +190,8 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
               (moe_ep.stages(_bases(rows, nq, "slt", "xb", "ug", "dn"), rows) if bf16_experts else
                moe_experts.stages(_bases(rows, nq, *_expert_stages(rows)), rows, _exr_parts(rows, next_qkvg),
                                   bf16_experts)) +
-              moe_tail.stages(_bases(rows, nq, "comb", "unpool", "out"), rows, 8 if next_qkvg else 16, next_qkvg) +
+              moe_tail.stages(_bases(rows, nq, "comb", "unpool", "out"), rows, 8 if next_qkvg else 16, next_qkvg,
+                              bf16_experts) +
               (qkvg.next_stages(_bases(rows, nq, "qnext")) if next_qkvg else ()))
     peers = attn_tail.PEERS + moe_route.PEERS + moe_pool.PEERS + moe_experts.PEERS + moe_tail.PEERS
     return Plan(grid=256, stages=stages, regions=regions, rows=rows, chain=chain, world=int(WORLD), peers=peers,
@@ -273,7 +274,10 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
         attn_tail.oproj_stage(mb, task, w_o, RANK)
     task, active = schedule.stage_task(PLAN, "tail1")
     if active:
-        attn_tail.tail_stages(mb, task, h_in, alpha1, beta1, pre_gain, RANK)
+        ah_lo, ah_hi = attn_tail.tail_stages(mb, task, h_in, alpha1, beta1, pre_gain, alpha2, RANK)
+        # [TR1a] out's alpha2 h' words into every rank's ffz now, fire-and-forget (the CTA's next wait is ex1's slot
+        # table), not in unpool's boundary put.
+        moe_tail.ah_put(mb, task, ah_lo, ah_hi, RANK)
     task, active = schedule.stage_task(PLAN, "router")
     if active:
         moe_route.router_stage(mb, task, router_w, pre_gain, h_in, alpha1, beta1, RANK)

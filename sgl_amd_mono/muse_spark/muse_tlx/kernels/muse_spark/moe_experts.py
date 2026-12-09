@@ -56,6 +56,7 @@ H1_WORDS = tl.constexpr(80)
 EX2_BLOCKS = tl.constexpr(1)
 EX2_GATHER = tl.constexpr(8)
 OWNED_OUT = tl.constexpr(512)
+RZ_ROW_WORDS = tl.constexpr(8 * 8 * 512 // 2)  # [TR1b] moe_tail's ``rz`` words a row: WORLD * TOP_K * OWNED_OUT / 2
 PRE_EPS = tl.constexpr(1e-5)
 POOLED = tl.constexpr(4096)
 SLT_PICKS = tl.constexpr(128)
@@ -115,7 +116,7 @@ def stages(bases, rows, exr_parts, bf16_experts):
             Stage("slt", 1, slt, reads=("route", ), writes=("slt", "sltf")),
             Stage("xq", xq_tasks(rows), xq, reads=("cg", ), writes=("xq", "xqf")),
             Stage("ex1", int(EX1_TASKS), ex1, reads=("slt", "sltf", "xq", "xqf", "route"), writes=("h1", )),
-            Stage("ex2", int(EX2_TASKS), ex2, reads=("route", "h1"), writes=("rr", )),
+            Stage("ex2", int(EX2_TASKS), ex2, reads=("route", "h1"), writes=("rr", "rz")),
         )
     if exr_parts not in (1, 2, int(EXR_PARTS)):
         raise ValueError(f"exr parts: 1, 2 or {int(EXR_PARTS)}, got {exr_parts}")
@@ -125,7 +126,7 @@ def stages(bases, rows, exr_parts, bf16_experts):
         Stage("xq", xq_tasks(rows), xq, reads=("cg", ), writes=("xq", "xqf")),
         Stage("ex1", int(EX1_TASKS), ex1, reads=("slt", "sltf", "xq", "xqf", "route"), writes=("p1", )),
         Stage("exr", int(EXR_LANE_TASKS) * exr_parts, exr, reads=("route", "p1"), writes=("h1", )),
-        Stage("ex2", int(EX2_TASKS), ex2, reads=("route", "h1"), writes=("rr", )),
+        Stage("ex2", int(EX2_TASKS), ex2, reads=("route", "h1"), writes=("rr", "rz")),
     )
 
 NW = 8  # num_warps of every stage (the layer's)
@@ -181,6 +182,11 @@ L_PICKS_ROW = tl.constexpr(G(gl.BlockedLayout([1, 1], [1, 64], [NW, 1], [1, 0]))
 # has row l % 16 and columns 16 w + 4 (l // 16) .. + 3, i.e. pairs 8 w + 2 (l // 16) and the next. The pairs come
 # from the accumulator in registers (reshape, split), with no layout conversion.
 L_EP = tl.constexpr(G(gl.BlockedLayout([1, 2], [16, 4], [1, NW], [0, 1])))
+# [TR1b] L_EP with a thread's two words split off ([M_DUP, BLOCK_N // 4, 2], the same register map), and the
+# [M_DUP, BLOCK_N // 4] layout of each half: a thread's even / odd word, stored as one dwordx2 (``rz``).
+_EP3 = gl.BlockedLayout([1, 1, 2], [16, 4, 1], [1, NW, 1], [2, 0, 1])
+L_EP3 = tl.constexpr(G(_EP3))
+L_EP2 = tl.constexpr(G(gl.SliceLayout(2, _EP3)))
 
 
 @triton.constexpr_function
@@ -1110,16 +1116,19 @@ def _ex2_compute_picked(mb, task, loads, a, picks_smem, k: tl.constexpr, RANK: t
     lo, hi = tl.split(tl.reshape(acc.to(tl.bfloat16), [M_DUP, BLOCK_N // 2, 2]))
     word = (lo.to(tl.int16, bitcast=True).to(tl.int32) & 0xFFFF) | (hi.to(tl.int16, bitcast=True).to(tl.int32) << 16)
     word = pin(word, L_EP)
-    mm = ar(M_DUP, _sl(1, L_EP))[:, None]
-    p = ar(BLOCK_N // 2, _sl(0, L_EP))[None, :]
-    # [ex2bc] (c) The slot's row picks loaded from LDS straight into [M_DUP, 1] of L_EP (a transposed view), not
-    # loaded as a row and converted.
-    pick_of = local_load(tlx.local_trans(tlx.local_slice(picks_smem, [k, 0], [1, M_DUP]), (1, 0)), L_EP)
     col = (blk * BLOCK_N) % OWNED_OUT
-    at = ((RANK * TOP_K + pick_of) * OWNED_OUT + col) // 2 + p
-    mask = pin(tl.broadcast_to((pick_of >= 0) & (p >= 0), [M_DUP, BLOCK_N // 2]), L_EP)
-    # A thread's pairs are adjacent pairs of one row (L_EP's register basis [0, 1]) and the mask is the row's pick.
-    mb.put_peer_pinned("rr", owner, pin(mb.row_offset(mm) + at, L_EP), word, L_EP, mask=mask, UNIFORM=True)
+    # [TR1b] The words as zero-sentinel words in ``rz`` (moe_tail.RZ_ROWS): a thread's two adjacent words (L_EP's
+    # register basis [0, 1]) in one dwordx2, no tag; the mask is the row's pick (rows past the launch's have none).
+    even, odd = tl.split(pin(tl.reshape(word, [M_DUP, BLOCK_N // 4, 2]), L_EP3))
+    # [ex2bc] (c) The slot's row picks loaded from LDS straight into [M_DUP, 1] of the store layout (a transposed
+    # view), not loaded as a row and converted.
+    pick2 = local_load(tlx.local_trans(tlx.local_slice(picks_smem, [k, 0], [1, M_DUP]), (1, 0)), L_EP2)
+    mm2 = ar(M_DUP, _sl(1, L_EP2))[:, None]
+    p2 = ar(BLOCK_N // 4, _sl(0, L_EP2))[None, :]
+    at2 = (tl.minimum(mm2, schedule.rows(mb.plan) - 1) * RZ_ROW_WORDS + ((RANK * TOP_K + pick2) * OWNED_OUT + col) // 2 +
+           2 * p2)
+    mask2 = pin(tl.broadcast_to((pick2 >= 0) & (p2 >= 0), [M_DUP, BLOCK_N // 4]), L_EP2)
+    mb.zs_put2_peer_pinned("rz", owner, pin(at2, L_EP2), pin(even, L_EP2), pin(odd, L_EP2), L_EP2, mask=mask2)
 
 
 @triton.jit

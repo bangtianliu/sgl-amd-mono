@@ -68,9 +68,13 @@ RR_ROW_WORDS = tl.constexpr(int(WORLD) * int(TOP_K) * int(OWNED_OUT) // 2)
 # its p words (whose unpool read the cmb), so it never reads an earlier launch's sums.
 FFZ_ROWS = tl.constexpr(16)  # rows a launch serves at most (layer.MAX_ROWS)
 FFZ_ROW_WORDS = tl.constexpr(int(HIDDEN) // 2 + int(HIDDEN) + int(SUMS_WORDS))
-FIXED = ("ffz", )
+# [TR1b] ``rz``: ex2's route partials (as ``rr``, [row][source rank][route][owned column pair]) in zero-sentinel words
+# of every row a launch may serve, past one row on the MXFP4 experts: half rr's bytes (no tag). One reader a word (the
+# comb task of its columns), which re-arms it after its cmb puts; the next store to it comes two launches later.
+RZ_ROWS = tl.constexpr(16)  # rows a launch serves at most (layer.MAX_ROWS)
+FIXED = ("ffz", "rz")
 
-PEERS = ("ss3", "cmb", "ffz")
+PEERS = ("ss3", "cmb", "ffz", "rz")
 
 
 def regions() -> tuple[tuple[str, int], ...]:
@@ -79,6 +83,7 @@ def regions() -> tuple[tuple[str, int], ...]:
         ("ss3", world * int(COMB_TASKS) * k),  # FP32 [rank][task][route]
         ("cmb", int(POOLED) // 2),  # BF16 pairs of the combined row
         ("ffz", int(FFZ_ROWS) * int(FFZ_ROW_WORDS) // 2),  # zero-sentinel words (see FIXED), 2 a pair
+        ("rz", int(RZ_ROWS) * int(RR_ROW_WORDS) // 2),  # zero-sentinel words (see RZ_ROWS), 2 a pair
         # BF16 words of the next attention input, and a flag per out task: the input of the fused next-layer QKV
         # projection (qnext, not enabled by the runner yet).
         ("anx", int(HIDDEN) // 4),
@@ -89,17 +94,22 @@ def regions() -> tuple[tuple[str, int], ...]:
 def stages(bases: dict[str, int], rows: int, out_per_row: int, publish: bool, ep: bool = False) -> tuple[Stage, ...]:
     """Comb1, comb2, unpool and out of ``rows`` token rows, placed by ``bases``. ``out_per_row``: out tasks a row;
     ``publish``: the out tasks also publish the row in ``anx`` / ``anxf`` for a fused next-layer QKV projection; ``ep``:
-    BF16 EP experts."""
+    BF16 EP experts (comb reads their ``rr``, else past one row ex2's ``rz``)."""
     if out_per_row not in (8, 16):
         raise ValueError(f"out tasks a row: 8 or 16, got {out_per_row}")
     comb, unpool, out = placement(bases, ("comb", "unpool", "out"))
     c, u = int(COMB_TASKS) * rows, int(UNPOOL_TASKS) * unpool_halves(rows)
     return (
-        Stage("comb1", c, comb, reads=("rr", "route"), writes=("ss3", )),
+        Stage("comb1", c, comb, reads=(rz_or_rr(rows, ep), "route"), writes=("ss3", )),
         Stage("comb2", c, comb, reads=("ss3", ), writes=("cmb", )),
         Stage("unpool", u, unpool, reads=("cmb", "hp"), writes=("ffz", )),
         Stage("out", out_per_row * rows, out, reads=("ffz", ), writes=("anx", "anxf") if publish else ()),
     )
+
+
+def rz_or_rr(rows: int, ep: bool) -> str:
+    """The region comb reads ex2's partials from: ``rz`` past one row on the MXFP4 experts (TR1b), else ``rr``."""
+    return "rz" if rows > 1 and not ep else "rr"
 
 
 @triton.jit
@@ -151,7 +161,12 @@ def comb_stages(mb, task, pen_gain, RANK: tl.constexpr, EP: tl.constexpr = False
         lo = pin((got << 16).to(tl.float32, bitcast=True), L2)
         hi = pin((got & -65536).to(tl.float32, bitcast=True), L2)
     else:
-        got = mb.poll_pinned("rr", pin(((src * TOP_K + k) * OWNED_OUT + task * COMB_COLS) // 2 + j, L3), L3)
+        RZ: tl.constexpr = schedule.rows(mb.plan) > 1
+        if RZ:
+            # [TR1b] Zero-sentinel words (ex2's ``rz`` puts): the same words, no tag, re-armed after the cmb puts.
+            got = launch_mb.zs_poll_pinned("rz", _rz_index(row, task, L3), L3)
+        else:
+            got = mb.poll_pinned("rr", pin(((src * TOP_K + k) * OWNED_OUT + task * COMB_COLS) // 2 + j, L3), L3)
         lo_all = (got << 16).to(tl.float32, bitcast=True)
         hi_all = (got & -65536).to(tl.float32, bitcast=True)
         # The rank order of the regular path's reduction: 0, then 1, ...
@@ -193,6 +208,20 @@ def comb_stages(mb, task, pen_gain, RANK: tl.constexpr, EP: tl.constexpr = False
     word = pin(_bf16_word(out_lo, out_hi), CL)
     for p in tl.static_range(WORLD):
         mb.put_peer_pinned("cmb", p, (RANK * OWNED_OUT + task * COMB_COLS) // 2 + jj, word, CL)
+    if not EP and schedule.rows(mb.plan) > 1:
+        # [TR1b] Every wave's rz poll is behind the ssq reduction's barrier; this one keeps that explicit. The re-arm
+        # follows the cmb puts, off the comb's path; the next store to these words comes two launches later.
+        barrier()
+        launch_mb.zs_rearm_pinned("rz", _rz_index(row, task, L3), L3)
+
+
+@triton.jit
+def _rz_index(row, task, L3: tl.constexpr):
+    """The ``rz`` word index of comb task ``task``'s words of row ``row`` in comb's ``[source, route, pair]`` layout."""
+    src = pin(tl.arange(0, WORLD), sliced(1, sliced(2, L3)))[:, None, None]
+    k = pin(tl.arange(0, TOP_K), sliced(0, sliced(2, L3)))[None, :, None]
+    j = pin(tl.arange(0, COMB_COLS // 2), sliced(0, sliced(1, L3)))[None, None, :]
+    return pin(row * RR_ROW_WORDS + ((src * TOP_K + k) * OWNED_OUT + task * COMB_COLS) // 2 + j, L3)
 
 
 @triton.jit

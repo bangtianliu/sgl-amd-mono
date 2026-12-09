@@ -33,6 +33,14 @@ operands natively. Constraints of the TLX lowering that shape the code:
   bound read as zero. The offsets stay unpinned: the frontend gives ``buffer_load_to_local``'s offsets a placeholder
   layout, which a pinned ``other`` cannot match, so the fill is the scalar zero.
 * The z put is ``Mailbox.put_pinned``, which stores in the layout the reduction left the values in.
+
+attn -> merge without a flag: a split's ``part`` words are zero-sentinel words (``mailbox.zs_enc``, each its own
+ready flag) in a fixed region with a copy by launch parity, and its ``lse`` values are tagged pairs. Neither needs
+the stores drained first, so an attn task ends with its stores in flight (no ``vmcnt(0)``, no barrier, no flag).
+merge spins on the ``lse`` pairs in the waves that hold the splits (one pair a thread), then loads ``lse`` and polls
+the ``part`` words in one round trip (a late word re-loads alone), and re-arms the ``part`` words it read: each has
+one reader, and the parity copy is written again two launches later. The values and the merge's order are
+unchanged.
 """
 
 from __future__ import annotations
@@ -43,7 +51,7 @@ import triton.experimental.gluon.language as gl  # layout specs only (glayout)
 import triton.language as tl
 import triton.language.extra.tlx as tlx
 
-from .. import mx, schedule
+from .. import mailbox, mx, schedule
 from ..fp8 import e4m3_bits
 from .._scheduling import wave_uniform_i32
 from .._tlx import (barrier, dot_operand, glayout, in_layout_of, local_load_in, local_reshape, mfma, next_pow2,
@@ -70,14 +78,23 @@ MULTI_P2 = tl.constexpr(True)
 MULTI_GROUPS = tl.constexpr(8)
 MULTI_RING_CHUNKS = tl.constexpr(2)
 MERGE_TASKS = Q_HEADS
+# ``part`` is a fixed region (``Plan.fixed``) of zero-sentinel words of every row a launch may serve, [row][split][KV
+# head][q head of the group][column], and a peer region only for its two copies by launch parity (only this rank
+# reads and writes it). merge, the one reader of each word, re-arms it.
+PART_ROWS = tl.constexpr(16)  # rows a launch serves at most (layer.MAX_ROWS)
+PART_SPLITS = tl.constexpr(128)  # splits a KV head at most (layer.FULL_SPLITS, multi_splits)
+PART_ROW_WORDS = tl.constexpr(int(PART_SPLITS) * int(KV_HEADS) * int(GROUP) * int(HEAD))
+FIXED = ("part", )
+PEERS = ("part", )
 
 
 def regions(splits: int) -> tuple[tuple[str, int], ...]:
     heads, kv, group, head = int(Q_HEADS), int(KV_HEADS), int(GROUP), int(HEAD)
+    if splits > int(PART_SPLITS):
+        raise ValueError(f"{splits} splits a KV head: part holds {int(PART_SPLITS)}")
     return (
-        ("part", splits * kv * group * head),  # FP32 words (half the region)
-        ("lse", splits * heads),  # FP32 words (half the region)
-        ("pflag", splits * kv),  # a flag per attn task, in its request's first row
+        ("part", int(PART_ROWS) * int(PART_ROW_WORDS) // 2),  # zero-sentinel words (see FIXED), 2 a pair
+        ("lse", splits * heads),  # FP32 tagged pairs
         ("z", heads * head // 2),  # BF16 pairs
     )
 
@@ -110,8 +127,8 @@ def stages(bases: dict[str, int], splits: int, rows: int, chain: int, own: bool,
         attn_tasks //= ag
     return (
         Stage("head", int(HEAD_TASKS) * rows, head, reads=proj),
-        Stage("attn", attn_tasks, attn, reads=proj, writes=("part", "lse", "pflag")),
-        Stage("merge", int(MERGE_TASKS) * rows, merge, reads=("part", "lse", "pflag", "gate"), writes=("z", )),
+        Stage("attn", attn_tasks, attn, reads=proj, writes=("part", "lse")),
+        Stage("merge", int(MERGE_TASKS) * rows, merge, reads=("part", "lse", "gate"), writes=("z", )),
     )
 
 
@@ -668,6 +685,14 @@ def _ring_keys(q, k_ring, v_ring, table, k_cache, v_cache, g, lo, hi, pages, cl:
 
 
 @triton.jit
+def _put_part(mb, row, part, values, mask, LAYOUT: tl.constexpr):
+    """Store FP32 ``values`` as zero-sentinel words at word ``part`` of row ``row``'s ``part`` (in ``LAYOUT``), with
+    no wait: each word is its own flag. ``mb`` is the launch's mailbox (``part`` is a fixed region)."""
+    at = tl.minimum(row, PART_ROWS - 1) * PART_ROW_WORDS + part
+    mailbox._zs_store_pinned(mb._words("part") + at, mailbox.zs_enc(values), mask, LAYOUT, True)
+
+
+@triton.jit
 def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin, proj, ROPE: tl.constexpr,
                OWN: tl.constexpr, SPLITS: tl.constexpr, WINDOW: tl.constexpr,
                KV_PAGE: tl.constexpr = PAGE, MULTI: tl.constexpr = False):
@@ -899,15 +924,13 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
     r = tlx.require_layout(tl.arange(0, QM), slice_of(pv, 1))
     c = tlx.require_layout(tl.arange(0, HEAD), slice_of(pv, 0))
     part = ((s * KV_HEADS + g) * GROUP + r[:, None] % GROUP) * HEAD + c[None, :]
-    # Plain words (row r's copy starts at word 2 row_offset(r)), then the flag.
-    mb.store_words("part", tlx.require_layout(2 * mb.row_offset(base + r[:, None] // GROUP) + part, pv),
-                   tlx.require_layout(out, pv), mask=tlx.require_layout((r < C * GROUP)[:, None] & (c >= 0)[None, :],
-                                                                        pv))
+    # Zero-sentinel part words, then the lse pairs: no wait, no flag.
+    _put_part(mb, tlx.require_layout(base + r[:, None] // GROUP + 0 * c[None, :], pv), tlx.require_layout(part, pv),
+              tlx.require_layout(out, pv), tlx.require_layout((r < C * GROUP)[:, None] & (c >= 0)[None, :], pv), pv)
     ql1: tl.constexpr = slice_of(qk, 1)
-    mb.store_words("lse",
-                   tlx.require_layout(2 * mb.row_offset(base + qi // GROUP) + s * Q_HEADS + g * GROUP + qi % GROUP,
-                                      ql1), tlx.require_layout(lse, ql1), mask=tlx.require_layout(qi < C * GROUP, ql1))
-    mb.raise_flag("pflag", mb.row_offset(base) + g * SPLITS + s)
+    mb.put_pinned("lse", tlx.require_layout(mb.row_offset(base + qi // GROUP) + s * Q_HEADS + g * GROUP + qi % GROUP,
+                                            ql1), tlx.require_layout(lse, ql1), ql1,
+                  mask=tlx.require_layout(qi < C * GROUP, ql1), EACH=True)
 
 
 # --- attn, AOG: attention-only CTAs, AG splits a task -------------------------------------------------------------
@@ -1112,7 +1135,7 @@ def aog_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, k_ring, 
         values = local_load_in(local_reshape(cur_v, [G, KT, HEAD]), v3l)
         m, l, acc = _group_softmax_step(q_w, keys, values, own, m, l, acc, qk3, pv3, p3l, True)
 
-    # Each group's split: FP32 acc / l and its LSE as plain words, then the splits' flags.
+    # Each group's split: FP32 acc / l as zero-sentinel part words, then its LSE as pairs: no wait, no flag.
     l_acc = tlx.require_layout(l, slice_of(pv3, 2))
     out = acc / tl.where(l_acc > 0, l_acc, 1.0)[:, :, None]
     lse = tl.where(l > 0, m + tl.log2(tl.where(l > 0, l, 1.0)), float("-inf"))
@@ -1120,17 +1143,15 @@ def aog_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, k_ring, 
     r3 = tlx.require_layout(tl.arange(0, QM), slice_of(slice_of(pv3, 2), 0))[None, :, None]
     c3 = tlx.require_layout(tl.arange(0, HEAD), slice_of(slice_of(pv3, 1), 0))[None, None, :]
     part = (((s0 + w3) * KV_HEADS + g) * GROUP + r3 % GROUP) * HEAD + c3
-    mb.store_words("part", tlx.require_layout(2 * mb.row_offset(base + r3 // GROUP) + part, pv3),
-                   tlx.require_layout(out, pv3),
-                   mask=tlx.require_layout((r3 < C * GROUP) & (c3 >= 0) & (w3 >= 0), pv3))
+    _put_part(mb, tlx.require_layout(base + r3 // GROUP + 0 * (w3 + c3), pv3), tlx.require_layout(part, pv3),
+              tlx.require_layout(out, pv3), tlx.require_layout((r3 < C * GROUP) & (c3 >= 0) & (w3 >= 0), pv3), pv3)
     ql: tl.constexpr = slice_of(qk3, 2)
     w2 = tlx.require_layout(tl.arange(0, G), slice_of(ql, 1))[:, None]
     q2 = tlx.require_layout(tl.arange(0, QM), slice_of(ql, 0))[None, :]
-    mb.store_words("lse",
-                   tlx.require_layout(2 * mb.row_offset(base + q2 // GROUP) + (s0 + w2) * Q_HEADS + g * GROUP +
-                                      q2 % GROUP, ql), tlx.require_layout(lse, ql),
-                   mask=tlx.require_layout((q2 < C * GROUP) & (w2 >= 0), ql))
-    mb.raise_flags("pflag", mb.row_offset(base) + g * SPLITS + s0, G)
+    mb.put_pinned("lse",
+                  tlx.require_layout(mb.row_offset(base + q2 // GROUP) + (s0 + w2) * Q_HEADS + g * GROUP + q2 % GROUP,
+                                     ql), tlx.require_layout(lse, ql), ql,
+                  mask=tlx.require_layout((q2 < C * GROUP) & (w2 >= 0), ql), EACH=True)
 
 
 # --- merge --------------------------------------------------------------------------------------------------------
@@ -1143,8 +1164,7 @@ def merge_stage(mb, task, SPLITS: tl.constexpr, seq_len=None, WINDOW: tl.constex
     the regular path's output projection. ``MULTI``: the row's splits are its share of :func:`_row_splits` (from
     ``seq_len`` and ``WINDOW``, as attn_stage takes them); the slots past them weigh 0."""
     row, h, tok = schedule.row_task(mb.plan, task, MERGE_TASKS)
-    # The splits' flags sit in the request's first row (row - tok).
-    flag0 = -tok * schedule.row_pairs(mb.plan)
+    launch_mb = mb  # part is a fixed region: its indices include the row
     mb = mb.row(row)
     g = h // GROUP
     hh = h % GROUP
@@ -1168,21 +1188,31 @@ def merge_stage(mb, task, SPLITS: tl.constexpr, seq_len=None, WINDOW: tl.constex
     gl2: tl.constexpr = _gate_layout(NW)
     gate_at = tlx.require_layout(
         tl.arange(0, 2)[None, :] * (QKVG - GATE_ROW) + h * HEAD + tl.arange(0, HEAD)[:, None], gl2)
-    # The flags and the gate are two shapes, so two round trips (``mailbox._poll_many``); the gate (long published)
-    # polls first, so the flags' poll, which waits for the attn tasks anyway, is the one left to wait on.
+    # The gate (long published) polls first, so the lse poll, which waits for the attn tasks anyway, is the one left
+    # to wait on.
     (got_g, ) = mb.poll_many(("gate", ), (gate_at, ), (regs_per_thread(gl2), ))
+    # The splits' lse pairs, a pair a thread: only the waves that hold the splits spin (``LL`` gives wave w splits
+    # 64 w .. and its copies to the waves past SPLITS / 64), the others meet them at the barrier.
+    LL: tl.constexpr = glayout(gl.BlockedLayout([1], [64], [NW], [0]), [SPLITS])
+    sp = tlx.require_layout(tl.arange(0, SPLITS), LL)
     if MULTI:
-        mb.poll_many(("pflag", ), (flag0 + g * SPLITS + s_at, ), (regs_per_thread(sl), ))
-    else:
-        mb.poll_many(("pflag", ), (flag0 + g * SPLITS + s, ), (regs_per_thread(sl), ))
-    # Every split's flag is in: the words load after the poll returned.
+        sp = tl.minimum(sp, nr - 1)  # past the row's splits: its last split's again
+    spin = tlx.require_layout(((tlx.thread_id(0) // 64) * 64 < SPLITS).to(tl.int32) + tl.zeros([SPLITS], tl.int32),
+                              LL)
+    mb.poll_many_waves(("lse", ), (sp * Q_HEADS + h, ), spin, (1, ))
     barrier()
+    # Every lse is in: its words, and in the same round trip the part words, each its own flag (a late one re-loads
+    # alone). Slots past a MULTI row's splits poll its last split's words and weigh 0.
     if MULTI:
-        got_p = mb.load_words_masked("part", part, live, ml)
-        got_l = mb.load_words_masked("lse", s * Q_HEADS + h, s < nr, sl)
+        got_l = mb.load_words_masked("lse", 2 * (s * Q_HEADS + h), s < nr, sl)
+        part = tlx.require_layout(((tl.minimum(tl.arange(0, SPLITS), nr - 1)[:, None] * KV_HEADS + g) * GROUP + hh) *
+                                  HEAD + tl.arange(0, HEAD)[None, :], ml)
     else:
-        got_p = mb.load_words("part", part, ml)
-        got_l = mb.load_words("lse", s * Q_HEADS + h, sl)
+        got_l = mb.load_words("lse", 2 * (s * Q_HEADS + h), sl)
+    part_at = launch_mb._words("part") + (row * PART_ROW_WORDS + part)
+    got_p = mailbox._zs_poll_pinned(part_at, ml)
+    if MULTI:
+        got_p = tl.where(live, got_p, 0)
     lse = got_l.to(tl.float32, bitcast=True)
     if MULTI:
         lse = tl.where(s < nr, lse, float("-inf"))
@@ -1196,3 +1226,6 @@ def merge_stage(mb, task, SPLITS: tl.constexpr, seq_len=None, WINDOW: tl.constex
     gate = tlx.require_layout(gate.to(tl.bfloat16).to(tl.float32), cl)
     z = a * inv * mx.sigmoid(gate)
     mx.put_bf16(mb, "z", h * (HEAD // 2), z)
+    # Re-arm the part words this task read (their one reader), once every wave has read them.
+    barrier()
+    launch_mb.zs_rearm_pinned("part", row * PART_ROW_WORDS + part, ml)

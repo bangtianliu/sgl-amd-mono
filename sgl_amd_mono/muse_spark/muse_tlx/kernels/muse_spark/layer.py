@@ -84,6 +84,7 @@ def _route_bases(rows: int, next_qkvg: bool) -> dict[str, int]:
 
 
 MAX_ROWS = 16  # past 8 rows: the slot table of 128 picks, ex2 in two batches, the WIDE placement
+assert int(attention.PART_ROWS) == MAX_ROWS and int(attention.PART_SPLITS) >= FULL_SPLITS
 assert MAX_ROWS <= int(attn_tail.RED_ROWS), "attn_tail's red holds every row of a launch"
 
 
@@ -201,9 +202,10 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
               moe_tail.stages(_bases(rows, nq, "comb", "unpool", "out"), rows, 8 if next_qkvg else 16, next_qkvg,
                               bf16_experts) +
               (qkvg.next_stages(_bases(rows, nq, "qnext")) if next_qkvg else ()))
-    peers = attn_tail.PEERS + moe_route.PEERS + moe_pool.PEERS + moe_experts.PEERS + moe_tail.PEERS
+    peers = (attention.PEERS + attn_tail.PEERS + moe_route.PEERS + moe_pool.PEERS + moe_experts.PEERS +
+             moe_tail.PEERS)
     return Plan(grid=256, stages=stages, regions=regions, rows=rows, chain=chain, world=int(WORLD), peers=peers,
-                fixed=attn_tail.FIXED + moe_experts.FIXED + moe_tail.FIXED)
+                fixed=attention.FIXED + attn_tail.FIXED + moe_experts.FIXED + moe_tail.FIXED)
 
 
 @triton.jit(do_not_specialize=["layer", "code_offset", "code_quads"])

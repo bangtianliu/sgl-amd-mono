@@ -299,10 +299,12 @@ def _dn_share(task, n):
 @triton.jit
 def _dn_tiles(w2, le, block, KIT0: tl.constexpr, CH: tl.constexpr):
     """Chunk ``KIT0 ..`` (``CH`` k-iterations) of down block ``block`` of local expert ``le``, from the
-    expert's own base (as ``_ug_tiles``)."""
+    block's own base (the expert's, as ``_ug_tiles``, plus the block's): the buffer offsets are then the same
+    constants in every block. With the block in the offsets, stock u's axis analysis loses their contiguity in the
+    block loop (``block`` the loop's induction variable) and loads the tiles 2 bytes at a time."""
     return bf16.load_weight_tiles(
-        w2 + le.to(tl.int64) * (POOLED * EP_INTER),
-        nb0=block,
+        w2 + le.to(tl.int64) * (POOLED * EP_INTER) + block.to(tl.int64) * (EP_INTER // 32 * 512),
+        nb0=0,
         K=EP_INTER,
         kit0=KIT0,
         KITS=CH,
@@ -326,7 +328,9 @@ def _mid_rows(mb, pick, R: tl.constexpr):
     pk = tl.zeros_like(p)
     for r in tl.static_range(RP):
         pk = tl.where(row == r, tl.sum(tl.where(tl.arange(0, RP) == r, pick, 0), axis=0), pk)
-    got = mb.load_words("mid", 2 * mb.row_offset(tl.minimum(row, R - 1)) + pk * (EP_INTER // 2) + at)
+    # In LANES: on uTLX one asm of the thread's loads and one wait (without, a wait after each load).
+    got = mb.load_words("mid", pin(2 * mb.row_offset(tl.minimum(row, R - 1)) + pk * (EP_INTER // 2) + at, LANES),
+                        LANES)
     words = tlx.local_alloc((RP, KP * 16), tl.int32, 1, layout=mx._padded_rows([RP, KP * 16], KP * 16, 8))
     words = tlx.local_view(words, 0)
     tlx.local_store(words, tl.reshape(got, [RP, KP * 16]))

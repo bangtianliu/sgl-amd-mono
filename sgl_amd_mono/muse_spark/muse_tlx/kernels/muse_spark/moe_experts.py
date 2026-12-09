@@ -55,6 +55,7 @@ NB64 = tl.constexpr(16)  # W13_N // ITEM_N
 H1_WORDS = tl.constexpr(80)
 EX2_BLOCKS = tl.constexpr(1)
 EX2_GATHER = tl.constexpr(8)
+EX2_TAIL = tl.constexpr(2)  # [EW2] ex2's short second batch (slots), just past 64 distinct experts
 OWNED_OUT = tl.constexpr(512)
 RZ_ROW_WORDS = tl.constexpr(8 * 8 * 512 // 2)  # [TR1b] moe_tail's ``rz`` words a row: WORLD * TOP_K * OWNED_OUT / 2
 PRE_EPS = tl.constexpr(1e-5)
@@ -1159,20 +1160,35 @@ def _ex2_compute(mb, task, loads, a, picks, RANK: tl.constexpr, ROW0: tl.constex
 
 
 @triton.jit
-def _ex2_tail_batch(mb, task, union, lane, count, w2, w2s, stride_we, stride_se, stride_slin, stride_snb,
-                    S: tl.constexpr, A: tl.constexpr, RANK: tl.constexpr, first):
-    """:func:`ex2_finish`'s second batch past 8 rows: the lane's slots ``S .. 2S - 1``, their first ``A`` slots'
-    weights (``first``, issued in the first batch) before one gather of their intermediates, each later slot's ``A``
-    slots ahead of its product."""
+def _ex2_tail_slots(mb, task, union, lane, count, w2, w2s, stride_we, stride_se, stride_slin, stride_snb,
+                    S: tl.constexpr, N: tl.constexpr, A: tl.constexpr, RANK: tl.constexpr, first):
+    """The lane's second-batch slots ``S .. S + N - 1``: their first ``A`` slots' weights (``first``, issued in the
+    first batch) before one gather of their intermediates, each later slot's ``A`` slots ahead of its product."""
     tiles = first
-    p_smem, s_smem, picks_smem = _ex2_gather_lane(mb, union, lane, S, True, S)
-    for k in tl.static_range(S):
+    p_smem, s_smem, picks_smem = _ex2_gather_lane(mb, union, lane, N, True, S)
+    for k in tl.static_range(N):
         i = lane + (S + k) * LANES
-        if k + A < S:
+        if k + A < N:
             tiles += (_ex2_loads(task, True, _slot_expert(union, i + A * LANES), w2, w2s, stride_we, stride_se,
                                  stride_slin, stride_snb), )
         if i < count:
             _ex2_compute_picked(mb, task, tiles[k], (p_smem, s_smem), picks_smem, k, RANK)
+
+
+@triton.jit
+def _ex2_tail_batch(mb, task, union, lane, count, w2, w2s, stride_we, stride_se, stride_slin, stride_snb,
+                    S: tl.constexpr, A: tl.constexpr, RANK: tl.constexpr, first):
+    """:func:`ex2_finish`'s second batch past 8 rows: the lane's slots ``S .. 2S - 1``. [EW2] A lane with at most
+    ``EX2_TAIL`` of them (a launch just past 64 distinct experts) gathers only those, not S; else the whole batch.
+    The products are the per-slot ones either way, so the values are the same bit for bit."""
+    T: tl.constexpr = EX2_TAIL
+    tl.static_assert(A < T and T < S, "ex2's short tail: fewer slots than the batch, more than ahead")
+    if count <= lane + (S + T) * LANES:
+        _ex2_tail_slots(mb, task, union, lane, count, w2, w2s, stride_we, stride_se, stride_slin, stride_snb, S, T,
+                        A, RANK, first)
+    else:
+        _ex2_tail_slots(mb, task, union, lane, count, w2, w2s, stride_we, stride_se, stride_slin, stride_snb, S, S,
+                        A, RANK, first)
 
 
 @triton.jit

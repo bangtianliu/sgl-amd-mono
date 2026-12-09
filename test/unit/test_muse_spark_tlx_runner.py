@@ -1054,3 +1054,56 @@ def test_pack_layer_takes_the_ranks_rows_and_columns():
     # a full layer (NoPE) takes the table it is given
     layer.self_attn.attn.sliding_window_size, layer.self_attn.rotary_emb = -1, None
     assert pack.pack_layer(layer, nxt, 8, rank, rot.cos_sin_cache, {}).full
+
+
+def test_the_bf16_tiles_are_made_at_the_build_and_the_bind_does_not_count_them():
+    """BF16_MONO on: the BF16 EP layers' tile copies are made in the constructor (before
+    SGLang sizes the KV cache, against the static fraction, ``_build_bf16_tiles``), so the
+    first bind's memory check and build cover the MXFP4 layers' slices alone."""
+    modules = [_Layer(i, 2047 if i % 2 == 0 else -1) for i in range(6)]
+    for i, m in enumerate(modules):
+        w13 = (
+            torch.zeros(1, dtype=torch.bfloat16)
+            if i in (0, 5)
+            else torch.empty(32, 1, 1, dtype=torch.uint8)
+        )
+        m.mlp = SimpleNamespace(experts=SimpleNamespace(w13_weight=w13), local_expert_start=32)  # fmt: skip
+    peers = SimpleNamespace(bytes=torch.zeros(1 << 12, dtype=torch.uint8), addresses=torch.zeros(1, dtype=torch.int64))  # fmt: skip
+    tiles = (torch.zeros(1),) * 4
+    with (
+        mock.patch.object(R, "USE_KERNELS", True),
+        mock.patch.object(R, "BF16_MONO", True),
+        mock.patch.object(R.MuseTlxRunner, "_pack_layers", lambda self, c: {i: dataclasses_replace(_layer_weights(i), experts=None) for i in self.kernel_layers}),
+        mock.patch.object(R.MuseTlxRunner, "_scratch_bytes", lambda self: 1024),
+        mock.patch("sgl_amd_mono.common.peer.PeerBuffer", return_value=peers),
+        mock.patch.object(R, "bf16_expert_tiles", return_value=tiles) as made,
+    ):  # fmt: skip
+        r = R.MuseTlxRunner(
+            modules=modules, boundaries=[None] * 6, rank=1, npes=8,
+            cpu_group=None, device="cpu", kv=R.kv_format("fp8_e4m3", 16),
+        )  # fmt: skip
+    assert r.bf16_layers == {0, 5} and made.call_count == 2
+    assert all(r.layers[i].experts is tiles for i in (0, 5))
+    assert all(r.layers[i].experts is None for i in (1, 2, 3, 4))
+
+    def slices(experts, rank, npes, group, device=None):
+        return tuple(
+            torch.empty_strided(shape, stride, dtype=torch.uint8, device="meta")
+            for shape, stride in ex.prepared_layout(npes).values()
+        )
+
+    need = ex.layer_bytes(8) * (
+        4 + 4
+    )  # the 4 MXFP4 layers + one layer's temporaries, no tiles
+    with (
+        mock.patch.object(ex, "tp_slices", side_effect=slices) as tp,
+        mock.patch.object(torch.cuda, "mem_get_info", return_value=(need, 0)),
+        mock.patch.object(torch.cuda, "memory_reserved", return_value=0),
+        mock.patch.object(torch.cuda, "memory_allocated", return_value=0),
+        mock.patch.object(torch.cuda, "synchronize"),
+        mock.patch("torch.distributed.all_reduce"),
+        mock.patch.object(R, "bf16_expert_tiles") as again,
+    ):
+        r._build_experts()
+    assert tp.call_count == 4 and again.call_count == 0
+    assert all(r.layers[i].experts is tiles for i in (0, 5))

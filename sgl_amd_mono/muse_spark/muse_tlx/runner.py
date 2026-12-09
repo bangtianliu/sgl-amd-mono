@@ -42,7 +42,11 @@ outside its static fraction. They are gathered from SGLang's stored MXFP4 expert
 SGLang keeps beside its a4w4 copy for a monokernel: unless its own MoE reads them
 (:func:`sglang_reads_stored_experts`, never in upstream SGLang), they wait in host
 memory from the build to that bind (``_stage_stored_experts``), so SGLang sizes the KV
-cache as without the monokernel.
+cache as without the monokernel. The BF16 EP layers' N16 tile copies (``bf16_expert_tiles``,
+~3 GiB a layer) are made at the build instead (``_build_bf16_tiles``): SGLang's own MoE
+still reads the row-major experts (prefill, extend, any step the spec does not route), so
+the copy is extra memory, and made before SGLang sizes the KV cache it counts against the
+static fraction (a smaller KV pool) and not against the memory outside it.
 
 No compile while serving: a launch's Triton key holds no value that changes from step
 to step. The layer (``layer``) and the code range are ``do_not_specialize``; every other
@@ -384,6 +388,8 @@ class MuseTlxRunner:
             # before SGLang sizes the KV cache: the dense packs, the residual hand-off and
             # the mailboxes count against the static fraction; the experts wait for ``bind``
             self.layers = self._pack_layers(copies if copies is not None else {})
+            # the BF16 EP layers' tile copies too (SGLang's MoE keeps reading the experts)
+            self._build_bf16_tiles()
         self._host_layers: set = (
             set()
         )  # kernel layers whose stored experts wait in host memory
@@ -510,6 +516,33 @@ class MuseTlxRunner:
                 time.time() - t0,
             )  # fmt: skip
 
+    def _build_bf16_tiles(self) -> None:
+        """The BF16 EP layers' launch operands (``bf16_expert_tiles``: a copy of the rank's
+        32 experts in N16 tiles, ``BF16_EP_BYTES`` a layer), local to the rank. Made at the
+        build, before SGLang sizes the KV cache, so the copy counts against the static
+        fraction: SGLang's own MoE goes on reading the row-major experts (prefill, extend
+        and every step the spec does not route), so they stay, and the copy is extra."""
+        import time
+
+        from sgl_amd_mono.muse_spark.muse_tlx import experts as ex
+
+        if not self.bf16_layers:
+            return
+        lay = ex.prepared_layout(self.npes)
+        t0 = time.time()
+        for i in sorted(self.bf16_layers):
+            experts = self.modules[i].mlp.experts
+            start = int(self.modules[i].mlp.local_expert_start)
+            if start != self.rank * BF16_EP_LOCAL:
+                raise ValueError(f"layer {i}: BF16 experts from {start} on rank {self.rank}: EP's contiguous {BF16_EP_LOCAL} a rank")  # fmt: skip
+            self.layers[i] = dataclasses.replace(self.layers[i], experts=bf16_expert_tiles(experts, self.rank, self.npes, lay))  # fmt: skip
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        logger.info(
+            "Muse Spark TLX monokernels: rank %d BF16 EP tiles %.1f GiB (layers %s) in %.1f s, before SGLang sizes the KV cache",
+            self.rank, BF16_EP_BYTES * len(self.bf16_layers) / 2**30, sorted(self.bf16_layers), time.time() - t0,
+        )  # fmt: skip
+
     def _build_experts(self) -> None:
         """This rank's slices of every expert for every kernel layer (MoE TP8 / EP1 out
         of the server's EP8 experts, ``experts.tp_slices``: w2 sliced along K, in the
@@ -525,9 +558,11 @@ class MuseTlxRunner:
         lay = ex.prepared_layout(self.npes)
         per_layer = ex.layer_bytes(self.npes)
         mx_layers = self.kernel_layers - self.bf16_layers
-        # + one layer's temporaries (and its stored experts, when they come from host);
-        # a BF16 EP layer's tiles are a copy of its stored experts
-        need = per_layer * len(mx_layers) + BF16_EP_BYTES * len(self.bf16_layers)
+        # the BF16 EP layers' tiles are the build's (``_build_bf16_tiles``), unless a test
+        # dropped them: then here, outside the static fraction
+        bf16_todo = sorted(i for i in self.bf16_layers if self.layers[i].experts is None)  # fmt: skip
+        # + one layer's temporaries (and its stored experts, when they come from host)
+        need = per_layer * len(mx_layers) + BF16_EP_BYTES * len(bf16_todo)
         need += (6 if self._host_layers else 4) * per_layer if mx_layers else 0
         free = torch.cuda.mem_get_info(self.device)[0]
         free += torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(self.device)  # fmt: skip
@@ -541,7 +576,7 @@ class MuseTlxRunner:
                 "(or another rank less): lower --mem-fraction-static"
             )
         t0 = time.time()
-        for i in sorted(self.bf16_layers):
+        for i in bf16_todo:
             experts = self.modules[i].mlp.experts
             start = int(self.modules[i].mlp.local_expert_start)
             if start != self.rank * BF16_EP_LOCAL:
@@ -566,7 +601,7 @@ class MuseTlxRunner:
         torch.cuda.synchronize(self.device)
         logger.info(
             "Muse Spark TLX monokernels: rank %d expert slices %.1f GiB in %.1f s",
-            self.rank, (per_layer * len(mx_layers) + BF16_EP_BYTES * len(self.bf16_layers)) / 2**30, time.time() - t0,
+            self.rank, (per_layer * len(mx_layers) + BF16_EP_BYTES * len(bf16_todo)) / 2**30, time.time() - t0,
         )  # fmt: skip
 
     def jit_entries(self) -> int:

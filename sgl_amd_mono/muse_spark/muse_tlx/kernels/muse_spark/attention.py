@@ -715,7 +715,9 @@ def _put_part(mb, row, part, values, mask, LAYOUT: tl.constexpr):
     """Store FP32 ``values`` as zero-sentinel words at word ``part`` of row ``row``'s ``part`` (in ``LAYOUT``), with
     no wait: each word is its own flag. ``mb`` is the launch's mailbox (``part`` is a fixed region)."""
     at = tl.minimum(row, PART_ROWS - 1) * PART_ROW_WORDS + part
-    mailbox._zs_store_pinned(mb._words("part") + at, mailbox.zs_enc(values), mask, LAYOUT, True)
+    # A thread's words come in runs of 4 head columns of one row (the MFMA layout), and the mask is the row's: one
+    # 16-byte store a run, as the flag-raising stores before.
+    mailbox._zs_store_pinned(mb._words("part") + at, mailbox.zs_enc(values), mask, LAYOUT, RUN4=True)
 
 
 @triton.jit

@@ -532,24 +532,65 @@ def _zs_store_asm_each(P):
     return "\n".join(lines)
 
 
+# A 16-byte store takes its data in 4 consecutive VGPRs, which an asm operand list cannot ask for: the run form
+# copies a run's 4 words into these (clobbered) registers first.
+_RUN4_REGS = (252, 253, 254, 255)
+
+
+@triton.constexpr_function
+def _run4(layout):
+    """Whether ``layout``'s registers come in runs of 4 consecutive elements along its last dimension (register bases
+    1 and 2 there): a thread's words ``4 q .. 4 q + 3`` are then 16 consecutive bytes at a row-major index."""
+    rb = [list(b) for b in layout.reg_bases]
+    d = len(layout.shape)
+    unit = lambda k: [0] * (d - 1) + [k]
+    return len(rb) >= 2 and rb[0] == unit(1) and rb[1] == unit(2)
+
+
+@triton.constexpr_function
+def _zs_store_asm_run4(P):
+    """:func:`_zs_store_asm` of ``P`` words a thread in runs of 4 (``P % 4 == 0``): a run is one 16-byte store from
+    its first word's address, under its first word's predicate (``$3P + 4 q``; saved EXEC in ``$q``). The caller's
+    mask is one value across a run."""
+    P = int(P)
+    lo, hi = _RUN4_REGS[0], _RUN4_REGS[-1]
+    lines = []
+    for q in range(P // 4):
+        k = 4 * q
+        lines += [f"v_cmp_ne_u32 vcc, 0, ${3 * P + k}", f"s_and_saveexec_b64 ${q}, vcc", f"s_cbranch_execz {q + 1}f"]
+        lines += [f"v_mov_b32 v{_RUN4_REGS[i]}, ${2 * P + k + i}" for i in range(4)]
+        lines += [f"global_store_dwordx4 ${P + k}, v[{lo}:{hi}], off sc0 sc1", f"{q + 1}:", f"s_or_b64 exec, exec, ${q}"]
+    return "\n".join(lines)
+
+
+@triton.constexpr_function
+def _zs_store_constraints(P, RUN4):
+    c = _put_constraints(P)
+    return c + "".join(f",~{{v{r}}}" for r in _RUN4_REGS) if RUN4 else c
+
+
 @triton.jit
-def _zs_store_pinned(ptrs, words, mask, LAYOUT: tl.constexpr, EACH: tl.constexpr = False):
+def _zs_store_pinned(ptrs, words, mask, LAYOUT: tl.constexpr, EACH: tl.constexpr = False, RUN4: tl.constexpr = False):
     """Store the int32 ``words`` at ``ptrs`` (int32 pointers) in layout ``LAYOUT``, the first copy of each value only
-    (as :func:`_put_pinned`), at system scope."""
+    (as :func:`_put_pinned`), at system scope. ``RUN4``: ``LAYOUT``'s registers come in runs of 4 along the last
+    dimension, at 16 consecutive bytes each (the caller's addresses), and ``mask`` is one value across a run: one
+    16-byte store a run (:func:`_zs_store_asm_run4`) instead of one store a word."""
     LIN: tl.constexpr = as_linear(LAYOUT, ptrs.shape)
     P: tl.constexpr = _elems_per_thread(LIN)
+    tl.static_assert(not RUN4 or (P % 4 == 0 and _run4(LIN)), "RUN4 needs register runs of 4 along the last dim")
     LANE_DUP: tl.constexpr = _broadcast_mask(LIN.lane_bases)
     WARP_DUP: tl.constexpr = _broadcast_mask(LIN.warp_bases)
     tid = tlx.thread_id(0)
     owner = (((tid % 64) & LANE_DUP) | ((tid // 64) & WARP_DUP)) == 0
-    tl.static_assert(EACH or mask is None or P == 1,
+    tl.static_assert(EACH or RUN4 or mask is None or P == 1,
                      "a masked zero-sentinel store of several words a thread takes EACH=True (one predicate a word)")
     if mask is None:
         pred = owner.to(tl.int32)
     else:
         pred = pin((owner & mask).to(tl.int32), LAYOUT)
-    asm_in_layout(_zs_store_asm_each(P) if EACH else _zs_store_asm(P), _put_constraints(P),
-                  [pin(ptrs, LAYOUT), pin(words, LAYOUT), pred], dtype=tl.int64, is_pure=False, pack=P)
+    asm_in_layout(_zs_store_asm_run4(P) if RUN4 else (_zs_store_asm_each(P) if EACH else _zs_store_asm(P)),
+                  _zs_store_constraints(P, RUN4), [pin(ptrs, LAYOUT), pin(words, LAYOUT), pred], dtype=tl.int64,
+                  is_pure=False, pack=P)
 
 
 @triton.jit

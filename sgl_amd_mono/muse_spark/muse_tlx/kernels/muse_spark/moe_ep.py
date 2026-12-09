@@ -317,25 +317,27 @@ def _dn_tiles(w2, le, block, KIT0: tl.constexpr, CH: tl.constexpr):
 
 @triton.jit
 def _mid_rows(mb, pick, R: tl.constexpr):
-    """Each row's ``mid`` of its pick of the expert (``pick [RP]``), whole, into LDS for :func:`bf16.gemv`."""
+    """Each row's ``mid`` of its pick of the expert (``pick [RP]``), whole, into LDS for :func:`bf16.gemv`. In groups
+    of up to 8 rows, each group's loads in LANES (on uTLX one asm of the thread's loads and one wait; without, a
+    wait after each load) and into LDS before the next group's: 16 rows in one group spill on stock u."""
     RP: tl.constexpr = next_pow2(R)
     KP: tl.constexpr = EP_INTER // 32
+    G: tl.constexpr = 8 if RP > 8 else RP
     nw: tl.constexpr = tlx.num_warps()
     LANES: tl.constexpr = blocked([1], [64], [nw], [0])
-    p = pin(tl.arange(0, RP * KP * 16), LANES)
-    row = p // (KP * 16)
-    at = p % (KP * 16)
-    pk = tl.zeros_like(p)
-    for r in tl.static_range(RP):
-        pk = tl.where(row == r, tl.sum(tl.where(tl.arange(0, RP) == r, pick, 0), axis=0), pk)
-    # In LANES: on uTLX one asm of the thread's loads and one wait (without, a wait after each load).
-    got = mb.load_words("mid", pin(2 * mb.row_offset(tl.minimum(row, R - 1)) + pk * (EP_INTER // 2) + at, LANES),
-                        LANES)
-    words = tlx.local_alloc((RP, KP * 16), tl.int32, 1, layout=mx._padded_rows([RP, KP * 16], KP * 16, 8))
-    words = tlx.local_view(words, 0)
-    tlx.local_store(words, tl.reshape(got, [RP, KP * 16]))
+    words = bf16._word_rows_smem(RP, KP)
+    for g in tl.static_range(RP // G):
+        p = pin(tl.arange(0, G * KP * 16), LANES)
+        row = g * G + p // (KP * 16)
+        at = p % (KP * 16)
+        pk = tl.zeros_like(p)
+        for r in tl.static_range(G):
+            pk = tl.where(row == g * G + r, tl.sum(tl.where(tl.arange(0, RP) == g * G + r, pick, 0), axis=0), pk)
+        got = mb.load_words("mid", pin(2 * mb.row_offset(tl.minimum(row, R - 1)) + pk * (EP_INTER // 2) + at, LANES),
+                            LANES)
+        bf16._store_word_rows(words, got, g, G, RP, KP)
     barrier()
-    return tlx.local_reinterpret(words, tl.bfloat16, [RP, KP, 32], layout=mx._padded_rows([RP, KP, 32], KP * 32, 16))
+    return bf16._bf16_rows_view(words, RP, KP)
 
 
 @triton.jit

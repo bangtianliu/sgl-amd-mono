@@ -19,7 +19,7 @@ Layers 0 and 61 keep BF16 experts, each whole on one rank (EP8: expert ``e`` on 
 
 Both weight stages stream K in chunks (``UG_CHUNK`` / ``DN_CHUNK`` k-iterations): a chunk's loads go out before the
 previous chunk's MFMAs, across expert (ug) and block (dn) boundaries, so the weight loads never drain and at most two
-chunks (64 VGPRs) a wave are held; the MFMA chain is ``bf16.gemv``'s, in the same order (bit for bit).
+chunks (64 VGPRs a wave; at 16 rows half chunks, 32 VGPRs: :func:`chunk`) are held; the MFMA chain is ``bf16.gemv``'s, in the same order (bit for bit).
 
 Weights: ``w13`` ``[32 * 8192, 4096]`` and ``w2`` ``[32 * 4096, 4096]`` BF16, the rank's 32 experts stacked
 (gate rows, then up rows, of an expert), in ``weights.bf16_tiles`` order.
@@ -164,9 +164,16 @@ UG_CHUNK = tl.constexpr(32)  # k-iterations a ug chunk (8 tiles of SPLIT 4: 32 V
 DN_CHUNK = tl.constexpr(64)  # k-iterations a dn chunk (8 tiles of SPLIT 8: 32 VGPRs a wave); 2 chunks a block
 
 
+@triton.constexpr_function
+def chunk(full, rows):
+    """A stage's chunk (k-iterations) at ``rows`` rows: ``full`` up to 8 rows, half at 16 (16 rows' A tiles and
+    accumulator leave no room for two full chunks under 256 VGPRs: stock Triton spills)."""
+    return full if rows <= 8 else full // 2
+
+
 @triton.jit
-def _ug_tiles(w13, le, task, KIT0: tl.constexpr):
-    """Chunk ``KIT0 ..`` (``UG_CHUNK`` k-iterations) of gate|up block ``task`` of local expert ``le``: N wave 0 reads
+def _ug_tiles(w13, le, task, KIT0: tl.constexpr, CH: tl.constexpr):
+    """Chunk ``KIT0 ..`` (``CH`` k-iterations) of gate|up block ``task`` of local expert ``le``: N wave 0 reads
     gate rows ``16 task ..``, wave 1 the same up rows (``EP_INTER`` rows later), 4 K-split waves.
 
     The 32 experts' tiles are 2 GiB, and a buffer load's resource covers 2 GiB - 2 bytes (its byte offset an i32):
@@ -176,7 +183,7 @@ def _ug_tiles(w13, le, task, KIT0: tl.constexpr):
         nb0=task,
         K=POOLED,
         kit0=KIT0,
-        KITS=UG_CHUNK,
+        KITS=CH,
         SPLIT=4,
         NW=2,
         GROUP=1,
@@ -204,10 +211,11 @@ def ug_stage(mb, task, w13, RANK: tl.constexpr):
     """ug task ``task``: intermediate values ``16 task ..`` of every local expert, every row."""
     R: tl.constexpr = schedule.rows(mb.plan)
     RP: tl.constexpr = next_pow2(R)
+    CH: tl.constexpr = chunk(UG_CHUNK, R)
     union = union_of(ex1_poll_slt(mb))
     bits, n = _local_mask(union, RANK)
     le0 = _local_expert(bits, 0)
-    tiles = _ug_tiles(w13, tl.maximum(le0, 0), task, 0)  # in flight under the xb wait
+    tiles = _ug_tiles(w13, tl.maximum(le0, 0), task, 0, CH)  # in flight under the xb wait
     # Every xb task's flag, then the rows (local words).
     f = pin(tl.arange(0, 64), L_LANES)
     NG: tl.constexpr = next_pow2(R) // xq_rows(R)  # xb row groups
@@ -215,7 +223,7 @@ def ug_stage(mb, task, w13, RANK: tl.constexpr):
     mb.poll_many_pinned(("xbf", ), (pin((f // NG) * XQ_GROUPS + f % NG, L_LANES), ), L_LANES)
     barrier()
     x_smem = _load_xb_rows(mb, R)
-    NK: tl.constexpr = POOLED // 32 // UG_CHUNK
+    NK: tl.constexpr = POOLED // 32 // CH
     for j in range(n):
         le = _local_expert(bits, j)
         nxt = tl.maximum(_local_expert(bits, j + 1), 0)  # past the last: expert 0's chunk, read and unused
@@ -224,10 +232,10 @@ def ug_stage(mb, task, w13, RANK: tl.constexpr):
         # chunk's MFMAs, so the loads never drain between chunks or experts; 2 chunks (64 VGPRs) a wave at most
         for k in tl.static_range(NK):
             if k + 1 < NK:
-                nt = _ug_tiles(w13, le, task, (k + 1) * UG_CHUNK)
+                nt = _ug_tiles(w13, le, task, (k + 1) * CH, CH)
             else:
-                nt = _ug_tiles(w13, nxt, task, 0)
-            acc = _gemv_acc(x_smem, tiles, k * UG_CHUNK, acc, R)
+                nt = _ug_tiles(w13, nxt, task, 0, CH)
+            acc = _gemv_acc(x_smem, tiles, k * CH, acc, R)
             tiles = nt
         out = mx.gemv_result(acc, RP)  # FP32 [RP, 32]: gate 0 .. 15, up 16 .. 31
         pick, routed = _slot_rows(union, RANK * LOCAL_EXPERTS + le, R, RP)
@@ -289,15 +297,15 @@ def _dn_share(task, n):
 
 
 @triton.jit
-def _dn_tiles(w2, le, block, KIT0: tl.constexpr):
-    """Chunk ``KIT0 ..`` (``DN_CHUNK`` k-iterations) of down block ``block`` of local expert ``le``, from the
+def _dn_tiles(w2, le, block, KIT0: tl.constexpr, CH: tl.constexpr):
+    """Chunk ``KIT0 ..`` (``CH`` k-iterations) of down block ``block`` of local expert ``le``, from the
     expert's own base (as ``_ug_tiles``)."""
     return bf16.load_weight_tiles(
         w2 + le.to(tl.int64) * (POOLED * EP_INTER),
         nb0=block,
         K=EP_INTER,
         kit0=KIT0,
-        KITS=DN_CHUNK,
+        KITS=CH,
         SPLIT=8,
         NW=1,
         GROUP=1,
@@ -337,22 +345,23 @@ def dn_stage(mb, task, w2, RANK: tl.constexpr):
     if n > 0:
         j, sub, step = _dn_share(task, n)
         le = _local_expert(bits, j)
-        tiles = _dn_tiles(w2, le, sub, 0)  # in flight under the midf wait
+        CH: tl.constexpr = chunk(DN_CHUNK, R)
+        tiles = _dn_tiles(w2, le, sub, 0, CH)  # in flight under the midf wait
         pick, routed = _slot_rows(union, RANK * LOCAL_EXPERTS + le, R, RP)
         f = pin(tl.arange(0, UG_TASKS), L_LANES)
         mb.poll_many_pinned(("midf", ), (le * UG_TASKS + f, ), L_LANES)
         barrier()
         x_smem = _mid_rows(mb, pick, R)
-        NK: tl.constexpr = EP_INTER // 32 // DN_CHUNK
+        NK: tl.constexpr = EP_INTER // 32 // CH
         for b in range(sub, DN_BLOCKS, step):
             nb = tl.minimum(b + step, DN_BLOCKS - 1)  # past the last: a block read and unused
             acc = tlx.require_layout(tl.zeros([8, 16, 16], tl.float32), bf16.mfma_layout(8, 1))
             for k in tl.static_range(NK):  # streamed as ug's
                 if k + 1 < NK:
-                    nt = _dn_tiles(w2, le, b, (k + 1) * DN_CHUNK)
+                    nt = _dn_tiles(w2, le, b, (k + 1) * CH, CH)
                 else:
-                    nt = _dn_tiles(w2, le, nb, 0)
-                acc = _gemv_acc(x_smem, tiles, k * DN_CHUNK, acc, R)
+                    nt = _dn_tiles(w2, le, nb, 0, CH)
+                acc = _gemv_acc(x_smem, tiles, k * CH, acc, R)
                 tiles = nt
             out = mx.gemv_result(acc, RP)  # FP32 [RP, 16]
             _dn_put(mb, out, b, pick, routed, R, RANK)

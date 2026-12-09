@@ -154,7 +154,8 @@ def _put_pinned(ptrs, payload, tag, mask, SCOPE: tl.constexpr, LAYOUT: tl.conste
     P: tl.constexpr = _elems_per_thread(LIN)
     tl.static_assert(EACH or UNIFORM or mask is None or P == 1,
                      "a masked put of several pairs a thread takes EACH=True (one predicate a pair) or UNIFORM=True")
-    RUN: tl.constexpr = _contiguous_run(LIN)
+    # EACH stores a pair from its own address, so a contiguous run takes no shared-address form there.
+    RUN: tl.constexpr = _contiguous_run(LIN) and not EACH
     LANE_DUP: tl.constexpr = _broadcast_mask(LIN.lane_bases)
     WARP_DUP: tl.constexpr = _broadcast_mask(LIN.warp_bases)
     bits = payload.to(tl.int32, bitcast=True).to(tl.int64) & 0xFFFFFFFF

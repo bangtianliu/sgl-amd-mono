@@ -56,6 +56,7 @@ from ..fp8 import e4m3_bits
 from .._scheduling import wave_uniform_i32
 from .._tlx import (barrier, dot_operand, glayout, in_layout_of, local_load_in, local_reshape, mfma, next_pow2,
                     regs_per_thread, slice_of, where_in_layout, widen_in)
+from ..glayouts import G as GL
 from ..plan import Stage, placement
 from .dims import GATE_ROW, HEAD_DIM, K_ROW, KV_HEADS, Q_HEADS, QKVG, V_ROW
 from .qkvg import PROJ_WORDS
@@ -164,6 +165,31 @@ def _copy_layout(nw, bits, shape):
     """Rows of a ``[BN, 64]`` chunk of K or V for the direct-to-LDS copies: 16 bytes a thread."""
     per = 128 // bits
     return glayout(gl.BlockedLayout([1, per], [64 // (64 // per), 64 // per], [nw, 1], [1, 0]), shape)
+
+
+@triton.constexpr_function
+def _mfma_g(nw, QM, K, groups=0):
+    """:func:`_mfma` (``groups`` 0) or :func:`_group_layout` as a Gluon layout, for the zero-sentinel and pair
+    stores' asm (which takes a linear layout): the same distribution as the native one, so pinning to it moves
+    nothing."""
+    if int(groups):
+        g = int(groups)
+        return gl.amd.AMDMFMALayout(version=4, instr_shape=[16, 16, int(K)], transposed=True,
+                                    warps_per_cta=[g, int(nw) // g, 1])
+    rw = 2 if int(QM) >= 32 else 1
+    return gl.amd.AMDMFMALayout(version=4, instr_shape=[16, 16, int(K)], transposed=True,
+                                warps_per_cta=[rw, int(nw) // rw])
+
+
+@triton.constexpr_function
+def _pv_g(nw, QM, groups=0):
+    return GL(_mfma_g(nw, QM, 16, groups))
+
+
+@triton.constexpr_function
+def _lse_g(nw, QM, groups=0):
+    """The lse rows' layout: the qk MFMA layout's rows (``slice_of(qk, 1)``; with key groups ``slice_of(qk3, 2)``)."""
+    return GL(gl.SliceLayout(2 if int(groups) else 1, _mfma_g(nw, QM, 32, groups)))
 
 
 @triton.constexpr_function
@@ -925,12 +951,13 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
     c = tlx.require_layout(tl.arange(0, HEAD), slice_of(pv, 0))
     part = ((s * KV_HEADS + g) * GROUP + r[:, None] % GROUP) * HEAD + c[None, :]
     # Zero-sentinel part words, then the lse pairs: no wait, no flag.
-    _put_part(mb, tlx.require_layout(base + r[:, None] // GROUP + 0 * c[None, :], pv), tlx.require_layout(part, pv),
-              tlx.require_layout(out, pv), tlx.require_layout((r < C * GROUP)[:, None] & (c >= 0)[None, :], pv), pv)
-    ql1: tl.constexpr = slice_of(qk, 1)
+    pg: tl.constexpr = _pv_g(NW, QM)
+    _put_part(mb, tlx.require_layout(base + r[:, None] // GROUP + 0 * c[None, :], pg), tlx.require_layout(part, pg),
+              tlx.require_layout(out, pg), tlx.require_layout((r < C * GROUP)[:, None] & (c >= 0)[None, :], pg), pg)
+    lg: tl.constexpr = _lse_g(NW, QM)
     mb.put_pinned("lse", tlx.require_layout(mb.row_offset(base + qi // GROUP) + s * Q_HEADS + g * GROUP + qi % GROUP,
-                                            ql1), tlx.require_layout(lse, ql1), ql1,
-                  mask=tlx.require_layout(qi < C * GROUP, ql1), EACH=True)
+                                            lg), tlx.require_layout(lse, lg), lg,
+                  mask=tlx.require_layout(qi < C * GROUP, lg), EACH=True)
 
 
 # --- attn, AOG: attention-only CTAs, AG splits a task -------------------------------------------------------------
@@ -1143,15 +1170,17 @@ def aog_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, k_ring, 
     r3 = tlx.require_layout(tl.arange(0, QM), slice_of(slice_of(pv3, 2), 0))[None, :, None]
     c3 = tlx.require_layout(tl.arange(0, HEAD), slice_of(slice_of(pv3, 1), 0))[None, None, :]
     part = (((s0 + w3) * KV_HEADS + g) * GROUP + r3 % GROUP) * HEAD + c3
-    _put_part(mb, tlx.require_layout(base + r3 // GROUP + 0 * (w3 + c3), pv3), tlx.require_layout(part, pv3),
-              tlx.require_layout(out, pv3), tlx.require_layout((r3 < C * GROUP) & (c3 >= 0) & (w3 >= 0), pv3), pv3)
+    pg3: tl.constexpr = _pv_g(NW, QM, G)
+    _put_part(mb, tlx.require_layout(base + r3 // GROUP + 0 * (w3 + c3), pg3), tlx.require_layout(part, pg3),
+              tlx.require_layout(out, pg3), tlx.require_layout((r3 < C * GROUP) & (c3 >= 0) & (w3 >= 0), pg3), pg3)
     ql: tl.constexpr = slice_of(qk3, 2)
     w2 = tlx.require_layout(tl.arange(0, G), slice_of(ql, 1))[:, None]
     q2 = tlx.require_layout(tl.arange(0, QM), slice_of(ql, 0))[None, :]
+    lg3: tl.constexpr = _lse_g(NW, QM, G)
     mb.put_pinned("lse",
                   tlx.require_layout(mb.row_offset(base + q2 // GROUP) + (s0 + w2) * Q_HEADS + g * GROUP + q2 % GROUP,
-                                     ql), tlx.require_layout(lse, ql), ql,
-                  mask=tlx.require_layout((q2 < C * GROUP) & (w2 >= 0), ql), EACH=True)
+                                     lg3), tlx.require_layout(lse, lg3), lg3,
+                  mask=tlx.require_layout((q2 < C * GROUP) & (w2 >= 0), lg3), EACH=True)
 
 
 # --- merge --------------------------------------------------------------------------------------------------------

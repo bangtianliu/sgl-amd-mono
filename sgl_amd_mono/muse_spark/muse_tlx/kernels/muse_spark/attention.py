@@ -56,7 +56,7 @@ from ..fp8 import e4m3_bits
 from .._scheduling import wave_uniform_i32
 from .._tlx import (barrier, dot_operand, glayout, in_layout_of, local_load_in, local_reshape, mfma, next_pow2,
                     regs_per_thread, slice_of, where_in_layout, widen_in)
-from ..glayouts import G as GL
+from ..glayouts import G as GL, pin as gpin
 from ..plan import Stage, placement
 from .dims import GATE_ROW, HEAD_DIM, K_ROW, KV_HEADS, Q_HEADS, QKVG, V_ROW
 from .qkvg import PROJ_WORDS
@@ -952,12 +952,12 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
     part = ((s * KV_HEADS + g) * GROUP + r[:, None] % GROUP) * HEAD + c[None, :]
     # Zero-sentinel part words, then the lse pairs: no wait, no flag.
     pg: tl.constexpr = _pv_g(NW, QM)
-    _put_part(mb, tlx.require_layout(base + r[:, None] // GROUP + 0 * c[None, :], pg), tlx.require_layout(part, pg),
-              tlx.require_layout(out, pg), tlx.require_layout((r < C * GROUP)[:, None] & (c >= 0)[None, :], pg), pg)
+    _put_part(mb, gpin(base + r[:, None] // GROUP + 0 * c[None, :], pg), gpin(part, pg),
+              gpin(out, pg), gpin((r < C * GROUP)[:, None] & (c >= 0)[None, :], pg), pg)
     lg: tl.constexpr = _lse_g(NW, QM)
-    mb.put_pinned("lse", tlx.require_layout(mb.row_offset(base + qi // GROUP) + s * Q_HEADS + g * GROUP + qi % GROUP,
-                                            lg), tlx.require_layout(lse, lg), lg,
-                  mask=tlx.require_layout(qi < C * GROUP, lg), EACH=True)
+    mb.put_pinned("lse", gpin(mb.row_offset(base + qi // GROUP) + s * Q_HEADS + g * GROUP + qi % GROUP, lg),
+                  gpin(lse, lg), lg,
+                  mask=gpin(qi < C * GROUP, lg), EACH=True)
 
 
 # --- attn, AOG: attention-only CTAs, AG splits a task -------------------------------------------------------------
@@ -1171,16 +1171,16 @@ def aog_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, k_ring, 
     c3 = tlx.require_layout(tl.arange(0, HEAD), slice_of(slice_of(pv3, 1), 0))[None, None, :]
     part = (((s0 + w3) * KV_HEADS + g) * GROUP + r3 % GROUP) * HEAD + c3
     pg3: tl.constexpr = _pv_g(NW, QM, G)
-    _put_part(mb, tlx.require_layout(base + r3 // GROUP + 0 * (w3 + c3), pg3), tlx.require_layout(part, pg3),
-              tlx.require_layout(out, pg3), tlx.require_layout((r3 < C * GROUP) & (c3 >= 0) & (w3 >= 0), pg3), pg3)
+    _put_part(mb, gpin(base + r3 // GROUP + 0 * (w3 + c3), pg3), gpin(part, pg3),
+              gpin(out, pg3), gpin((r3 < C * GROUP) & (c3 >= 0) & (w3 >= 0), pg3), pg3)
     ql: tl.constexpr = slice_of(qk3, 2)
     w2 = tlx.require_layout(tl.arange(0, G), slice_of(ql, 1))[:, None]
     q2 = tlx.require_layout(tl.arange(0, QM), slice_of(ql, 0))[None, :]
     lg3: tl.constexpr = _lse_g(NW, QM, G)
     mb.put_pinned("lse",
-                  tlx.require_layout(mb.row_offset(base + q2 // GROUP) + (s0 + w2) * Q_HEADS + g * GROUP + q2 % GROUP,
-                                     lg3), tlx.require_layout(lse, lg3), lg3,
-                  mask=tlx.require_layout((q2 < C * GROUP) & (w2 >= 0), lg3), EACH=True)
+                  gpin(mb.row_offset(base + q2 // GROUP) + (s0 + w2) * Q_HEADS + g * GROUP + q2 % GROUP, lg3),
+                  gpin(lse, lg3), lg3,
+                  mask=gpin((q2 < C * GROUP) & (w2 >= 0), lg3), EACH=True)
 
 
 # --- merge --------------------------------------------------------------------------------------------------------

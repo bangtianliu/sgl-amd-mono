@@ -55,11 +55,13 @@ BASES = {
     "ug": 0,
     "dn": 0,
 }
+# Past one row the head tasks (the launch's k and v to the KV cache) take the gate CTAs 0 ..: there they run after the
+# gate and before oproj, off the attention CTAs, whose merge task would otherwise wait behind them.
 # Up to 8 rows the comb tasks take CTAs 0 .. 63, so the 128 unpool tasks on CTAs 64 .. 191 follow ex2 tasks only
 # (behind a comb task, an unpool poll would also wait for comb's cmb puts). Out's tasks (128 at 8 rows) take CTAs
 # 192 .. 255, then comb's 0 .., never an unpool CTA: there an out task would first wait (vmcnt) for the unpool
 # task's 8 system-scope puts.
-CHAINED_BASES = {**BASES, "tail": 64, "router": 160, "pool": 224, "merge": 128, "exr": 0, "comb": 0, "unpool": 64,
+CHAINED_BASES = {**BASES, "head": 0, "tail": 64, "router": 160, "pool": 224, "merge": 128, "exr": 0, "comb": 0, "unpool": 64,
                  "rearm": 128, "out": 192}
 NEXT_BASES = {**CHAINED_BASES, "qnext": 192, "out": 96, "exr": 128}
 # WIDE: past 8 rows the attention tail takes CTAs 64 .. 191 (8 tasks a row),

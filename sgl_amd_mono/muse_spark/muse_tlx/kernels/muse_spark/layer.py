@@ -322,9 +322,10 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
     task, active = schedule.stage_task(PLAN, "pool")
     if active:
         moe_pool.pool_stage(mb, task, w_pool, RANK)
-    task, active = schedule.stage_task(PLAN, "slt")
-    if active:
-        moe_experts.slot_table_stage(mb)
+    if schedule.has_stage(PLAN, "slt"):
+        task, active = schedule.stage_task(PLAN, "slt")
+        if active:
+            moe_experts.slot_table_stage(mb)
     if BF16_EXPERTS:
         task, active = schedule.stage_task(PLAN, "xb")
         if active:
@@ -368,7 +369,7 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
             # whole K, SiLU and the quant into h1), then ex2's weights ahead of ex2's gather. The ex2 lane's first
             # expert comes from route alone, so its weights go out before the gather.
             e2 = moe_experts.ex2_first_expert(mb, task2)
-            union = moe_experts.union_of(moe_experts.ex1_poll_slt(mb))
+            union = moe_experts.ex1_union(mb)
             first1 = moe_experts.ex1_first(task1, union, w13, w13s, s13_we, s13_se, s13_lin, s13_nb)
             a1 = moe_experts.ex1_xq(mb)
             if active1:

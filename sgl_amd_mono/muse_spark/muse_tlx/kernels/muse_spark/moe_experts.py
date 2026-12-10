@@ -112,11 +112,12 @@ def stages(bases, rows, exr_parts, bf16_experts):
     if bf16_experts:
         raise NotImplementedError("the TLX layer covers the MXFP4 experts")
     if not ksplit(rows):
+        # SSD: past KSPLIT_ROWS rows every ex1 CTA builds the union from route itself (:func:`ex1_union`), so there
+        # is no slt stage: no route -> slt -> ex1 hop, no slot-table stores and reloads.
         slt, xq, ex1, ex2 = placement(bases, ("slt", "xq", "ex1", "ex2"))
         return (
-            Stage("slt", 1, slt, reads=("route", ), writes=("slt", "sltf")),
             Stage("xq", xq_tasks(rows), xq, reads=("cg", ), writes=("xq", "xqf")),
-            Stage("ex1", int(EX1_TASKS), ex1, reads=("slt", "sltf", "xq", "xqf", "route"), writes=("h1", )),
+            Stage("ex1", int(EX1_TASKS), ex1, reads=("xq", "xqf", "route"), writes=("h1", )),
             Stage("ex2", int(EX2_TASKS), ex2, reads=("route", "h1"), writes=("rr", "rz")),
         )
     if exr_parts not in (1, 2, int(EXR_PARTS)):
@@ -419,11 +420,9 @@ def _wide_slots(ids, RP: tl.constexpr):
 
 
 @triton.jit
-def slot_table_stage(mb):
-    """The slot table: polls every row's picks (``route``), builds the union of their experts (:func:`_ballot_slots`
-    up to 64 picks, 8 rows; :func:`_wide_slots` past them, up to 16 rows) and publishes a word a pick
-    (``id | slot << 8 | owner << 15 | count << 16``) and the ``[pick, row]`` table in ``slt``, then the ``sltf``
-    flag."""
+def _slot_union(mb):
+    """The union of the launch's picks from ``route`` (polled): ``(ids, owner, slot, count, table)``, by
+    :func:`_ballot_slots` up to 64 picks (8 rows) and :func:`_wide_slots` past them (up to 16 rows)."""
     R: tl.constexpr = schedule.rows(mb.plan)
     RP: tl.constexpr = _next_pow2(R)
     NP: tl.constexpr = RP * TOP_K
@@ -432,9 +431,29 @@ def slot_table_stage(mb):
     row_at = mb.row_offset(tl.minimum(pk // TOP_K, R - 1))
     ids = mb.poll_pinned("route", row_at + in_layout_of(pk % TOP_K, row_at), L_LANES)
     if NP <= 64:
-        ids, owner, slot, count, table = _ballot_slots(ids, RP)
+        return _ballot_slots(ids, RP)
     else:
-        ids, owner, slot, count, table = _wide_slots(ids, RP)
+        return _wide_slots(ids, RP)
+
+
+@triton.jit
+def ex1_union(mb):
+    """The union ex1 and ex2 use past ``KSPLIT_ROWS`` rows (SSD): built by the CTA itself from ``route``
+    (:func:`_slot_union`, the slt stage's own computation, so the same integers), instead of polling the slt stage's
+    flag and loading its words and table."""
+    return _slot_union(mb)
+
+
+@triton.jit
+def slot_table_stage(mb):
+    """The slot table: polls every row's picks (``route``), builds the union of their experts (:func:`_ballot_slots`
+    up to 64 picks, 8 rows; :func:`_wide_slots` past them, up to 16 rows) and publishes a word a pick
+    (``id | slot << 8 | owner << 15 | count << 16``) and the ``[pick, row]`` table in ``slt``, then the ``sltf``
+    flag."""
+    R: tl.constexpr = schedule.rows(mb.plan)
+    RP: tl.constexpr = _next_pow2(R)
+    NP: tl.constexpr = RP * TOP_K
+    ids, owner, slot, count, table = _slot_union(mb)
     p = ar(NP, L_LANES)
     word = pin(ids | in_layout_of(slot << 8, ids) | in_layout_of(owner << 15, ids) | in_layout_of(count << 16, ids),
                L_LANES)

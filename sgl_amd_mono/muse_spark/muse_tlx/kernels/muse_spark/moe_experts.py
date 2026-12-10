@@ -1216,10 +1216,11 @@ def ex2_finish(mb, task, loads, expert, union, w2, w2s, stride_we, stride_se, st
             # [WB] Past 64 distinct experts, a lane with second-batch slots: the first batch's last slot also issues
             # the second batch's second slot's weights, so that batch starts with two slots' weights in flight (A 2)
             # (:func:`_ex2_tail_batch`). The products are the per-slot ones, so the values are the same bit for bit.
-            tiles = _ex2_first_batch(mb, task, union, lane, count, tiles, (p_smem, s_smem), picks_smem, w2, w2s,
-                                     stride_we, stride_se, stride_slin, stride_snb, S, A, 2, RANK)
+            # (A new name: a runtime branch may not change the type of ``tiles``.)
+            wb = _ex2_first_batch(mb, task, union, lane, count, tiles, (p_smem, s_smem), picks_smem, w2, w2s,
+                                  stride_we, stride_se, stride_slin, stride_snb, S, A, 2, RANK)
             _ex2_tail_batch(mb, task, union, lane, count, w2, w2s, stride_we, stride_se, stride_slin, stride_snb, S,
-                            2, RANK, (tiles[S], tiles[S + 1]))
+                            2, RANK, (wb[S], wb[S + 1]))
         else:
             # No second-batch slot on this lane (every lane at 64 distinct experts or fewer): as before [WB].
             _ex2_first_batch(mb, task, union, lane, count, tiles, (p_smem, s_smem), picks_smem, w2, w2s, stride_we,

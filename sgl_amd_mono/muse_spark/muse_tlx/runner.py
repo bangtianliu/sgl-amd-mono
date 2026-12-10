@@ -174,7 +174,7 @@ STEP_PREP = True
 # F2: the last launch's own normed output (its ``a_out``: the final norm, fp32 residual,
 # the norm's gain and eps as an inner layer's) is the final hidden state, not SGLang's
 # torch norm of the residual rounded to bf16 first (``_final_norm``). Not bit-exact with it.
-FINAL_NORM_IN_LAUNCH = True
+FINAL_NORM_IN_LAUNCH = False
 # the kernels' input-norm eps (``moe_tail.PRE_EPS``): the final norm folds in only with it
 _KERNEL_PRE_EPS = 1e-5
 

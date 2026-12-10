@@ -1182,7 +1182,7 @@ def _ex2_tail_batch(mb, task, union, lane, count, w2, w2s, stride_we, stride_se,
     ``EX2_TAIL`` of them (a launch just past 64 distinct experts) gathers only those, not S; else the whole batch.
     The products are the per-slot ones either way, so the values are the same bit for bit."""
     T: tl.constexpr = EX2_TAIL
-    tl.static_assert(A < T and T < S, "ex2's short tail: fewer slots than the batch, more than ahead")
+    tl.static_assert(A <= T and T < S, "ex2's short tail: fewer slots than the batch, at least as many as ahead")
     if count <= lane + (S + T) * LANES:
         _ex2_tail_slots(mb, task, union, lane, count, w2, w2s, stride_we, stride_se, stride_slin, stride_snb, S, T,
                         A, RANK, first)
@@ -1211,20 +1211,47 @@ def ex2_finish(mb, task, loads, expert, union, w2, w2s, stride_we, stride_se, st
         p_smem, s_smem, picks_smem = _ex2_gather_lane(mb, union, lane, S, True)
     else:
         p_smem, s_smem = _ex2_gather_lane(mb, union, lane, S, False)
+    if S < RP:
+        if count > lane + S * LANES:
+            # [WB] Past 64 distinct experts, a lane with second-batch slots: the first batch's last slot also issues
+            # the second batch's second slot's weights, so that batch starts with two slots' weights in flight (A 2)
+            # (:func:`_ex2_tail_batch`). The products are the per-slot ones, so the values are the same bit for bit.
+            tiles = _ex2_first_batch(mb, task, union, lane, count, tiles, (p_smem, s_smem), picks_smem, w2, w2s,
+                                     stride_we, stride_se, stride_slin, stride_snb, S, A, 2, RANK)
+            _ex2_tail_batch(mb, task, union, lane, count, w2, w2s, stride_we, stride_se, stride_slin, stride_snb, S,
+                            2, RANK, (tiles[S], tiles[S + 1]))
+        else:
+            # No second-batch slot on this lane (every lane at 64 distinct experts or fewer): as before [WB].
+            _ex2_first_batch(mb, task, union, lane, count, tiles, (p_smem, s_smem), picks_smem, w2, w2s, stride_we,
+                             stride_se, stride_slin, stride_snb, S, A, 1, RANK)
+    else:
+        for k in tl.static_range(S):
+            i = lane + k * LANES
+            if k + A < S:
+                tiles += (_ex2_loads(task, True, _slot_expert(union, i + A * LANES), w2, w2s, stride_we, stride_se,
+                                     stride_slin, stride_snb), )
+            if i < count:
+                if R > 1:
+                    _ex2_compute_picked(mb, task, tiles[k], (p_smem, s_smem), picks_smem, k, RANK)
+                else:
+                    picks = _row_picks(union, _slot_expert(union, i), R)
+                    _ex2_compute(mb, task, tiles[k], (p_smem, s_smem), picks, RANK, k * M_DUP)
+
+
+@triton.jit
+def _ex2_first_batch(mb, task, union, lane, count, tiles, a, picks_smem, w2, w2s, stride_we, stride_se, stride_slin,
+                     stride_snb, S: tl.constexpr, A: tl.constexpr, B: tl.constexpr, RANK: tl.constexpr):
+    """Past 8 rows, :func:`ex2_finish`'s first batch: the lane's slots ``0 .. S - 1``, each slot's ``A`` slots ahead
+    of its product; the last also issues the second batch's first ``B`` slots' weights ([MS] B 1: no cold start;
+    [WB] B 2). Returns the tiles, the second batch's at ``S ..``."""
     for k in tl.static_range(S):
         i = lane + k * LANES
-        if k + A < S or S < RP:  # [MS] past 8 rows the second batch's first slots too: no cold start
-            tiles += (_ex2_loads(task, True, _slot_expert(union, i + A * LANES), w2, w2s, stride_we, stride_se,
-                                 stride_slin, stride_snb), )
+        tiles += (_ex2_loads(task, True, _slot_expert(union, i + A * LANES), w2, w2s, stride_we, stride_se,
+                             stride_slin, stride_snb), )
+        if k + 1 == S:
+            for b in tl.static_range(1, B):
+                tiles += (_ex2_loads(task, True, _slot_expert(union, i + (A + b) * LANES), w2, w2s, stride_we,
+                                     stride_se, stride_slin, stride_snb), )
         if i < count:
-            if R > 1:
-                _ex2_compute_picked(mb, task, tiles[k], (p_smem, s_smem), picks_smem, k, RANK)
-            else:
-                picks = _row_picks(union, _slot_expert(union, i), R)
-                _ex2_compute(mb, task, tiles[k], (p_smem, s_smem), picks, RANK, k * M_DUP)
-    if S < RP:
-        # Past 64 distinct experts (more than S slots a lane, so past 8 rows): the lane's slots S .. 2S - 1 in a
-        # second batch of the same form (:func:`_ex2_tail_batch`). A lane has at most 2 S slots.
-        if count > lane + S * LANES:
-            _ex2_tail_batch(mb, task, union, lane, count, w2, w2s, stride_we, stride_se, stride_slin, stride_snb, S,
-                            1, RANK, (tiles[S], ))
+            _ex2_compute_picked(mb, task, tiles[k], a, picks_smem, k, RANK)
+    return tiles

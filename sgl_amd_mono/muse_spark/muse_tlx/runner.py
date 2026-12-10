@@ -168,6 +168,16 @@ USE_KERNELS = os.environ.get("SGLANG_AMD_MONO_MUSE_KERNELS", "1") == "1"
 # SGLANG_AMD_MONO_MUSE_BF16_MONO=0: layers 0 and 61 on SGLang's modules (FlyDSL's switch, the same default)
 BF16_MONO = os.environ.get("SGLANG_AMD_MONO_MUSE_BF16_MONO", "1") == "1"
 
+# F1a: a step's row lengths, write slots, multi-request page tables and the first launch's
+# owned columns in one kernel (``step_prep``), not 9 to 11 torch kernels; the same integers
+STEP_PREP = True
+# F2: the last launch's own normed output (its ``a_out``: the final norm, fp32 residual,
+# the norm's gain and eps as an inner layer's) is the final hidden state, not SGLang's
+# torch norm of the residual rounded to bf16 first (``_final_norm``). Not bit-exact with it.
+FINAL_NORM_IN_LAUNCH = True
+# the kernels' input-norm eps (``moe_tail.PRE_EPS``): the final norm folds in only with it
+_KERNEL_PRE_EPS = 1e-5
+
 # the stored MXFP4 expert tensors SGLang keeps beside its a4w4 preshuffled copy for a monokernel
 STORED_EXPERTS = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
 
@@ -842,9 +852,13 @@ class MuseTlxRunner:
             self._compile_bound()
 
     # ---------------------------------------------------------------- launches
-    def _step_ops(self, rows: int, q_len: int, forward_batch) -> tuple:
+    def _step_ops(self, rows: int, q_len: int, forward_batch, stream=None, h=None) -> tuple:
         """This step's row lengths and full / SWA write slots (int32 ``[rows]``), made at
-        its first kernel launch (in the graph when capturing) and shared by its layers."""
+        its first kernel launch (in the graph when capturing) and shared by its layers.
+        With ``h`` (``STEP_PREP``), the same launch also copies the rank's columns of
+        ``stream`` into it."""
+        if self._ops is None and STEP_PREP:
+            self._ops = self._step_prep(rows, q_len, forward_batch, stream, h)
         if self._ops is None:
             verify = forward_batch.forward_mode.is_target_verify()
             loc = forward_batch.out_cache_loc
@@ -859,6 +873,26 @@ class MuseTlxRunner:
         if self._ops[:2] != (rows, q_len):
             raise RuntimeError(f"Muse Spark TLX launch: {rows} rows of {q_len} in a step of {self._ops[:2]}")  # fmt: skip
         return self._ops[2:]
+
+    def _step_prep(self, rows: int, q_len: int, forward_batch, stream, h) -> tuple:
+        """``_step_ops``'s tuple from one ``step_prep`` launch: the same row lengths, slots
+        and tables as ``row_lengths`` / ``write_slots`` / ``_step_tables``."""
+        from .step_prep import step_prep
+
+        requests = rows // q_len
+        meta = self.backend.forward_metadata
+        tables = {}
+        if requests == 1:
+            out_tables = (page_table(meta, False, 1), page_table(meta, True, 1), TABLE_STRIDE)
+        else:
+            tables = dict(src_full=page_table(meta, False, requests), src_swa=page_table(meta, True, requests), dst_tables=self._tables)  # fmt: skip
+            out_tables = (self._tables[0, :requests], self._tables[1, :requests], self._tables.stride(1))
+        lens, slot_full, slot_swa = step_prep(
+            seq_lens=forward_batch.seq_lens, out_cache_loc=forward_batch.out_cache_loc, swa_map=self.swa_map,
+            rows=rows, q_len=q_len, verify=forward_batch.forward_mode.is_target_verify(),
+            stream=stream if h is not None else None, h_dst=h, own0=self.rank * OWNED, **tables,
+        )  # fmt: skip
+        return rows, q_len, lens, slot_full, slot_swa if slot_swa is not None else slot_full, out_tables
 
     def _step_tables(self, requests: int) -> tuple:
         """This step's (full, SWA) page tables and their row stride: one request's
@@ -928,7 +962,14 @@ class MuseTlxRunner:
         if not (attn_input.dtype == torch.bfloat16 and attn_input.is_contiguous() and tuple(attn_input.shape) == (rows, HIDDEN)):  # fmt: skip
             raise RuntimeError(f"Muse Spark TLX launch: attention input {tuple(attn_input.shape)} {attn_input.dtype}")  # fmt: skip
         k_cache, v_cache, is_swa = self.caches[i]
-        seq_len, slot_full, slot_swa, (table_full, table_swa, stride) = self._step_ops(rows, q_len, forward_batch)  # fmt: skip
+        # this rank's residual columns: the previous launch's, or sliced off whole rows
+        # (into the other parity's buffer: the outputs never alias the inputs); at a step's
+        # first launch ``step_prep`` slices them (``STEP_PREP``)
+        h = self._owned if self._owned is not None else self._own[(i + 1) & 1, :rows]
+        prep_h = STEP_PREP and self._ops is None and self._owned is None
+        seq_len, slot_full, slot_swa, (table_full, table_swa, stride) = self._step_ops(
+            rows, q_len, forward_batch, stream=stream, h=h if prep_h else None
+        )  # fmt: skip
         tapped = aux is not None and aux_slot >= 0
         checked = CHECK and not capturing()
         if checked:
@@ -937,12 +978,7 @@ class MuseTlxRunner:
         # a tap on an owned-columns launch is the kernel's (bf16(h'') stored per task); on a
         # whole-rows one (SGLang's successor, check mode) the rows are copied
         tap = aux.unflatten(1, (-1, HIDDEN)) if tapped and not whole else None
-        # this rank's residual columns: the previous launch's, or sliced off whole rows
-        # (into the other parity's buffer: the outputs never alias the inputs)
-        if self._owned is not None:
-            h = self._owned
-        else:
-            h = self._own[(i + 1) & 1, :rows]
+        if self._owned is None and not prep_h:
             h.copy_(stream[:, owned(self.rank)])
         h_out = stream if whole else self._own[i & 1, :rows]
         a_out = self._attn[i & 1, :rows]
@@ -961,8 +997,19 @@ class MuseTlxRunner:
             # rounds them to pre_norm_dtype first)
             if not whole:
                 raise RuntimeError(f"Muse Spark TLX launch: layer {i} rounds to {pre_norm_dtype} before its norm, its launch keeps owned columns")  # fmt: skip
+            if self._final_norm_folds(i, checked):
+                return stream, a_out
             return stream, self._final_norm(i, stream, pre_norm_dtype)
         return stream, a_out
+
+    def _final_norm_folds(self, i: int, checked: bool) -> bool:
+        """Whether layer ``i``'s launch output stands for the final norm (``FINAL_NORM_IN_LAUNCH``):
+        not in check mode (it compares SGLang's math), and only with the kernels' eps."""
+        if not FINAL_NORM_IN_LAUNCH or checked:
+            return False
+        b = self.boundaries[i]
+        eps = getattr(getattr(b, "_pre_norm", None), "eps", None)
+        return eps is not None and abs(float(eps) - _KERNEL_PRE_EPS) < 1e-12
 
     def _final_norm(self, i: int, stream, dtype):
         """Layer ``i``'s output norm of ``stream`` rounded to ``dtype``, in bf16: SGLang's

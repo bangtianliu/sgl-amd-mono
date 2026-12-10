@@ -6,6 +6,7 @@ slices and their MXFP4 layout, the dense packing, and check mode's ULP counts.
 The kernels themselves are stubbed (``_launch_layer``, or a fake kernel module)."""
 
 import ast
+import os
 import pathlib
 from types import SimpleNamespace
 from unittest import mock
@@ -21,6 +22,17 @@ from sgl_amd_mono.muse_spark.muse_tlx.kernels.weights import bf16_tiles
 KV_STRIDE = (
     128  # cache elements a slot: 2 KV heads x 64 (kernels/muse_spark/attention.py)
 )
+
+
+@pytest.fixture(autouse=True)
+def _torch_step_ops():
+    """These tests drive the runner on CPU with stand-in launches: the step setup and the
+    final norm as torch ops (``step_prep`` has its own interpreter test, F1a / F2). Under
+    TRITON_INTERPRET=1 the step setup runs ``step_prep`` instead, the same assertions."""
+    prep = os.environ.get("TRITON_INTERPRET") == "1"
+    with mock.patch.object(R, "STEP_PREP", prep), mock.patch.object(R, "FINAL_NORM_IN_LAUNCH", False):
+        yield
+
 
 
 # ------------------------------------------------------------------ KV format, deadline

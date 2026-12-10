@@ -124,6 +124,8 @@ GATE_BASE_FULL = 160
 # first) and two on each of CTAs 160 .. 191; with 128 (128 .. 255) the gate is one task on each of CTAs 0 .. 127, off
 # the attention CTAs. Only the front's bases differ: the tail's are untouched.
 AOG_GATE2_BASE = 160
+# OP: past 8 rows, merge's tasks of each half of the rows (8 rows x MERGE_TASKS) on CTAs 128 .. 255.
+MERGE_HALF = 128
 
 
 def aog(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: bool, multi_req: bool, kv_page: int = 16) -> int:
@@ -191,8 +193,17 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
     # least the comb1 hop, 6-7 us after the last ex2): their 160 KiB of touches fit that wait.
     mwt = rows in (8, 16) and chain == 8 and own_qkvg and not nq and kv_page == 16 and not bf16_experts and warm_next
     mw = qkvg.mw_stages(_bases(rows, nq, "unpool")["unpool"]) if mwt else ()
-    stages = ((Stage("code", CODE_TASKS, CODE_BASE), ) + front +
-              attention.stages(abases, splits, rows, chain, own_qkvg, multi_req, ag) +
+    attn = attention.stages(abases, splits, rows, chain, own_qkvg, multi_req, ag)
+    if rows > 8:
+        # OP: past 8 rows merge's 256 tasks would wrap onto CTAs 0 .. 127, so every CTA would hold a merge task and
+        # oproj (CTAs 0 .. 127) could only start its 128 KB w_o stream after that CTA's merge. Instead merge runs as
+        # two stages of 128 on CTAs 128 .. 255 (rows 0-7, then rows 8-15), and CTAs 0 .. 127 reach oproj from their
+        # gate / head tasks: w_o streams while they wait for z, as at 8 rows.
+        m = attn[-1]
+        assert m.name == "merge" and m.tasks == 2 * MERGE_HALF and m.base == MERGE_HALF, m
+        attn = attn[:-1] + (Stage("merge", MERGE_HALF, m.base, reads=m.reads, writes=m.writes),
+                            Stage("merge2", MERGE_HALF, m.base, reads=m.reads, writes=m.writes))
+    stages = ((Stage("code", CODE_TASKS, CODE_BASE), ) + front + attn +
               attn_tail.stages(_bases(rows, nq, "oproj", "tail"), rows) +
               moe_route.stages(_route_bases(rows, nq), rows) +
               moe_pool.stages(_bases(rows, nq, "pool"), rows) +
@@ -279,6 +290,10 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
     task, active = schedule.stage_task(PLAN, "merge")
     if active:
         attention.merge_stage(mb, task, SPLITS, seq_len, WIN, MULTI)
+    if schedule.has_stage(PLAN, "merge2"):
+        task, active = schedule.stage_task(PLAN, "merge2")
+        if active:
+            attention.merge_stage(mb, schedule.stage_tasks(PLAN, "merge") + task, SPLITS, seq_len, WIN, MULTI)
     task, active = schedule.stage_task(PLAN, "oproj")
     if active:
         attn_tail.oproj_stage(mb, task, w_o, RANK)

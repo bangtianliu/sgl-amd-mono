@@ -70,7 +70,7 @@ def stages(bases, rows):
     ) + rearm
 
 
-RE_FIRST = 64  # router tasks before the WIDE router (192 ..) wraps: rows 0-7
+RE_FIRST = tl.constexpr(64)  # router tasks before the WIDE router (192 ..) wraps: rows 0-7
 RE_BASE = 0  # routerpre / routerpost: CTAs 0 .., the wrapped tasks' CTAs (oproj's)
 
 
@@ -80,7 +80,7 @@ def router_tasks(rows):
 
 def late_router_tasks(rows):
     """RE: the router tasks that run as routerpre + routerpost (past 8 rows), else 0."""
-    return max(router_tasks(rows) - RE_FIRST, 0) if rows > 8 else 0
+    return max(router_tasks(rows) - int(RE_FIRST), 0) if rows > 8 else 0
 
 
 def pre_stages(rows):

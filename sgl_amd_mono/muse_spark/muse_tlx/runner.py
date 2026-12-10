@@ -1009,7 +1009,11 @@ class MuseTlxRunner:
             return False
         b = self.boundaries[i]
         eps = getattr(getattr(b, "_pre_norm", None), "eps", None)
-        return eps is not None and abs(float(eps) - _KERNEL_PRE_EPS) < 1e-12
+        folds = eps is not None and abs(float(eps) - _KERNEL_PRE_EPS) < 1e-12
+        if not getattr(self, "_final_norm_logged", False):
+            self._final_norm_logged = True
+            logger.info("Muse Spark TLX monokernels: rank %d final norm (eps %s) %s", self.rank, eps, "in the last launch" if folds else "as SGLang's torch norm")  # fmt: skip
+        return folds
 
     def _final_norm(self, i: int, stream, dtype):
         """Layer ``i``'s output norm of ``stream`` rounded to ``dtype``, in bf16: SGLang's

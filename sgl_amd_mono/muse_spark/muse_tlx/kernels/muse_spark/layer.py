@@ -228,31 +228,53 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
                                 KV_PAGE: tl.constexpr = attention.PAGE, MULTI: tl.constexpr = False,
                                 AG: tl.constexpr = 1):
     """One decode step of one layer on rank ``RANK``: every stage of ``PLAN`` in plan order."""
-    peers = mailbox.load_peers(bases, RANK, layer & 1, WORLD)
-    mb = mailbox.Mailbox(scratch, mailbox.launch_tag(step, layer), PLAN, peers)
-    task, active = schedule.stage_task(PLAN, "code")
-    if active:
-        code_warm.code_warm_stage(task, schedule.stage_tasks(PLAN, "code"), scratch, code_offset, code_quads)
     (w_qkvg, a_in, seq_len, slot, page_table, table_stride, k_cache, v_cache, cos_sin, w_o, h_in, alpha1, beta1,
      pre_gain) = attn_ops
-    (router_w, router_bias, w_pool, w13, w13s, s13_we, s13_se, s13_lin, s13_nb, w2, w2s, s2_we, s2_se, s2_lin, s2_nb,
-     pre_exp_gain, pen_gain, w_post, post_gain, alpha2, beta2, in_gain, h_next, a_out) = moe_ops
-
     # AOG: the attn task's first KV steps go out at entry, ahead of the CTA's gate task and the q poll, where the ring
     # fits beside the qkvg and gate stages' LDS (up to 8 rows: their x rows take 64 KB); past 8 rows (128 KB) they go
     # out after the gate task.
     AOG_EARLY: tl.constexpr = AG > 1 and schedule.rows(PLAN) <= 8
+    # WE: on a qkvg CTA the task runs first, and its weight loads go out before the peers' bases and the launch tag
+    # are loaded (scalar loads: their wait, lgkmcnt(0), would hold back the stream; qkvg.qkvg_stage_entry). Every
+    # other CTA loads them at entry, as before. Both arms yield them, so each is loaded once, before any store (the
+    # loads stay scalar). No qkvg CTA holds a code task; a qkvg CTA that holds an AOG-early attn task (1x8 full: CTAs
+    # 128 .. 159) keeps the old order (its KV steps first, then qkvg after the setup, below).
+    OWN: tl.constexpr = schedule.has_stage(PLAN, "qkvg")
+    if OWN:
+        task, active = schedule.stage_task(PLAN, "qkvg")
+        if AOG_EARLY:
+            a_task, a_active = schedule.stage_task(PLAN, "attn")
+            we = active and not a_active
+        else:
+            we = active
+        if we:
+            deltas, tag = qkvg.qkvg_stage_entry(scratch, step, layer, bases, w_qkvg, a_in, HIDDEN, PLAN, RANK, WORLD,
+                                                task)
+        else:
+            deltas = mailbox.load_peers(bases, RANK, layer & 1, WORLD).deltas
+            tag = mailbox.launch_tag(step, layer)
+        peers = mailbox.Peers(deltas, RANK, layer & 1)
+    else:
+        peers = mailbox.load_peers(bases, RANK, layer & 1, WORLD)
+        tag = mailbox.launch_tag(step, layer)
+    mb = mailbox.Mailbox(scratch, tag, PLAN, peers)
+    task, active = schedule.stage_task(PLAN, "code")
+    if active:
+        code_warm.code_warm_stage(task, schedule.stage_tasks(PLAN, "code"), scratch, code_offset, code_quads)
+    (router_w, router_bias, w_pool, w13, w13s, s13_we, s13_se, s13_lin, s13_nb, w2, w2s, s2_we, s2_se, s2_lin, s2_nb,
+     pre_exp_gain, pen_gain, w_post, post_gain, alpha2, beta2, in_gain, h_next, a_out) = moe_ops
+
     if AOG_EARLY:
         k_ring, v_ring = attention.aog_ring(k_cache)
         task, active = schedule.stage_task(PLAN, "attn")
         if active:
             attention.aog_prologue(mb, task, seq_len, page_table, table_stride, k_cache, v_cache, k_ring, v_ring,
                                    SPLITS, KV_PAGE)
-    OWN: tl.constexpr = schedule.has_stage(PLAN, "qkvg")
-    if OWN:
-        task, active = schedule.stage_task(PLAN, "qkvg")
-        if active:
-            qkvg.qkvg_stage(mb, task, w_qkvg, a_in, HIDDEN)
+        if OWN:
+            # WE's exception: the qkvg task of a CTA that also holds an AOG-early attn task, here as before WE.
+            q_task, q_active = schedule.stage_task(PLAN, "qkvg")
+            if q_active and active:
+                qkvg.qkvg_stage(mb, q_task, w_qkvg, a_in, HIDDEN)
     task, active = schedule.stage_task(PLAN, "gate")
     if active:
         qkvg.gate_stage(mb, task, w_qkvg, a_in, HIDDEN)

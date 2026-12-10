@@ -194,13 +194,14 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
     mwt = rows in (8, 16) and chain == 8 and own_qkvg and not nq and kv_page == 16 and not bf16_experts and warm_next
     mw = qkvg.mw_stages(_bases(rows, nq, "unpool")["unpool"]) if mwt else ()
     attn = attention.stages(abases, splits, rows, chain, own_qkvg, multi_req, ag)
-    if rows > 8:
-        # OP: past 8 rows merge's 256 tasks would wrap onto CTAs 0 .. 127, so every CTA would hold a merge task and
+    if rows > 8 and attn[-1].tasks == 2 * MERGE_HALF:
+        # OP: at 16 rows merge's 256 tasks would wrap onto CTAs 0 .. 127, so every CTA would hold a merge task and
         # oproj (CTAs 0 .. 127) could only start its 128 KB w_o stream after that CTA's merge. Instead merge runs as
         # two stages of 128 on CTAs 128 .. 255 (rows 0-7, then rows 8-15), and CTAs 0 .. 127 reach oproj from their
         # gate / head tasks: w_o streams while they wait for z, as at 8 rows.
+        # (9-15 rows keep one merge stage: fewer than 128 tasks wrap onto CTAs 0 .. 127.)
         m = attn[-1]
-        assert m.name == "merge" and m.tasks == 2 * MERGE_HALF and m.base == MERGE_HALF, m
+        assert m.name == "merge" and m.base == MERGE_HALF, m
         attn = attn[:-1] + (Stage("merge", MERGE_HALF, m.base, reads=m.reads, writes=m.writes),
                             Stage("merge2", MERGE_HALF, m.base, reads=m.reads, writes=m.writes))
     stages = ((Stage("code", CODE_TASKS, CODE_BASE), ) + front + attn +

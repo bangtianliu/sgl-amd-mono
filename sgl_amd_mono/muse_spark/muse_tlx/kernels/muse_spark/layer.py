@@ -204,7 +204,7 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
         assert m.name == "merge" and m.base == MERGE_HALF, m
         attn = attn[:-1] + (Stage("merge", MERGE_HALF, m.base, reads=m.reads, writes=m.writes),
                             Stage("merge2", MERGE_HALF, m.base, reads=m.reads, writes=m.writes))
-    stages = ((Stage("code", CODE_TASKS, CODE_BASE), ) + front + attn +
+    stages = ((Stage("code", CODE_TASKS, CODE_BASE), ) + front + attn + moe_route.pre_stages(rows) +
               attn_tail.stages(_bases(rows, nq, "oproj", "tail"), rows) +
               moe_route.stages(_route_bases(rows, nq), rows) +
               moe_pool.stages(_bases(rows, nq, "pool"), rows) +
@@ -295,6 +295,11 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
         task, active = schedule.stage_task(PLAN, "merge2")
         if active:
             attention.merge_stage(mb, schedule.stage_tasks(PLAN, "merge") + task, SPLITS, seq_len, WIN, MULTI)
+    if schedule.has_stage(PLAN, "routerpre"):
+        # RE: the wrapped router tasks' weights and lg2 term, while these CTAs wait for z (oproj's input).
+        task, active = schedule.stage_task(PLAN, "routerpre")
+        if active:
+            moe_route.router_stage(mb, task, router_w, pre_gain, h_in, alpha1, beta1, RANK, 1)
     task, active = schedule.stage_task(PLAN, "oproj")
     if active:
         attn_tail.oproj_stage(mb, task, w_o, RANK)
@@ -307,6 +312,10 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
     task, active = schedule.stage_task(PLAN, "router")
     if active:
         moe_route.router_stage(mb, task, router_w, pre_gain, h_in, alpha1, beta1, RANK)
+    if schedule.has_stage(PLAN, "routerpost"):
+        task, active = schedule.stage_task(PLAN, "routerpost")
+        if active:
+            moe_route.router_stage(mb, task, router_w, pre_gain, h_in, alpha1, beta1, RANK, 2)
     task, active = schedule.stage_task(PLAN, "topk")
     if active:
         moe_route.topk_stage(mb, task, router_bias)

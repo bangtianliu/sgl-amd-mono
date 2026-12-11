@@ -255,7 +255,7 @@ def pre_route(w, case, h, a, cache, what):
             print(f"PREROUTE {what} rank {r}: {len(local)} local experts " + " ".join(f"{le}:{len(rs)}" for le, rs in sorted(local.items())), flush=True)  # fmt: skip
 
 
-def cell(runner, model, cpu, case, i, seed, fails, alone):
+def cell(runner, model, cpu, case, i, seed, fails, alone, chained=None):
     """One (step, layer): the launch against the reference; with ``alone``, each request
     of a decode step against itself launched alone. Returns the rows' values (for the
     BF16-cache comparison)."""
@@ -263,7 +263,9 @@ def cell(runner, model, cpu, case, i, seed, fails, alone):
     w = model.weights[i]
     kind = "full" if w.full else "sliding"
     what = f"{case.name} {kind}"
-    h, a = inputs(case, seed, dev)
+    # chained: the previous launch's outputs (residual, next attention input), when this launch reads the projection it
+    # handed on (qnext): the reference then projects the values the kernel projected, not a fresh draw
+    h, a = chained if chained is not None else inputs(case, seed, dev)
     before = [c.view(torch.uint8).clone() for c in model.caches[i]]
     if OPTS.pre_route:
         pre_route(w, case, h, a, model.caches[i], what)
@@ -701,9 +703,15 @@ def main():
         place(case, 1000 + c + 101 * args.seed, dev)
         fill(model, case, 2000 + c + 101 * args.seed)
         for i in (SLIDING, FULL):
+            chained = None
+            if i == FULL and not runner._plan_of(FULL, case.rows, case.q_len)[0]:
+                g, _ = kept[(case.name, SLIDING)]
+                chained = (g["h"].clone(), g["a"].clone())
+                if rank == 0:
+                    print(f"CHAINED {case.name}: the full launch reads the sliding launch's qnext projection; its inputs are that launch's outputs", flush=True)  # fmt: skip
             # alone checks after both layers: a launch that hands the next layer its projection (qnext) is followed by
             # that layer's launch, as served; a request alone (8 rows: no qnext) between them would break the hand-off
-            kept[(case.name, i)] = cell(runner, model, cpu, case, i, 3000 + 10 * c + i + 101 * args.seed, fails, alone=False)  # fmt: skip
+            kept[(case.name, i)] = cell(runner, model, cpu, case, i, 3000 + 10 * c + i + 101 * args.seed, fails, alone=False, chained=chained)  # fmt: skip
             if args.tap:
                 got, (h, a) = kept[(case.name, i)]
                 kind = "full" if model.weights[i].full else "sliding"

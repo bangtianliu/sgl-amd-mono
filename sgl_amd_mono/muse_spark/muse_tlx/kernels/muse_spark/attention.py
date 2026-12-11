@@ -722,6 +722,55 @@ def _put_part(mb, row, part, values, mask, LAYOUT: tl.constexpr):
 
 
 @triton.jit
+def _proj_words(proj, base, g, last, C: tl.constexpr, QM: tl.constexpr, NW: tl.constexpr):
+    """[ATL] The handed-on projection's words of an attn task (qnext, not ``OWN``): q of the 8 heads of every row and,
+    when ``last`` (the request's last split), the launch's k and v, in attn_stage's pair layouts. A caller issues
+    them before its KV copies: a load waits for every earlier load to return (vmcnt), so issued after the copies they
+    would land only with the first chunks, and the last split's k | v prep would wait for those too."""
+    KT: tl.constexpr = 16
+    q3: tl.constexpr = _pair_layout(3, NW, [QM, HEAD // 2, 4])
+    k3: tl.constexpr = _pair_layout(3, NW, [KT, HEAD // 2, 4])
+    qr = tl.arange(0, QM)[:, None]
+    qp = tl.arange(0, HEAD // 2)[None, :]
+    eq = tl.arange(0, 4)[None, None, :]
+    q_tok = tl.minimum(qr // GROUP, C - 1)
+    q_head = qr % GROUP
+    kr = tl.arange(0, KT)[:, None]
+    k_tok = tl.minimum(kr, C - 1)
+    q_at = _pair_index(qp[:, :, None], eq, GATE_ROW, ((g * GROUP + q_head) * HEAD)[:, :, None])
+    k_at = _pair_index(qp[:, :, None], eq, GATE_ROW, K_ROW + g * HEAD)
+    v_at = _pair_index(qp[:, :, None], eq, GATE_ROW, V_ROW + g * HEAD)
+    got_k = tlx.require_layout(tl.zeros([KT, HEAD // 2, 4], tl.int32), k3)
+    got_v = got_k
+    # Pinned, as the polled words (uTLX).
+    got_q = tlx.require_layout(tl.load(proj + tlx.require_layout(((base + q_tok) * PROJ_WORDS)[:, :, None] + q_at, q3)), q3)
+    if last:
+        got_k = tlx.require_layout(tl.load(proj + tlx.require_layout(((base + k_tok) * PROJ_WORDS)[:, :, None] + k_at, k3)), k3)
+        got_v = tlx.require_layout(tl.load(proj + tlx.require_layout(((base + k_tok) * PROJ_WORDS)[:, :, None] + v_at, k3)), k3)
+    return got_q, got_k, got_v
+
+
+@triton.jit
+def _rope_rows(cos_sin, L0, C: tl.constexpr, QM: tl.constexpr, NW: tl.constexpr):
+    """[ATL] attn_stage's RoPE rows of q and of the launch's k (buffer loads), for :func:`_proj_words`' callers."""
+    KT: tl.constexpr = 16
+    q3: tl.constexpr = _pair_layout(3, NW, [QM, HEAD // 2, 4])
+    k3: tl.constexpr = _pair_layout(3, NW, [KT, HEAD // 2, 4])
+    qr = tl.arange(0, QM)[:, None]
+    qp = tl.arange(0, HEAD // 2)[None, :]
+    q_tok = tl.minimum(qr // GROUP, C - 1)
+    kr = tl.arange(0, KT)[:, None]
+    k_tok = tl.minimum(kr, C - 1)
+    ql_q: tl.constexpr = slice_of(q3, 2)
+    ql_k: tl.constexpr = slice_of(k3, 2)
+    cq = tlx.buffer_load(cos_sin, tlx.require_layout((L0 + q_tok) * HEAD + qp, ql_q))
+    sq = tlx.buffer_load(cos_sin, tlx.require_layout((L0 + q_tok) * HEAD + HEAD // 2 + qp, ql_q))
+    ck = tlx.buffer_load(cos_sin, tlx.require_layout((L0 + k_tok) * HEAD + qp, ql_k))
+    sk = tlx.buffer_load(cos_sin, tlx.require_layout((L0 + k_tok) * HEAD + HEAD // 2 + qp, ql_k))
+    return cq, sq, ck, sk
+
+
+@triton.jit
 def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin, proj, ROPE: tl.constexpr,
                OWN: tl.constexpr, SPLITS: tl.constexpr, WINDOW: tl.constexpr,
                KV_PAGE: tl.constexpr = PAGE, MULTI: tl.constexpr = False):
@@ -785,6 +834,12 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
         lo = wave_uniform_i32(lo)
         hi = wave_uniform_i32(hi)
 
+    # [ATL] qnext (not OWN): the handed-on projection's words and the RoPE rows go out before the KV copies.
+    HX: tl.constexpr = (not OWN) and (not MULTI)
+    if HX:
+        hx_q, hx_k, hx_v = _proj_words(proj, base, g, s == SPLITS - 1, C, QM, NW)
+        if ROPE:
+            cq, sq, ck, sk = _rope_rows(cos_sin, L0, C, QM, NW)
     # The first two chunks' copies go before the poll: they do not depend on this launch.
     kv_dtype: tl.constexpr = k_cache.dtype.element_ty
     k_ring = tlx.local_alloc((BN, HEAD), kv_dtype, NBUF, layout=_k_ring_layout(kv_dtype.primitive_bitwidth))
@@ -835,7 +890,7 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
     q_head = qr % GROUP
     kr = tl.arange(0, KT)[:, None]
     k_tok = tl.minimum(kr, C - 1)
-    if ROPE:
+    if ROPE and not HX:
         # The RoPE rows load before the poll: a load after a poll would start only when the poll returns. Buffer
         # loads: the Coalesce pass would re-lay out a tt.load.
         ql_q: tl.constexpr = slice_of(q3, 2)
@@ -869,6 +924,8 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
             (got_q, ) = mb.poll_many(("qkvg", ),
                                      (tlx.require_layout(mb.row_offset(base + q_tok)[:, :, None] + q_at, q3), ),
                                      (regs_per_thread(q3), ))
+    elif HX:
+        got_q, got_k, got_v = hx_q, hx_k, hx_v
     else:
         # Pinned, as the polled words (uTLX).
         got_q = tlx.require_layout(tl.load(proj + tlx.require_layout(((base + q_tok) * PROJ_WORDS)[:, :, None] + q_at, q3)), q3)
@@ -1031,7 +1088,7 @@ def _aog_issue(k_ring, v_ring, slot, k_cache, v_cache, table, g, lo0, per, L0, c
 
 @triton.jit
 def aog_prologue(mb, task, seq_len, table, table_stride, k_cache, v_cache, k_ring, v_ring, SPLITS: tl.constexpr,
-                 KV_PAGE: tl.constexpr = PAGE, NBUF: tl.constexpr = AOG_NBUF):
+                 KV_PAGE: tl.constexpr = PAGE, NBUF: tl.constexpr = AOG_NBUF, proj=None):
     """AOG task ``task``'s first ``NBUF`` steps (those it has) into the ring: no dependence on the launch, so they go
     out at the CTA's entry and land while the weight tasks stream."""
     tl.static_assert(NBUF == 2, "AOG: a 2-slot ring")
@@ -1039,14 +1096,21 @@ def aog_prologue(mb, task, seq_len, table, table_stride, k_cache, v_cache, k_rin
     cl: tl.constexpr = _copy_layout(NW, k_cache.dtype.element_ty.primitive_bitwidth, [AOG_SPLITS * AOG_KW, HEAD])
     base, g, s0, L0, per, lo0, steps, table = _aog_bounds(mb, task, seq_len, table, table_stride, k_cache, SPLITS,
                                                           KV_PAGE)
+    if proj is not None:
+        # [ATL] qnext: the handed-on projection's words go out before the copies (:func:`_proj_words`).
+        words = _proj_words(proj, base, g, s0 + AOG_SPLITS == SPLITS, schedule.chain(mb.plan),
+                            _qm(schedule.chain(mb.plan)), NW)
     _aog_issue(k_ring, v_ring, 0, k_cache, v_cache, table, g, lo0, per, L0, 0, cl, KV_PAGE)
     if steps > 1:
         _aog_issue(k_ring, v_ring, 1, k_cache, v_cache, table, g, lo0, per, L0, 1, cl, KV_PAGE)
+    if proj is not None:
+        return words
 
 
 @triton.jit
 def aog_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, k_ring, v_ring, SPLITS: tl.constexpr,
-              KV_PAGE: tl.constexpr = PAGE, NBUF: tl.constexpr = AOG_NBUF, proj=None, OWN: tl.constexpr = True):
+              KV_PAGE: tl.constexpr = PAGE, NBUF: tl.constexpr = AOG_NBUF, proj=None, OWN: tl.constexpr = True,
+              words=None):
     """AOG task ``task`` of a full layer (aog_prologue issued its first steps): q (and, on the task holding the
     request's last split, the launch's k and v) from the qkvg partials (``OWN``), or from the projection the previous
     launch handed on (``proj``, int32 ``[rows, PROJ_WORDS]``, as attn_stage reads it), then the ``AOG_SPLITS``
@@ -1086,7 +1150,10 @@ def aog_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, k_ring, 
     last = s0 + G == SPLITS
     got_k = tlx.require_layout(tl.zeros([KT, HEAD // 2, 4], tl.int32), k3)
     got_v = got_k
-    if not OWN:
+    if words is not None:
+        # [ATL] issued by aog_prologue, before its copies.
+        got_q, got_k, got_v = words
+    elif not OWN:
         # Pinned, as the polled words (uTLX); as attn_stage's reads of the handed-on projection.
         got_q = tlx.require_layout(tl.load(proj + tlx.require_layout(((base + q_tok) * PROJ_WORDS)[:, :, None] + q_at, q3)), q3)
         if last:

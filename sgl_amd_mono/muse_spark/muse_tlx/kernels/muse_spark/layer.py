@@ -322,16 +322,26 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
             qkvg.gate_stage(mb, GT1 + GT2 + task, w_qkvg, a_in, HIDDEN)
     G: tl.constexpr = schedule.grid(PLAN)
     if AG > 1:
-        if not AOG_EARLY:
+        if not AOG_EARLY and not OWN:
+            # [ATL] qnext: the prologue also issues the handed-on projection's words, ahead of its copies.
             k_ring, v_ring = attention.aog_ring(k_cache)
             task, active = schedule.stage_task(PLAN, "attn")
             if active:
-                attention.aog_prologue(mb, task, seq_len, page_table, table_stride, k_cache, v_cache, k_ring, v_ring,
-                                       SPLITS, KV_PAGE)
-        task, active = schedule.stage_task(PLAN, "attn")
-        if active:
-            attention.aog_stage(mb, task, seq_len, page_table, table_stride, k_cache, v_cache, k_ring, v_ring, SPLITS,
-                                KV_PAGE, proj=proj_in, OWN=OWN)
+                words = attention.aog_prologue(mb, task, seq_len, page_table, table_stride, k_cache, v_cache, k_ring,
+                                               v_ring, SPLITS, KV_PAGE, proj=proj_in)
+                attention.aog_stage(mb, task, seq_len, page_table, table_stride, k_cache, v_cache, k_ring, v_ring,
+                                    SPLITS, KV_PAGE, proj=proj_in, OWN=OWN, words=words)
+        else:
+            if not AOG_EARLY:
+                k_ring, v_ring = attention.aog_ring(k_cache)
+                task, active = schedule.stage_task(PLAN, "attn")
+                if active:
+                    attention.aog_prologue(mb, task, seq_len, page_table, table_stride, k_cache, v_cache, k_ring,
+                                           v_ring, SPLITS, KV_PAGE)
+            task, active = schedule.stage_task(PLAN, "attn")
+            if active:
+                attention.aog_stage(mb, task, seq_len, page_table, table_stride, k_cache, v_cache, k_ring, v_ring,
+                                    SPLITS, KV_PAGE, proj=proj_in, OWN=OWN)
     else:
         attn_task, attn_rounds = schedule.stage_rounds(PLAN, "attn")
         for i in range(attn_rounds):

@@ -465,8 +465,10 @@ class _Built:
                 **aux_kw,
             )  # fmt: skip
             if ref is not None:
-                _log_check(i, live, (stream, attn_input), ref)
-                _log_kv_check(i, live, self._kv_rows(i, forward_batch, rows), kv_ref)
+                self._log_check(i, live, (stream, attn_input), ref)
+                self._log_kv_check(
+                    i, live, self._kv_rows(i, forward_batch, rows), kv_ref
+                )
                 self._attn_check(i, rows, q_len, forward_batch, q_i)
             if (
                 GFX1250 and aux is not None and i in capture_slots
@@ -495,6 +497,14 @@ class _Built:
                 want, dtype=torch.bfloat16, device=forward_batch.out_cache_loc.device
             )
         return buf
+
+    def _log_check(self, i, live, got, ref):
+        """Check mode's log of layer ``i``'s outputs (a subclass may log more)."""
+        _log_check(i, live, got, ref)
+
+    def _log_kv_check(self, i, live, got, ref):
+        """Check mode's log of layer ``i``'s K / V rows (a subclass may log more)."""
+        _log_kv_check(i, live, got, ref)
 
     def _attn_check(self, i, rows, q_len, forward_batch, q_i):
         """Check mode, full-attention layers, the first steps: the launch's attention

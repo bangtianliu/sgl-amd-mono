@@ -57,7 +57,14 @@ SPECS = {
 # a bare ``--enable-amd-monokernel`` the spec in SPECS (the model's default). An
 # implementation lists its draft spec too where it has one; without it the draft
 # runs SGLang's forward. Names are lowercase letters, digits and underscores.
-IMPLEMENTATIONS: dict[str, dict[tuple[str, Optional[str]], str]] = {}
+IMPLEMENTATIONS: dict[str, dict[tuple[str, Optional[str]], str]] = {
+    "tlx": {
+        (
+            "MuseSparkForConditionalGeneration",
+            None,
+        ): "sgl_amd_mono.muse_spark.muse_tlx.spec:SPEC",
+    },
+}
 
 
 def backend_of(implementation: Any) -> str:

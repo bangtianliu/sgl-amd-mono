@@ -33,6 +33,7 @@ value.
 | Qwen3.8-Flash-Next (MXFP4) | MI355X | 1 | NEXTN target verify and MTP draft | [qwen38_flash_next](sgl_amd_mono/qwen38_flash_next/README.md) |
 | Qwen4-35B-A3B (BF16) | MI355X | 1 | EAGLE target verify of up to 6 requests | [qwen4_35b_a3b](sgl_amd_mono/qwen4_35b_a3b/README.md) |
 | Muse Spark (MXFP4) | gfx950, gfx1250 | 8 | DFlash2 target verify and draft; no serving recipe yet | [muse_spark](sgl_amd_mono/muse_spark/spec.py) |
+| Muse Spark (MXFP4), opt-in TLX implementation (`--enable-amd-monokernel tlx`) | MI350X, MI355X | 8 | Decode of 1-16 requests; needs a Triton with TLX | [muse_tlx](sgl_amd_mono/muse_spark/muse_tlx/README.md) |
 
 MI350X and MI355X are gfx950. The details give the exact row widths, the launches
 and what each was validated on. DeepSeek-V4-Pro and Kimi-K3 are still in the

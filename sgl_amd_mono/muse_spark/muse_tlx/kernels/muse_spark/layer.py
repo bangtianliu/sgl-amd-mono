@@ -84,6 +84,12 @@ WIDE = {"router": 192, "topk": 192, "pool": 208, "xq": 160, "xb": 160, "comb": 1
 QN_WIDE = os.environ.get("TLX_QN_WIDE", "1") == "1"
 QN_WIDE_K = tl.constexpr(QN_WIDE)  # the kernel reads this copy (Triton globals must be constexpr)
 WIDE_NEXT_EXR = (0, 4)
+# KVW (12-11): past 8 rows a launch that reads a handed-on projection (qnext, not own) runs its head tasks at entry, on
+# CTAs whose first task is not attention (a sliding layer: the idle CTAs 128 ..; a full layer: 64 .., ahead of their
+# gate task), and they publish the launch's k and v as the cache holds them (attention.head_out); each request's last
+# attn split polls them instead of loading and preparing its own copy (attention.kvw_words).
+KVW = os.environ.get("TLX_KVW", "1") == "1"
+KVW_HEAD_BASE = {False: 128, True: 64}  # by full
 
 
 def _bases(rows: int, next_qkvg: bool, *names: str) -> dict[str, int]:
@@ -196,7 +202,9 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
         raise ValueError("qnext needs more than one row")
     splits = attn_splits(full, rows, multi_req)
     # One region layout for both kinds of layer: attention's regions sized for the full layer's splits.
-    regions = (qkvg.REGIONS + attention.regions(FULL_SPLITS) + attn_tail.regions() + moe_route.regions() +
+    kvw = KVW and next_qkvg and not own_qkvg and rows > 8
+    regions = (qkvg.REGIONS + attention.regions(FULL_SPLITS) + (attention.kvw_regions() if kvw else ()) +
+               attn_tail.regions() + moe_route.regions() +
                moe_pool.regions() + (moe_ep.regions(rows) if bf16_experts else moe_experts.regions(rows)) +
                moe_tail.regions())
     nq = next_qkvg
@@ -205,6 +213,8 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
     if full and not nq:
         qg["gate"] = GATE_BASE_FULL
     abases = _bases(rows, nq, "head", "attn", "merge")
+    if kvw:
+        abases["head"] = KVW_HEAD_BASE[full]
     if ag > 1:
         attn_ctas = rows // chain * int(attention.KV_HEADS) * splits // ag
         abases["attn"] = 256 - attn_ctas
@@ -226,7 +236,7 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
     # least the comb1 hop, 6-7 us after the last ex2): their 160 KiB of touches fit that wait.
     mwt = rows in (8, 16) and chain == 8 and own_qkvg and not nq and kv_page == 16 and not bf16_experts and warm_next
     mw = qkvg.mw_stages(_bases(rows, nq, "unpool")["unpool"]) if mwt else ()
-    attn = attention.stages(abases, splits, rows, chain, own_qkvg, multi_req, ag)
+    attn = attention.stages(abases, splits, rows, chain, own_qkvg, multi_req, ag, kvw)
     if rows > 8 and attn[-1].tasks == 2 * MERGE_HALF:
         # OP: at 16 rows merge's 256 tasks would wrap onto CTAs 0 .. 127, so every CTA would hold a merge task and
         # oproj (CTAs 0 .. 127) could only start its 128 KB w_o stream after that CTA's merge. Instead merge runs as
@@ -294,6 +304,13 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
     task, active = schedule.stage_task(PLAN, "code")
     if active:
         code_warm.code_warm_stage(task, schedule.stage_tasks(PLAN, "code"), scratch, code_offset, code_quads)
+    # KVW: the head tasks at entry (their input, the handed-on projection, is there at entry; layer_plan).
+    KVW_K: tl.constexpr = schedule.has_region(PLAN, "kvw")
+    if KVW_K:
+        task, active = schedule.stage_task(PLAN, "head")
+        if active:
+            attention.head_stage(mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj_in, ROPE, OWN,
+                                 KV_PAGE, KVW=True)
     (router_w, router_bias, w_pool, w13, w13s, s13_we, s13_se, s13_lin, s13_nb, w2, w2s, s2_we, s2_se, s2_lin, s2_nb,
      pre_exp_gain, pen_gain, w_post, post_gain, alpha2, beta2, in_gain, h_next, a_out) = moe_ops
 
@@ -328,9 +345,9 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
             task, active = schedule.stage_task(PLAN, "attn")
             if active:
                 words = attention.aog_prologue(mb, task, seq_len, page_table, table_stride, k_cache, v_cache, k_ring,
-                                               v_ring, SPLITS, KV_PAGE, proj=proj_in)
+                                               v_ring, SPLITS, KV_PAGE, proj=proj_in, KVW=KVW_K)
                 attention.aog_stage(mb, task, seq_len, page_table, table_stride, k_cache, v_cache, k_ring, v_ring,
-                                    SPLITS, KV_PAGE, proj=proj_in, OWN=OWN, words=words)
+                                    SPLITS, KV_PAGE, proj=proj_in, OWN=OWN, words=words, KVW=KVW_K)
         else:
             if not AOG_EARLY:
                 k_ring, v_ring = attention.aog_ring(k_cache)
@@ -346,13 +363,14 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
         attn_task, attn_rounds = schedule.stage_rounds(PLAN, "attn")
         for i in range(attn_rounds):
             attention.attn_stage(mb, attn_task + i * G, seq_len, page_table, table_stride, k_cache, v_cache, cos_sin,
-                                 proj_in, ROPE, OWN, SPLITS, WIN, KV_PAGE, MULTI)
+                                 proj_in, ROPE, OWN, SPLITS, WIN, KV_PAGE, MULTI, KVW_K)
     # The head tasks (the launch's k and v to the KV cache) run after the CTA's attention tasks: nothing in the launch
     # reads them (attention takes cached keys before the launch's first position, and the launch's own k and v from
     # the projection), and on a CTA that also holds an attention task a head task would hold it back until qkvg ends.
-    task, active = schedule.stage_task(PLAN, "head")
-    if active:
-        attention.head_stage(mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj_in, ROPE, OWN, KV_PAGE)
+    if not KVW_K:
+        task, active = schedule.stage_task(PLAN, "head")
+        if active:
+            attention.head_stage(mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj_in, ROPE, OWN, KV_PAGE)
     task, active = schedule.stage_task(PLAN, "merge")
     if active:
         attention.merge_stage(mb, task, SPLITS, seq_len, WIN, MULTI)

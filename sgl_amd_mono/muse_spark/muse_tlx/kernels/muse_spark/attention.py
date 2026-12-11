@@ -100,6 +100,16 @@ def regions(splits: int) -> tuple[tuple[str, int], ...]:
     )
 
 
+# KVW: the head tasks hand the launch's k and v, as the cache holds them, to the last attn split of each request and
+# KV head (a BF16 pair a word, k of both KV heads, then v): that split then polls them instead of preparing them.
+KVW_PAIRS = 2 * int(KV_HEADS) * int(HEAD) // 2
+
+
+def kvw_regions() -> tuple[tuple[str, int], ...]:
+    """The KVW region, a row: per row, so it serves any rows and chain the plan has."""
+    return (("kvw", KVW_PAIRS), )
+
+
 def multi_splits(rows: int, window: int) -> int:
     """A ``multi_req`` plan's attn tasks a KV head: 128 on a full layer (256 CTAs); on a sliding layer 16 a row up
     to 128 (a row's window is 16 chunks; fewer, longer tasks merge faster)."""
@@ -107,13 +117,14 @@ def multi_splits(rows: int, window: int) -> int:
 
 
 def stages(bases: dict[str, int], splits: int, rows: int, chain: int, own: bool,
-           multi_req: bool = False, ag: int = 1) -> tuple[Stage, ...]:
+           multi_req: bool = False, ag: int = 1, kvw: bool = False) -> tuple[Stage, ...]:
     """Head, attn and merge of ``rows`` token rows (requests of ``chain`` tokens), placed by ``bases``.
 
     ``multi_req``: the rows are ``rows`` requests of one token each (``chain`` 1), each with its own length, page-table
     row, KV slot and window; attn runs ``2 * splits`` tasks in all, ``splits`` per KV head shared out over the rows
     by their keys (:func:`_row_splits`); the attn and merge stages then take ``MULTI``. ``ag`` > 1: an attn task
-    runs ``ag`` splits (:func:`aog_stage`)."""
+    runs ``ag`` splits (:func:`aog_stage`). ``kvw``: head publishes the launch's k and v (``kvw``), which the last
+    splits poll (KVW)."""
     head, attn, merge = placement(bases, ("head", "attn", "merge"))
     proj = ("qkvg", ) if own else ()
     if multi_req:
@@ -127,8 +138,8 @@ def stages(bases: dict[str, int], splits: int, rows: int, chain: int, own: bool,
             raise ValueError(f"AOG: {splits} splits a request in tasks of {ag}")
         attn_tasks //= ag
     return (
-        Stage("head", int(HEAD_TASKS) * rows, head, reads=proj),
-        Stage("attn", attn_tasks, attn, reads=proj, writes=("part", "lse")),
+        Stage("head", int(HEAD_TASKS) * rows, head, reads=proj, writes=("kvw", ) if kvw else ()),
+        Stage("attn", attn_tasks, attn, reads=proj + (("kvw", ) if kvw else ()), writes=("part", "lse")),
         Stage("merge", int(MERGE_TASKS) * rows, merge, reads=("part", "lse", "gate"), writes=("z", )),
     )
 
@@ -271,7 +282,7 @@ def _norm_rope(lo, hi, gain, cos_sin, pos, j, ROPE: tl.constexpr):
 
 @triton.jit
 def head_stage(mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj, ROPE: tl.constexpr, OWN: tl.constexpr,
-               KV_PAGE: tl.constexpr = PAGE):
+               KV_PAGE: tl.constexpr = PAGE, KVW: tl.constexpr = False):
     """Head task ``task``: k head ``task % 2`` of row ``task // 2`` to the KV cache. The projection comes from the
     launch's qkvg tasks (``OWN``), or from ``proj`` (int32 ``[rows, PROJ_WORDS]``).
 
@@ -280,17 +291,15 @@ def head_stage(mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj, ROPE: t
         slot: int32 ``[rows]``: KV cache slot of the row's token.
         k_cache, v_cache: BF16 or FP8 e4m3 (unit scale) ``[slots, 2, 64]``.
         cos_sin: FP32 ``[positions, 64]``: ``cos`` of the 32 pairs, then ``sin`` (unused unless ``ROPE``).
+        KVW: also publish the cached k and v (``kvw``) for the last attn splits (:func:`head_out`).
     """
-    kv_dtype: tl.constexpr = k_cache.dtype.element_ty
     row, g, _ = schedule.row_task(mb.plan, task, HEAD_TASKS)
     mb = mb.row(row)
     NW: tl.constexpr = tlx.num_warps()
     pl: tl.constexpr = _pair_layout(2, NW, [HEAD // 2, 4])
-    jl: tl.constexpr = slice_of(pl, 1)
-    j = tlx.require_layout(tl.arange(0, HEAD // 2), jl)
     e = tl.arange(0, 4)[None, :]
     pos = tl.load(seq_len + row) - 1
-    slot_at = tl.load(slot + row).to(tl.int64) * KV_STRIDE + 2 * j
+    row_slot = tl.load(slot + row)
     k_at = tlx.require_layout(_pair_index(tl.arange(0, HEAD // 2)[:, None], e, GATE_ROW, K_ROW + g * HEAD), pl)
     v_at = tlx.require_layout(_pair_index(tl.arange(0, HEAD // 2)[:, None], e, GATE_ROW, V_ROW + g * HEAD), pl)
     if OWN:
@@ -299,6 +308,23 @@ def head_stage(mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj, ROPE: t
         # Pinned to the pair layout, as the polled words (uTLX).
         kw = tlx.require_layout(tl.load(proj + tlx.require_layout(row * PROJ_WORDS + k_at, pl)), pl)
         vw = tlx.require_layout(tl.load(proj + tlx.require_layout(row * PROJ_WORDS + v_at, pl)), pl)
+    head_out(mb, g, kw, vw, pos, row_slot, k_cache, v_cache, cos_sin, ROPE, KV_PAGE, KVW)
+
+
+@triton.jit
+def head_out(mb, g, kw, vw, pos, slot, k_cache, v_cache, cos_sin, ROPE: tl.constexpr, KV_PAGE: tl.constexpr,
+             KVW: tl.constexpr):
+    """The output half of a head task, whatever its inputs: k head ``g`` of the row of ``mb`` (a row view) from its
+    projection words ``kw`` / ``vw`` (the partial sums of :func:`_pair_index`, in head_stage's pair layout) to the KV
+    cache at ``slot``, the row's token at position ``pos``. ``KVW``: the values as stored, also published to the row's
+    ``kvw`` (:func:`kvw_words`)."""
+    kv_dtype: tl.constexpr = k_cache.dtype.element_ty
+    NW: tl.constexpr = tlx.num_warps()
+    pl: tl.constexpr = _pair_layout(2, NW, [HEAD // 2, 4])
+    jl: tl.constexpr = slice_of(pl, 1)
+    j = tlx.require_layout(tl.arange(0, HEAD // 2), jl)
+    e = tl.arange(0, 4)[None, :]
+    slot_at = slot.to(tl.int64) * KV_STRIDE + 2 * j
     lo, hi = _pair_values(kw, e, 1)
     lo, hi = _norm_rope(lo, hi, 1.0, cos_sin, pos, j, ROPE)
     # The cache keeps the rotated k and the raw v, each rounded once. The stored values are pinned, so the stores
@@ -309,6 +335,60 @@ def head_stage(mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj, ROPE: t
     vlo, vhi = _pair_values(vw, e, 1)
     tl.store(v_cache + at, tlx.require_layout(_to_cache(vlo, kv_dtype, KV_PAGE), jl))
     tl.store(v_cache + at + 1, tlx.require_layout(_to_cache(vhi, kv_dtype, KV_PAGE), jl))
+    if KVW:
+        # The cached values (the same conversions, CSE'd) widened to BF16 (exact): the last split's cur_k / cur_v
+        # (attn_stage), element 2j in the low half of word j. In the pair layout's 1-D slice, each value's first copy
+        # only (put_pinned).
+        wl: tl.constexpr = _kvw_put_layout(NW)
+        kword = _bf16_word(_to_cache(lo, kv_dtype, KV_PAGE).to(tl.bfloat16),
+                           _to_cache(hi, kv_dtype, KV_PAGE).to(tl.bfloat16))
+        vword = _bf16_word(_to_cache(vlo, kv_dtype, KV_PAGE).to(tl.bfloat16),
+                           _to_cache(vhi, kv_dtype, KV_PAGE).to(tl.bfloat16))
+        jw = gpin(tl.arange(0, HEAD // 2), wl)
+        mb.put_pinned("kvw", jw + g * (HEAD // 2), gpin(kword, wl), wl)
+        mb.put_pinned("kvw", jw + (KV_HEADS + g) * (HEAD // 2), gpin(vword, wl), wl)
+
+
+@triton.constexpr_function
+def _kvw_put_layout(nw):
+    """head_out's 1-D pair index layout (``slice_of(_pair_layout(2, ...), 1)``), as a Gluon layout for put_pinned."""
+    return GL(gl.SliceLayout(1, gl.BlockedLayout([1, 4], [64, 1], [int(nw), 1], [1, 0])))
+
+
+@triton.constexpr_function
+def _kvw_poll_layout(nw):
+    """``[16 keys, 32 words]``: one word a thread at 8 warps."""
+    return glayout(gl.BlockedLayout([1, 1], [2, 32], [int(nw), 1], [1, 0]), [16, int(HEAD) // 2])
+
+
+@triton.jit
+def _bf16_word(lo, hi):
+    """BF16 ``lo``, ``hi`` as one int32: ``lo`` in the low half."""
+    return (lo.to(tl.int16, bitcast=True).to(tl.int32) & 0xFFFF) | (hi.to(tl.int16, bitcast=True).to(tl.int32) << 16)
+
+
+@triton.jit
+def kvw_words(mb, row0, g, C: tl.constexpr, KT: tl.constexpr):
+    """[KVW] k and v of KV head ``g`` of rows ``row0 .. row0 + C - 1`` (a request's tokens) as the cache holds them,
+    polled from ``kvw`` (head_out's puts): BF16 ``[KT, HEAD]`` each, rows past ``C`` repeat row ``C - 1``. ``mb`` is the
+    launch's mailbox. A poll (sc1, agent scope): cross-XCD coherent, unlike a load of the cache head_out stored."""
+    tl.static_assert(KT == 16)
+    NW: tl.constexpr = tlx.num_warps()
+    wl: tl.constexpr = _kvw_poll_layout(NW)
+    r = tl.minimum(tl.arange(0, KT)[:, None], C - 1)
+    p = tl.arange(0, HEAD // 2)[None, :]
+    at = mb.row_offset(row0 + r) + p
+    kw, vw = mb.poll_many_pinned(("kvw", "kvw"), (tlx.require_layout(at + g * (HEAD // 2), wl),
+                                                  tlx.require_layout(at + (KV_HEADS + g) * (HEAD // 2), wl)), wl)
+    return _kvw_values(kw), _kvw_values(vw)
+
+
+@triton.jit
+def _kvw_values(w):
+    """Words ``[KT, 32]`` of :func:`_bf16_word` as BF16 ``[KT, 64]``."""
+    lo = (w & 0xFFFF).to(tl.int16).to(tl.bfloat16, bitcast=True)
+    hi = ((w >> 16) & 0xFFFF).to(tl.int16).to(tl.bfloat16, bitcast=True)
+    return tl.reshape(tl.join(lo, hi), [w.shape[0], 2 * w.shape[1]])
 
 
 @triton.jit
@@ -722,11 +802,12 @@ def _put_part(mb, row, part, values, mask, LAYOUT: tl.constexpr):
 
 
 @triton.jit
-def _proj_words(proj, base, g, last, C: tl.constexpr, QM: tl.constexpr, NW: tl.constexpr):
+def _proj_words(proj, base, g, last, C: tl.constexpr, QM: tl.constexpr, NW: tl.constexpr, KV: tl.constexpr = True):
     """[ATL] The handed-on projection's words of an attn task (qnext, not ``OWN``): q of the 8 heads of every row and,
     when ``last`` (the request's last split), the launch's k and v, in attn_stage's pair layouts. A caller issues
     them before its KV copies: a load waits for every earlier load to return (vmcnt), so issued after the copies they
-    would land only with the first chunks, and the last split's k | v prep would wait for those too."""
+    would land only with the first chunks, and the last split's k | v prep would wait for those too. ``KV`` False
+    (KVW): q only, the last split polls its k and v (:func:`kvw_words`)."""
     KT: tl.constexpr = 16
     q3: tl.constexpr = _pair_layout(3, NW, [QM, HEAD // 2, 4])
     k3: tl.constexpr = _pair_layout(3, NW, [KT, HEAD // 2, 4])
@@ -744,9 +825,10 @@ def _proj_words(proj, base, g, last, C: tl.constexpr, QM: tl.constexpr, NW: tl.c
     got_v = got_k
     # Pinned, as the polled words (uTLX).
     got_q = tlx.require_layout(tl.load(proj + tlx.require_layout(((base + q_tok) * PROJ_WORDS)[:, :, None] + q_at, q3)), q3)
-    if last:
-        got_k = tlx.require_layout(tl.load(proj + tlx.require_layout(((base + k_tok) * PROJ_WORDS)[:, :, None] + k_at, k3)), k3)
-        got_v = tlx.require_layout(tl.load(proj + tlx.require_layout(((base + k_tok) * PROJ_WORDS)[:, :, None] + v_at, k3)), k3)
+    if KV:
+        if last:
+            got_k = tlx.require_layout(tl.load(proj + tlx.require_layout(((base + k_tok) * PROJ_WORDS)[:, :, None] + k_at, k3)), k3)
+            got_v = tlx.require_layout(tl.load(proj + tlx.require_layout(((base + k_tok) * PROJ_WORDS)[:, :, None] + v_at, k3)), k3)
     return got_q, got_k, got_v
 
 
@@ -773,7 +855,7 @@ def _rope_rows(cos_sin, L0, C: tl.constexpr, QM: tl.constexpr, NW: tl.constexpr)
 @triton.jit
 def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin, proj, ROPE: tl.constexpr,
                OWN: tl.constexpr, SPLITS: tl.constexpr, WINDOW: tl.constexpr,
-               KV_PAGE: tl.constexpr = PAGE, MULTI: tl.constexpr = False):
+               KV_PAGE: tl.constexpr = PAGE, MULTI: tl.constexpr = False, KVW: tl.constexpr = False):
     """Attn task ``task`` = (request ``task // (2 SPLITS)``, KV head, split) of every row of the request; with
     ``MULTI`` (a ``multi_req`` plan: one-token requests) (KV head, ``k``-th of its ``SPLITS`` tasks) = (row, head,
     split) by :func:`_multi_task`, the row's splits as many as its share.
@@ -837,7 +919,7 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
     # [ATL] qnext (not OWN): the handed-on projection's words and the RoPE rows go out before the KV copies.
     HX: tl.constexpr = (not OWN) and (not MULTI)
     if HX:
-        hx_q, hx_k, hx_v = _proj_words(proj, base, g, s == SPLITS - 1, C, QM, NW)
+        hx_q, hx_k, hx_v = _proj_words(proj, base, g, s == SPLITS - 1, C, QM, NW, not KVW)
         if ROPE:
             cq, sq, ck, sk = _rope_rows(cos_sin, L0, C, QM, NW)
     # The first two chunks' copies go before the poll: they do not depend on this launch.
@@ -944,18 +1026,25 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
     # The launch's k and v as the cache holds them: rounded once to its dtype (the last split's only).
     cur_k = tlx.local_view(tlx.local_alloc((KT, HEAD), tl.bfloat16, 1), 0)
     cur_v = tlx.local_view(tlx.local_alloc((KT, HEAD), tl.bfloat16, 1), 0)
-    if last_kv:
-        k_lo, k_hi = _pair_values(got_k, eq, 2)
-        inv_k = tl.rsqrt(tl.sum(k_lo * k_lo + k_hi * k_hi, axis=1) / HEAD + EPS)[:, None]
-        k_lo = k_lo * inv_k * 1.0
-        k_hi = k_hi * inv_k * 1.0
-        if ROPE:
-            k_lo, k_hi = tl.fma(k_lo, ck, -(k_hi * sk)), tl.fma(k_hi, ck, k_lo * sk)
-        v_lo, v_hi = _pair_values(got_v, eq, 2)
-        tlx.local_store(cur_k, _to_cache(tl.reshape(tl.join(k_lo, k_hi), [KT, HEAD]), kv_dtype,
-                                         KV_PAGE).to(tl.bfloat16))
-        tlx.local_store(cur_v, _to_cache(tl.reshape(tl.join(v_lo, v_hi), [KT, HEAD]), kv_dtype,
-                                         KV_PAGE).to(tl.bfloat16))
+    if KVW:
+        if last_kv:
+            # [KVW] as the head tasks stored them.
+            kk, vv = kvw_words(mb, base, g, C, KT)
+            tlx.local_store(cur_k, kk)
+            tlx.local_store(cur_v, vv)
+    else:
+        if last_kv:
+            k_lo, k_hi = _pair_values(got_k, eq, 2)
+            inv_k = tl.rsqrt(tl.sum(k_lo * k_lo + k_hi * k_hi, axis=1) / HEAD + EPS)[:, None]
+            k_lo = k_lo * inv_k * 1.0
+            k_hi = k_hi * inv_k * 1.0
+            if ROPE:
+                k_lo, k_hi = tl.fma(k_lo, ck, -(k_hi * sk)), tl.fma(k_hi, ck, k_lo * sk)
+            v_lo, v_hi = _pair_values(got_v, eq, 2)
+            tlx.local_store(cur_k, _to_cache(tl.reshape(tl.join(k_lo, k_hi), [KT, HEAD]), kv_dtype,
+                                             KV_PAGE).to(tl.bfloat16))
+            tlx.local_store(cur_v, _to_cache(tl.reshape(tl.join(v_lo, v_hi), [KT, HEAD]), kv_dtype,
+                                             KV_PAGE).to(tl.bfloat16))
 
     # Row t's first attended key (a sliding layer's window).
     qi = tlx.require_layout(tl.arange(0, QM), slice_of(qk, 1))
@@ -1088,7 +1177,7 @@ def _aog_issue(k_ring, v_ring, slot, k_cache, v_cache, table, g, lo0, per, L0, c
 
 @triton.jit
 def aog_prologue(mb, task, seq_len, table, table_stride, k_cache, v_cache, k_ring, v_ring, SPLITS: tl.constexpr,
-                 KV_PAGE: tl.constexpr = PAGE, NBUF: tl.constexpr = AOG_NBUF, proj=None):
+                 KV_PAGE: tl.constexpr = PAGE, NBUF: tl.constexpr = AOG_NBUF, proj=None, KVW: tl.constexpr = False):
     """AOG task ``task``'s first ``NBUF`` steps (those it has) into the ring: no dependence on the launch, so they go
     out at the CTA's entry and land while the weight tasks stream."""
     tl.static_assert(NBUF == 2, "AOG: a 2-slot ring")
@@ -1099,7 +1188,7 @@ def aog_prologue(mb, task, seq_len, table, table_stride, k_cache, v_cache, k_rin
     if proj is not None:
         # [ATL] qnext: the handed-on projection's words go out before the copies (:func:`_proj_words`).
         words = _proj_words(proj, base, g, s0 + AOG_SPLITS == SPLITS, schedule.chain(mb.plan),
-                            _qm(schedule.chain(mb.plan)), NW)
+                            _qm(schedule.chain(mb.plan)), NW, not KVW)
     _aog_issue(k_ring, v_ring, 0, k_cache, v_cache, table, g, lo0, per, L0, 0, cl, KV_PAGE)
     if steps > 1:
         _aog_issue(k_ring, v_ring, 1, k_cache, v_cache, table, g, lo0, per, L0, 1, cl, KV_PAGE)
@@ -1110,7 +1199,7 @@ def aog_prologue(mb, task, seq_len, table, table_stride, k_cache, v_cache, k_rin
 @triton.jit
 def aog_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, k_ring, v_ring, SPLITS: tl.constexpr,
               KV_PAGE: tl.constexpr = PAGE, NBUF: tl.constexpr = AOG_NBUF, proj=None, OWN: tl.constexpr = True,
-              words=None):
+              words=None, KVW: tl.constexpr = False):
     """AOG task ``task`` of a full layer (aog_prologue issued its first steps): q (and, on the task holding the
     request's last split, the launch's k and v) from the qkvg partials (``OWN``), or from the projection the previous
     launch handed on (``proj``, int32 ``[rows, PROJ_WORDS]``, as attn_stage reads it), then the ``AOG_SPLITS``
@@ -1185,17 +1274,25 @@ def aog_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, k_ring, 
     # unmasked; the others' copies keep their masked products finite).
     cur_k = tlx.local_view(tlx.local_alloc((G * KT, HEAD), tl.bfloat16, 1), 0)
     cur_v = tlx.local_view(tlx.local_alloc((G * KT, HEAD), tl.bfloat16, 1), 0)
-    if last:
-        k_lo, k_hi = _pair_values(got_k, eq, 2)
-        inv_k = tl.rsqrt(tl.sum(k_lo * k_lo + k_hi * k_hi, axis=1) / HEAD + EPS)[:, None]
-        k_lo = k_lo * inv_k * 1.0
-        k_hi = k_hi * inv_k * 1.0
-        v_lo, v_hi = _pair_values(got_v, eq, 2)
-        kk = _to_cache(tl.reshape(tl.join(k_lo, k_hi), [KT, HEAD]), kv_dtype, KV_PAGE).to(tl.bfloat16)
-        vv = _to_cache(tl.reshape(tl.join(v_lo, v_hi), [KT, HEAD]), kv_dtype, KV_PAGE).to(tl.bfloat16)
-        for w in tl.static_range(G):
-            tlx.local_store(tlx.local_slice(cur_k, [w * KT, 0], [KT, HEAD]), kk)
-            tlx.local_store(tlx.local_slice(cur_v, [w * KT, 0], [KT, HEAD]), vv)
+    if KVW:
+        if last:
+            # [KVW] as the head tasks stored them.
+            kk, vv = kvw_words(mb, base, g, C, KT)
+            for w in tl.static_range(G):
+                tlx.local_store(tlx.local_slice(cur_k, [w * KT, 0], [KT, HEAD]), kk)
+                tlx.local_store(tlx.local_slice(cur_v, [w * KT, 0], [KT, HEAD]), vv)
+    else:
+        if last:
+            k_lo, k_hi = _pair_values(got_k, eq, 2)
+            inv_k = tl.rsqrt(tl.sum(k_lo * k_lo + k_hi * k_hi, axis=1) / HEAD + EPS)[:, None]
+            k_lo = k_lo * inv_k * 1.0
+            k_hi = k_hi * inv_k * 1.0
+            v_lo, v_hi = _pair_values(got_v, eq, 2)
+            kk = _to_cache(tl.reshape(tl.join(k_lo, k_hi), [KT, HEAD]), kv_dtype, KV_PAGE).to(tl.bfloat16)
+            vv = _to_cache(tl.reshape(tl.join(v_lo, v_hi), [KT, HEAD]), kv_dtype, KV_PAGE).to(tl.bfloat16)
+            for w in tl.static_range(G):
+                tlx.local_store(tlx.local_slice(cur_k, [w * KT, 0], [KT, HEAD]), kk)
+                tlx.local_store(tlx.local_slice(cur_v, [w * KT, 0], [KT, HEAD]), vv)
 
     # The steps: every group its own split's keys lo_w .. hi_w.
     ww = tlx.require_layout(tl.arange(0, G), slice_of(slice_of(qk3, 2), 1))[:, None, None]

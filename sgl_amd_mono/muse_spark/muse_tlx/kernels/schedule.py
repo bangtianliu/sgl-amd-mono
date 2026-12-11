@@ -67,6 +67,12 @@ def peer_copy(plan, name):
 
 
 @triton.constexpr_function
+def has_region(plan, name):
+    """Whether the plan has mailbox region ``name``."""
+    return any(r == name for r, _ in plan.plan.regions)
+
+
+@triton.constexpr_function
 def has_stage(plan, name):
     """Whether the plan has stage ``name``."""
     return plan.plan.has_stage(name)

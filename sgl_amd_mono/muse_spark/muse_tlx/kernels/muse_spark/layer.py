@@ -71,10 +71,20 @@ NEXT_BASES = {**CHAINED_BASES, "qnext": 192, "out": 96, "exr": 128}
 WIDE = {"router": 192, "topk": 192, "pool": 208, "xq": 160, "xb": 160, "comb": 192}
 
 
+# QN-B (qnext-gap, as Gluon's WIDE_NEXT_EXR): past 8 rows a launch that ends with qnext spreads exr over every CTA in
+# 4 parts. From CTA 128 in 2 parts (the 8-row qnext placement) exr shares CTAs 128 .. 255 with ex2's lanes 4 .. 7,
+# whose ex2 then starts only after their own exr task. Out's tasks share CTAs with qnext's there: those CTAs issue
+# their qnext weights before the out task (the kernel body).
+QN_WIDE = os.environ.get("TLX_QN_WIDE", "1") == "1"
+WIDE_NEXT_EXR = (0, 4)
+
+
 def _bases(rows: int, next_qkvg: bool, *names: str) -> dict[str, int]:
     table = NEXT_BASES if next_qkvg else BASES if rows == 1 else CHAINED_BASES
     if rows > 8:
         table = {**table, **WIDE}
+        if next_qkvg and QN_WIDE:
+            table = {**table, "exr": WIDE_NEXT_EXR[0]}
     return {name: table[name] for name in names}
 
 
@@ -159,7 +169,9 @@ def _exr_parts(rows: int, next_qkvg: bool) -> int:
     ``EXR_PARTS``."""
     if rows == 1:
         return 1
-    return 2 if next_qkvg else int(moe_experts.EXR_PARTS)
+    if next_qkvg:
+        return WIDE_NEXT_EXR[1] if (rows > 8 and QN_WIDE) else 2
+    return int(moe_experts.EXR_PARTS)
 
 
 def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: bool, bf16_experts: bool,
@@ -424,14 +436,28 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
     if active:
         moe_tail.unpool_stages(mb, task, w_post, post_gain, alpha2, beta2, RANK)
     task, active = schedule.stage_task(PLAN, "out")
-    if active:
-        moe_tail.out_stage(mb, task, post_gain, beta2, in_gain, a_out, h_next, tap, tap_col, tap_row, RANK, TAP,
-                           WHOLE_ROWS,
-                           schedule.stage_tasks(PLAN, "out") // schedule.rows(PLAN), schedule.has_stage(PLAN, "qnext"))
-    if schedule.has_stage(PLAN, "qnext"):
-        task, active = schedule.stage_task(PLAN, "qnext")
+    OPR: tl.constexpr = schedule.stage_tasks(PLAN, "out") // schedule.rows(PLAN)
+    if schedule.has_stage(PLAN, "qnext") and schedule.rows(PLAN) > 8 and QN_WIDE:
+        # QN-B (as Gluon): past 8 rows out's 128 tasks share CTAs with qnext's 160. Those CTAs issue their qnext
+        # weights before the out task (qnext reads every out task's words, so out runs first), not after it.
+        q_task, q_active = schedule.stage_task(PLAN, "qnext")
+        if q_active:
+            tiles = qkvg.qnext_tiles(w_next, q_task)
+            if active:
+                moe_tail.out_stage(mb, task, post_gain, beta2, in_gain, a_out, h_next, tap, tap_col, tap_row, RANK,
+                                   TAP, WHOLE_ROWS, OPR, True)
+            qkvg.qnext_finish(mb, q_task, tiles, proj_out, OPR)
+        elif active:
+            moe_tail.out_stage(mb, task, post_gain, beta2, in_gain, a_out, h_next, tap, tap_col, tap_row, RANK, TAP,
+                               WHOLE_ROWS, OPR, True)
+    else:
         if active:
-            qkvg.qnext_stage(mb, task, w_next, proj_out, schedule.stage_tasks(PLAN, "out") // schedule.rows(PLAN))
+            moe_tail.out_stage(mb, task, post_gain, beta2, in_gain, a_out, h_next, tap, tap_col, tap_row, RANK, TAP,
+                               WHOLE_ROWS, OPR, schedule.has_stage(PLAN, "qnext"))
+        if schedule.has_stage(PLAN, "qnext"):
+            task, active = schedule.stage_task(PLAN, "qnext")
+            if active:
+                qkvg.qnext_stage(mb, task, w_next, proj_out, OPR)
 
 
 def launch_layer(scratch, step, layer, bases, attn_ops, moe_ops, tap, tap_slot, proj_in, proj_out, next_qkvg,

@@ -196,9 +196,9 @@ def gate_stage(mb, task, w, a, a_stride):
 def qnext_stage(mb, task, w, proj, OUT_PER_ROW: tl.constexpr):
     """Qnext task ``task``: :func:`qkvg_stage` of the next layer, from this launch's output rows.
 
-    It issues its weight loads, polls the flags of the out tasks of its K half in every row, reads their words
-    (``anx``), and stores its 16 FP32 partial sums per row at ``proj`` + row * ``PROJ_WORDS``, as the qkvg region
-    holds them.
+    It issues its weight loads (:func:`qnext_tiles`), polls the flags of the out tasks of its K half in every row,
+    reads their words (``anx``), and stores its 16 FP32 partial sums per row at ``proj`` + row * ``PROJ_WORDS``, as
+    the qkvg region holds them (:func:`qnext_finish`).
 
     Args:
         w: The next layer's fused weight, BF16 ``[2304, 8192]``.
@@ -206,21 +206,33 @@ def qnext_stage(mb, task, w, proj, OUT_PER_ROW: tl.constexpr):
         OUT_PER_ROW: Out tasks a row; each publishes ``8192 / OUT_PER_ROW`` values of its row and raises flag
             ``task`` of ``anxf``.
     """
-    R: tl.constexpr = schedule.rows(mb.plan)
-    blk = task // KSPLIT
-    half = task % KSPLIT
+    tiles = qnext_tiles(w, task)
+    qnext_finish(mb, task, tiles, proj, OUT_PER_ROW)
+
+
+@triton.jit
+def qnext_tiles(w, task):
+    """Issue qnext task ``task``'s weight loads (128 KiB; nothing waits on them here)."""
     KITS: tl.constexpr = HIDDEN // 32 // KSPLIT
-    tiles = bf16.load_weight_tiles(
+    return bf16.load_weight_tiles(
         w,
-        nb0=blk,
+        nb0=task // KSPLIT,
         K=HIDDEN,
-        kit0=half * KITS,
+        kit0=(task % KSPLIT) * KITS,
         KITS=KITS,
         SPLIT=8,
         NW=1,
         GROUP=1,
         GROUP_STRIDE=0,
     )
+
+
+@triton.jit
+def qnext_finish(mb, task, tiles, proj, OUT_PER_ROW: tl.constexpr):
+    """:func:`qnext_stage` after its weight loads (:func:`qnext_tiles`)."""
+    R: tl.constexpr = schedule.rows(mb.plan)
+    blk = task // KSPLIT
+    half = task % KSPLIT
     # The out tasks of this K half, in every row: one flag each, a flag a thread.
     F: tl.constexpr = OUT_PER_ROW // KSPLIT
     # One flag a thread, pinned to one blocked layout (as bf16.load_local_word_rows; uTLX).

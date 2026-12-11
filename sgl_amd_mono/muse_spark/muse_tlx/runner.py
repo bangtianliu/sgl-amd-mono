@@ -468,13 +468,13 @@ class MuseTlxRunner:
                 bf16,
                 layer.served_multi_req(full, rows, chain),
             ).scratch_pairs  # fmt: skip
-            for own, nxt in ((True, False), (True, True), (False, True), (False, False))
-            if (own, nxt) == (True, False) or (rows > 1 and not bf16)
             for bf16 in {False, bool(self.bf16_layers)}
             for full in (False, True)
             for rows in range(1, CHAIN_ROWS + 1)
             for chain in range(1, rows + 1)
             if rows % chain == 0 and rows // chain <= max_requests(chain)
+            for own, nxt in ((True, False), (True, True), (False, True), (False, False))
+            if (own, nxt) == (True, False) or (self.qnext and rows > 1 and not bf16)
         )
         return pairs * 8
 

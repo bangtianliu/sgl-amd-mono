@@ -71,6 +71,7 @@ H1_BF16_WORDS = tl.constexpr(256)
 EX2_TASKS = tl.constexpr(256)  # LANES * NB2 // EX2_BLOCKS
 SLT_WORDS = tl.constexpr(128 + 128 * 16)
 XQ_GROUPS = tl.constexpr(8)  # xq row groups: one row a group up to 8 rows
+LT_ROWS = tl.constexpr(8)  # [LT8] the lone-tile path up to 8 rows only
 # An ex2 task issues its first EX2_AHEAD slots' weights before the gather, then each slot's that many slots ahead of
 # its product. More would not fit the layer's VGPR budget: the weights in flight spill.
 EX2_AHEAD = tl.constexpr(2)
@@ -178,6 +179,7 @@ L_P1_PUT = tl.constexpr(G(gl.BlockedLayout([1, 1], [1, 64], [NW // 2, 2], [1, 0]
 # A pair (the split axis) in one thread.
 L_PAIRS2 = tl.constexpr(G(gl.BlockedLayout([1, 2], [64, 1], [NW, 1], [1, 0])))
 L_ACC2 = tl.constexpr(G(gl.BlockedLayout([1, 2], [1, 64], [NW, 1], [1, 0])))  # [M, N]: column pairs a thread
+L_HALF64 = tl.constexpr(G(gl.BlockedLayout([1, 1], [1, 64], [NW, 1], [1, 0])))  # [LT] [M, 64] fp32
 L_W8 = tl.constexpr(G(gl.BlockedLayout([1, 1], [8, 8], [NW, 1], [1, 0])))  # ex1's h1 words [M_DUP, 8]
 L_S2 = tl.constexpr(G(gl.BlockedLayout([1, 1], [32, 2], [NW, 1], [1, 0])))  # ex1's h1 scale words [M_DUP, 2]
 L_PAIRS3 = tl.constexpr(G(gl.BlockedLayout([1, 1, 2], [1, 64, 1], [NW, 1, 1], [2, 1, 0])))
@@ -910,6 +912,46 @@ def _eq2_tiles(ring, scales):
 
 
 @triton.jit
+def _load_b2_k2(w, ws, e, j, stride_we, stride_se, stride_slin, stride_snb, kta, ktb, KT: tl.constexpr):
+    """[LT] A lone item's two K quarters in one ``BLOCK_N`` tile: columns ``0 .. 63`` block ``j`` of expert ``e`` from
+    K tile ``kta``, columns ``64 ..`` the same block from K tile ``ktb``. Each half is that quarter's B tile as
+    :func:`_load_b2` loads it (only the K start differs), so its products are the same bit for bit."""
+    bk = ar(64, _sl(1, L_DOT_B))[:, None]
+    n = ar(BLOCK_N, _sl(0, L_DOT_B))
+    hb = n >= ITEM_N
+    col = pin(j * ITEM_N + n % ITEM_N, _sl(0, L_DOT_B))[None, :]
+    kb0 = pin(where_in_layout(hb, ktb, kta), _sl(0, L_DOT_B))[None, :]
+    w_off = tl.maximum(e, 0) * stride_we  # int32, as in _w_offset
+    sn_ = ar(BLOCK_N, _sl(1, L_B_SCALE))
+    sn = pin(j * ITEM_N + sn_ % ITEM_N, _sl(1, L_B_SCALE))[:, None]
+    ks0 = pin(where_in_layout(sn_ >= ITEM_N, ktb, kta), _sl(1, L_B_SCALE))[:, None]
+    s_off = tl.maximum(e, 0).to(tl.int64) * stride_se
+    sk = ar(4, _sl(0, L_B_SCALE))[None, :]
+    tiles = ()
+    for i in tl.static_range(KT):
+        boff = pin(_w_offset(w_off, (kb0 + i) * 64 + bk, col, W13_N).to(tl.int32), L_DOT_B)
+        b = tlx.buffer_load(w, boff, cache=".cg")
+        soff = pin(_s_offset(s_off, sn, (ks0 + i) * 4 + sk, stride_slin, stride_snb).to(tl.int32), L_B_SCALE)
+        s = tlx.buffer_load(ws, soff)
+        tiles += ((b, s), )
+    return tiles
+
+
+@triton.jit
+def _upper_to_lower(acc):
+    """[LT] ``acc`` with its columns ``64 ..`` copied over ``0 .. 63`` (through LDS; LDS views are aligned to their
+    own extent, so the move is a 64-column load and store). Columns ``64 ..`` keep their values."""
+    buf = shared([M_DUP, BLOCK_N], tl.float32, mx._padded_rows([M_DUP, BLOCK_N], BLOCK_N, 4))
+    tlx.local_store(buf, cvt(acc, L_ACC2))
+    tl.debug_barrier()
+    hi = local_load(tlx.local_slice(buf, [0, ITEM_N], [M_DUP, ITEM_N]), L_HALF64)
+    tl.debug_barrier()
+    tlx.local_store(tlx.local_slice(buf, [0, 0], [M_DUP, ITEM_N]), hi)
+    tl.debug_barrier()
+    return local_load(buf, L_ACC2)
+
+
+@triton.jit
 def ex1_first(task, union, w13, w13s, stride_we, stride_se, stride_slin, stride_snb, STASH: tl.constexpr = False):
     """Ex1 task ``task``'s first tile (items ``task`` and ``task + EX1_TASKS``) and its first K quarter's weights,
     issued before the A operand's poll. ``STASH`` (EQ2, :func:`eq2`): also its second K quarter's weights, straight to
@@ -943,45 +985,77 @@ def ex1_stage(mb, task, a, union, first, w13, w13s, stride_we, stride_se, stride
     jb = first[3]
     nxt = first[4]
     p_smem, s_smem = a
-    g0 = task
-    if STASH:
-        ring = first[5]
-        sc = first[6]
-        # The A operand's poll already drained the copies (its vmcnt(0)); the barrier makes every wave's copied
-        # bytes visible to the others (``L_DOT_B`` reads other threads' copies).
-        tlx.async_load_wait_group(0)
-        barrier()
-        if task < items:
+    if schedule.rows(mb.plan) <= LT_ROWS:
+        tl.static_assert(not STASH, "EQ2 starts past LT_ROWS rows")
+        # [LT] Two-item tiles first; a last tile of one item (item b past ``items``: 16 count mod 512 in 1 .. 256, the
+        # CTAs t < 16 count - 512 at 33-48 distinct experts) is latency-bound with one 64-column quarter in flight, so it
+        # runs below with three quarters in flight in the same registers.
+        for g in range(task, items - EX1_TASKS, 2 * EX1_TASKS):
             q = ()
-            tiles = nxt
-            nxt = _load_b2(w13, w13s, ea, ja, eb, jb, stride_we, stride_se, stride_slin, stride_snb, 2 * KT, KT)
-            q += (_mma_quarter(p_smem, s_smem, tiles, 0), )
-            q += (_mma_quarter(p_smem, s_smem, _eq2_tiles(ring, sc), 1), )
-            tiles = nxt
-            nxt = _load_b2(w13, w13s, ea, ja, eb, jb, stride_we, stride_se, stride_slin, stride_snb, 3 * KT, KT)
-            q += (_mma_quarter(p_smem, s_smem, tiles, 2), )
-            tiles = nxt
-            na, nja = _ex1_item(union, task + 2 * EX1_TASKS, items)
-            nb, njb = _ex1_item(union, task + 3 * EX1_TASKS, items)
-            nxt = _load_b2(w13, w13s, na, nja, nb, njb, stride_we, stride_se, stride_slin, stride_snb, 0, KT)
-            q += (_mma_quarter(p_smem, s_smem, tiles, 3), )
+            for k in tl.static_range(KSPLIT):
+                tiles = nxt
+                if k + 1 < KSPLIT:
+                    nxt = _load_b2(w13, w13s, ea, ja, eb, jb, stride_we, stride_se, stride_slin, stride_snb,
+                                   (k + 1) * KT, KT)
+                else:
+                    na, nja = _ex1_item(union, g + 2 * EX1_TASKS, items)
+                    nb, njb = _ex1_item(union, g + 3 * EX1_TASKS, items)
+                    nxt = _load_b2(w13, w13s, na, nja, nb, njb, stride_we, stride_se, stride_slin, stride_snb, 0, KT)
+                q += (_mma_quarter(p_smem, s_smem, tiles, k), )
             _ex1_epilogue(mb, union, q, ea, ja, eb, jb)
             ea, ja, eb, jb = na, nja, nb, njb
-        g0 = task + 2 * EX1_TASKS
-    for g in range(g0, items, 2 * EX1_TASKS):
-        q = ()
-        for k in tl.static_range(KSPLIT):
-            tiles = nxt
-            if k + 1 < KSPLIT:
-                nxt = _load_b2(w13, w13s, ea, ja, eb, jb, stride_we, stride_se, stride_slin, stride_snb,
-                               (k + 1) * KT, KT)
-            else:
-                na, nja = _ex1_item(union, g + 2 * EX1_TASKS, items)
-                nb, njb = _ex1_item(union, g + 3 * EX1_TASKS, items)
+        if ea >= 0:
+            # [LT] The lone item (eb is -1): quarter 0 is in ``nxt``; quarters 1 | 3 go out as one tile now and quarter 2
+            # once quarter 0's registers are free. Each quarter's products, and the epilogue's in-order sum, are the
+            # ones the two-item tile computes for item a: bit for bit.
+            t13 = _load_b2_k2(w13, w13s, ea, ja, stride_we, stride_se, stride_slin, stride_snb, KT, 3 * KT, KT)
+            q0 = _mma_quarter(p_smem, s_smem, nxt, 0)
+            t2 = _load_b2(w13, w13s, ea, ja, eb, jb, stride_we, stride_se, stride_slin, stride_snb, 2 * KT, KT)
+            q1 = _mma_quarter(p_smem, s_smem, t13, 1)
+            q3 = _upper_to_lower(_mma_quarter(p_smem, s_smem, t13, 3))
+            q2 = _mma_quarter(p_smem, s_smem, t2, 2)
+            _ex1_epilogue(mb, union, (q0, q1, q2, q3), ea, ja, eb, jb)
+    else:
+        # Past LT_ROWS rows (C64 lost +0.8 with LT): the plain loop, with EQ2's stashed first tile.
+        g0 = task
+        if STASH:
+            ring = first[5]
+            sc = first[6]
+            # The A operand's poll already drained the copies (its vmcnt(0)); the barrier makes every wave's copied
+            # bytes visible to the others (``L_DOT_B`` reads other threads' copies).
+            tlx.async_load_wait_group(0)
+            barrier()
+            if task < items:
+                q = ()
+                tiles = nxt
+                nxt = _load_b2(w13, w13s, ea, ja, eb, jb, stride_we, stride_se, stride_slin, stride_snb, 2 * KT, KT)
+                q += (_mma_quarter(p_smem, s_smem, tiles, 0), )
+                q += (_mma_quarter(p_smem, s_smem, _eq2_tiles(ring, sc), 1), )
+                tiles = nxt
+                nxt = _load_b2(w13, w13s, ea, ja, eb, jb, stride_we, stride_se, stride_slin, stride_snb, 3 * KT, KT)
+                q += (_mma_quarter(p_smem, s_smem, tiles, 2), )
+                tiles = nxt
+                na, nja = _ex1_item(union, task + 2 * EX1_TASKS, items)
+                nb, njb = _ex1_item(union, task + 3 * EX1_TASKS, items)
                 nxt = _load_b2(w13, w13s, na, nja, nb, njb, stride_we, stride_se, stride_slin, stride_snb, 0, KT)
-            q += (_mma_quarter(p_smem, s_smem, tiles, k), )
-        _ex1_epilogue(mb, union, q, ea, ja, eb, jb)
-        ea, ja, eb, jb = na, nja, nb, njb
+                q += (_mma_quarter(p_smem, s_smem, tiles, 3), )
+                _ex1_epilogue(mb, union, q, ea, ja, eb, jb)
+                ea, ja, eb, jb = na, nja, nb, njb
+            g0 = task + 2 * EX1_TASKS
+        for g in range(g0, items, 2 * EX1_TASKS):
+            q = ()
+            for k in tl.static_range(KSPLIT):
+                tiles = nxt
+                if k + 1 < KSPLIT:
+                    nxt = _load_b2(w13, w13s, ea, ja, eb, jb, stride_we, stride_se, stride_slin, stride_snb,
+                                   (k + 1) * KT, KT)
+                else:
+                    na, nja = _ex1_item(union, g + 2 * EX1_TASKS, items)
+                    nb, njb = _ex1_item(union, g + 3 * EX1_TASKS, items)
+                    nxt = _load_b2(w13, w13s, na, nja, nb, njb, stride_we, stride_se, stride_slin, stride_snb, 0, KT)
+                q += (_mma_quarter(p_smem, s_smem, tiles, k), )
+            _ex1_epilogue(mb, union, q, ea, ja, eb, jb)
+            ea, ja, eb, jb = na, nja, nb, njb
 
 
 # ---------------------------------------------------------------------------------------------------- ex1, K split

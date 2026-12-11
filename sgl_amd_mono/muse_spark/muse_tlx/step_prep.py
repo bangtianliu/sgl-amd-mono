@@ -27,14 +27,14 @@ import triton
 import triton.language as tl
 
 _ROWS = 16  # the most rows a launch takes (``CHAIN_ROWS``)
-_PAGES = 1024  # page-table words a program copies per pass
+_PAGES = 1024  # page-table words a program copies
 
 
-@triton.jit(do_not_specialize=list(range(0, 22)))
+@triton.jit(do_not_specialize=list(range(0, 23)))
 def _step_prep_kernel(
     seq_lens, loc, swa_map, lens_out, slot_full, slot_swa,
     src_full, src_swa, dst_tables, stream, h_dst,
-    rows, q_len, extra, requests, full_s0, swa_s0, dst_s0, dst_k, pages_full, pages_swa, own0,
+    rows, q_len, extra, requests, full_s0, swa_s0, dst_s0, dst_k, pages_full, pages_swa, own0, chunks,
     HAS_SWA: tl.constexpr, TABLES: tl.constexpr, COPY_H: tl.constexpr,
     ROWS: tl.constexpr, PAGES: tl.constexpr, WIDTH: tl.constexpr, HIDDEN: tl.constexpr,
 ):  # fmt: skip
@@ -58,8 +58,12 @@ def _step_prep_kernel(
             tl.store(h_dst + r.to(tl.int64) * WIDTH + c, v)
     else:
         if TABLES:
-            # program rows + 1 + t: request t % requests of table t // requests (0 full, 1 SWA)
-            t = pid - rows - 1
+            # program rows + 1 + t * chunks + j: pages [j * PAGES, (j + 1) * PAGES) of request
+            # t % requests of table t // requests (0 full, 1 SWA); one chunk a program, so the
+            # copy spreads over the whole width as torch's copy_ does (not one program's loop)
+            u = pid - rows - 1
+            t = u // chunks
+            j = u % chunks
             q = t % requests
             dst = dst_tables + (t // requests).to(tl.int64) * dst_k + q.to(tl.int64) * dst_s0
             if t < requests:
@@ -68,10 +72,9 @@ def _step_prep_kernel(
             else:
                 src = src_swa + q.to(tl.int64) * swa_s0
                 pages = pages_swa
-            for p0 in range(0, pages, PAGES):
-                p = p0 + tl.arange(0, PAGES)
-                pm = p < pages
-                tl.store(dst + p, tl.load(src + p, mask=pm), mask=pm)
+            p = j * PAGES + tl.arange(0, PAGES)
+            pm = p < pages
+            tl.store(dst + p, tl.load(src + p, mask=pm), mask=pm)
 
 
 def step_prep(
@@ -103,7 +106,8 @@ def step_prep(
     hidden = stream.shape[1] if copy_h else 1
     if copy_h and not (stream.is_contiguous() and h_dst.is_contiguous() and tuple(h_dst.shape) == (rows, width) and h_dst.dtype == stream.dtype and own0 + width <= hidden):  # fmt: skip
         raise RuntimeError(f"step_prep: owned columns {tuple(h_dst.shape)} of stream {tuple(stream.shape)}")
-    grid = (1 + rows + 2 * requests,)
+    chunks = triton.cdiv(max(src_full.shape[1], src_swa.shape[1]), _PAGES) if tables else 1
+    grid = (1 + rows + 2 * requests * chunks,)
     _step_prep_kernel[grid](
         seq_lens, out_cache_loc, swa_map if swa_map is not None else out_cache_loc, lens, slot_full,
         slot_swa if slot_swa is not None else slot_full,
@@ -112,7 +116,7 @@ def step_prep(
         rows, q_len, q_len if verify else 0, max(requests, 1),
         src_full.stride(0) if tables else 0, src_swa.stride(0) if tables else 0,
         dst_tables.stride(1) if tables else 0, dst_tables.stride(0) if tables else 0,
-        src_full.shape[1] if tables else 0, src_swa.shape[1] if tables else 0, own0,
+        src_full.shape[1] if tables else 0, src_swa.shape[1] if tables else 0, own0, chunks,
         HAS_SWA=swa_map is not None, TABLES=tables, COPY_H=copy_h,
         ROWS=_ROWS, PAGES=_PAGES, WIDTH=width, HIDDEN=hidden,
         num_warps=4,

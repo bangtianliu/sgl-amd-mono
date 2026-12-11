@@ -76,6 +76,7 @@ WIDE = {"router": 192, "topk": 192, "pool": 208, "xq": 160, "xb": 160, "comb": 1
 # whose ex2 then starts only after their own exr task. Out's tasks share CTAs with qnext's there: those CTAs issue
 # their qnext weights before the out task (the kernel body).
 QN_WIDE = os.environ.get("TLX_QN_WIDE", "1") == "1"
+QN_WIDE_K = tl.constexpr(QN_WIDE)  # the kernel reads this copy (Triton globals must be constexpr)
 WIDE_NEXT_EXR = (0, 4)
 
 
@@ -437,7 +438,7 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
         moe_tail.unpool_stages(mb, task, w_post, post_gain, alpha2, beta2, RANK)
     task, active = schedule.stage_task(PLAN, "out")
     OPR: tl.constexpr = schedule.stage_tasks(PLAN, "out") // schedule.rows(PLAN)
-    if schedule.has_stage(PLAN, "qnext") and schedule.rows(PLAN) > 8 and QN_WIDE:
+    if schedule.has_stage(PLAN, "qnext") and schedule.rows(PLAN) > 8 and QN_WIDE_K:
         # QN-B (as Gluon): past 8 rows out's 128 tasks share CTAs with qnext's 160. Those CTAs issue their qnext
         # weights before the out task (qnext reads every out task's words, so out runs first), not after it.
         q_task, q_active = schedule.stage_task(PLAN, "qnext")

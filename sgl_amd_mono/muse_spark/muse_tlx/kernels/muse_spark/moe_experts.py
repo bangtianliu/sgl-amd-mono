@@ -72,6 +72,12 @@ EX2_TASKS = tl.constexpr(256)  # LANES * NB2 // EX2_BLOCKS
 SLT_WORDS = tl.constexpr(128 + 128 * 16)
 XQ_GROUPS = tl.constexpr(8)  # xq row groups: one row a group up to 8 rows
 LT_ROWS = tl.constexpr(8)  # [LT8] the lone-tile path up to 8 rows only
+# [X1P] Past 8 rows, ex1's tail items (>= EX1_HEAD_ITEMS: the second batch's slots) in full two-item tiles on P =
+# ceil(T / 2) CTAs (T tail items, up to EX1_PAIR_MAX), not a half-empty tile on each of T CTAs; the CTAs ranked by
+# EX1_PAIR_ORDER (nibble g: group g's position; groups 1 3 4 2 6 7 0 5, the earliest ex1 starts first).
+EX1_HEAD_ITEMS = tl.constexpr(1024)
+EX1_PAIR_MAX = tl.constexpr(512)
+EX1_PAIR_ORDER = tl.constexpr(0x54721306)
 # An ex2 task issues its first EX2_AHEAD slots' weights before the gather, then each slot's that many slots ahead of
 # its product. More would not fit the layer's VGPR budget: the weights in flight spill.
 EX2_AHEAD = tl.constexpr(2)
@@ -970,6 +976,33 @@ def ex1_first(task, union, w13, w13s, stride_we, stride_se, stride_slin, stride_
 
 
 @triton.jit
+def _ex1_pairing(task, items):
+    """[X1P] ``(rank, P)``: the task's rank for the tail tiles and the number of tail tiles' CTAs. Up to
+    EX1_PAIR_MAX tail items the tail tile of rank ``r < P`` holds items ``EX1_HEAD_ITEMS + r`` and ``+ r + P``;
+    past it rank = task and P = EX1_TASKS (items ``task + 1024``, ``+ 1280``, as before)."""
+    t = items - EX1_HEAD_ITEMS
+    pair = t <= EX1_PAIR_MAX
+    pos = (EX1_PAIR_ORDER >> (4 * (task // 32))) & 15
+    rank = tl.where(pair, pos * 32 + task % 32, task)
+    return rank, tl.where(pair, (t + 1) // 2, EX1_TASKS)
+
+
+@triton.jit
+def _ex1_tile(union, g, items, task, rank, P):
+    """[X1P] The two items of task ``task``'s tile from plain item ``g`` (``task + 2 EX1_TASKS k``): below
+    EX1_HEAD_ITEMS ``g`` and ``g + EX1_TASKS``; past it the paired items (:func:`_ex1_pairing`), a rank ``>= P``
+    none. Each item's products and epilogue are its own in either half of a tile, so the values are the same bit
+    for bit."""
+    tail = g >= EX1_HEAD_ITEMS
+    ia = tl.where(tail, g - task + rank, g)
+    ib = tl.where(tail, ia + P, g + EX1_TASKS)
+    ok = (~tail) | (rank < P)
+    ea, ja = _ex1_item(union, ia, items)
+    eb, jb = _ex1_item(union, ib, items)
+    return tl.where(ok, ea, -1), ja, tl.where(ok, eb, -1), jb
+
+
+@triton.jit
 def ex1_stage(mb, task, a, union, first, w13, w13s, stride_we, stride_se, stride_slin, stride_snb):
     """Ex1 task ``task``: items ``task``, ``task + EX1_TASKS``, .. (:func:`_ex1_item`) two at a time in one
     ``BLOCK_N`` tile, each over the whole K in four quarters (the next quarter's weights issued before this one's
@@ -1042,7 +1075,13 @@ def ex1_stage(mb, task, a, union, first, w13, w13s, stride_we, stride_se, stride
                 _ex1_epilogue(mb, union, q, ea, ja, eb, jb)
                 ea, ja, eb, jb = na, nja, nb, njb
             g0 = task + 2 * EX1_TASKS
-        for g in range(g0, items, 2 * EX1_TASKS):
+        # [X1P] Paired, a CTA runs its tail tile iff rank < P (its plain item task + 1024 may be past items), and none
+        # past the head items else; unpaired, as before.
+        rank, P = _ex1_pairing(task, items)
+        end = tl.where(items - EX1_HEAD_ITEMS > EX1_PAIR_MAX, items,
+                       tl.where(rank < P, tl.maximum(items, task + EX1_HEAD_ITEMS + 1),
+                                tl.minimum(items, EX1_HEAD_ITEMS)))
+        for g in range(g0, end, 2 * EX1_TASKS):
             q = ()
             for k in tl.static_range(KSPLIT):
                 tiles = nxt
@@ -1050,8 +1089,7 @@ def ex1_stage(mb, task, a, union, first, w13, w13s, stride_we, stride_se, stride
                     nxt = _load_b2(w13, w13s, ea, ja, eb, jb, stride_we, stride_se, stride_slin, stride_snb,
                                    (k + 1) * KT, KT)
                 else:
-                    na, nja = _ex1_item(union, g + 2 * EX1_TASKS, items)
-                    nb, njb = _ex1_item(union, g + 3 * EX1_TASKS, items)
+                    na, nja, nb, njb = _ex1_tile(union, g + 2 * EX1_TASKS, items, task, rank, P)
                     nxt = _load_b2(w13, w13s, na, nja, nb, njb, stride_we, stride_se, stride_slin, stride_snb, 0, KT)
                 q += (_mma_quarter(p_smem, s_smem, tiles, k), )
             _ex1_epilogue(mb, union, q, ea, ja, eb, jb)

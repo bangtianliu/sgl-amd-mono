@@ -672,10 +672,17 @@ def main():
         {(rows, 1) for rows in widths} | {(1, 1)} | ({(8, 8), (16, 8)} if args.verify else set())
     )
     for rows, q in sorted(shapes):
-        for full in (False, True):
-            for key in [(full, rows, q, True, False)] + ([(full, rows, q, False, True)] if args.tap else []):  # fmt: skip
-                runner._compile(key)
-                runner._compiled.add(key)
+        # each kernel layer's key, with its qnext role (..., own, nxt) as ``MuseTlxRunner.variants`` keys it
+        keys = set()
+        for i in sorted(runner.kernel_layers):
+            pn = runner._plan_of(i, rows, q)
+            role = () if pn == (True, False) else pn
+            keys.add((runner._is_full(i), rows, q, True, False) + role)
+            if args.tap:
+                keys.add((runner._is_full(i), rows, q, False, True) + role)
+        for key in sorted(keys):
+            runner._compile(key)
+            runner._compiled.add(key)
     torch.cuda.synchronize()
     dist.barrier(group=cpu)
     runner.bind(

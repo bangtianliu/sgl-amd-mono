@@ -31,7 +31,7 @@ import triton.language.extra.tlx as tlx
 from triton.experimental.gluon.language.amd.cdna4 import get_mfma_scale_layout
 
 from .. import mx, schedule
-from .._tlx import asm_multi, in_layout_of, shared, utlx, where_in_layout
+from .._tlx import asm_multi, barrier, in_layout_of, shared, utlx, where_in_layout
 from ..glayouts import G, local_load, pin
 
 TOP_K = tl.constexpr(8)
@@ -63,6 +63,10 @@ POOLED = tl.constexpr(4096)
 SLT_PICKS = tl.constexpr(128)
 XQ_QUARTER_WORDS = tl.constexpr(136)
 EX1_TASKS = tl.constexpr(256)
+# EQ2: from EQ2_MIN_ROWS rows, ex1's first tile's second K quarter goes straight to LDS (direct-to-LDS buffer loads)
+# with the first quarter's register loads, before the A operand's poll, so two quarters of a CTA's w13 (not one) stream
+# in the union -> xq window.
+EQ2_MIN_ROWS = tl.constexpr(9)
 H1_BF16_WORDS = tl.constexpr(256)
 EX2_TASKS = tl.constexpr(256)  # LANES * NB2 // EX2_BLOCKS
 SLT_WORDS = tl.constexpr(128 + 128 * 16)
@@ -841,27 +845,124 @@ def _ex1_epilogue(mb, union, q, ea, ja, eb, jb):
     mb.put("h1", pin(pin(mb.row_offset(m2), L_S2) + at2, L_S2), sc, mask=pin(k2 >= 0, L_S2))
 
 
+@triton.constexpr_function
+def eq2(rows):
+    """Whether ex1 stashes its first tile's second K quarter in LDS (EQ2) at ``rows`` rows."""
+    return rows >= int(EQ2_MIN_ROWS)
+
+
+@triton.constexpr_function
+def _eq2_layout():
+    """The LDS layout of a ``[64, BLOCK_N]`` w13 quarter-tile of the EQ2 stash, dense, in the order the direct-to-LDS
+    copy writes it from ``L_DOT_B`` offsets: a thread's 16 K bytes of a column, then its lanes (16 columns, then 4 K
+    quads), then its warps, so each wave writes one contiguous 1 KB run and each thread reads back exactly the bytes it
+    copied. (uTLX pr198 keeps the pinned ``L_DOT_B`` offsets, unlike W2R's 12-06 uTLX, and rejects W2R's K-quads-first
+    order as uncoalesced.)"""
+    k = [[1, 0], [2, 0], [4, 0], [8, 0]]
+    bases = k + [[0, 1], [0, 2], [0, 4], [0, 8], [16, 0], [32, 0]]
+    return tlx.shared_linear_layout_encoding(bases + [[0, 16], [0, 32], [0, 64]], [], alignment=16)
+
+
 @triton.jit
-def ex1_first(task, union, w13, w13s, stride_we, stride_se, stride_slin, stride_snb):
+def _eq2_issue(ring, w, ws, ea, ja, eb, jb, stride_we, stride_se, stride_slin, stride_snb, kt0, KT: tl.constexpr):
+    """:func:`_load_b2`'s tiles of K steps ``kt0 ..`` straight into ``ring`` (one buffer a K step, one commit group);
+    their scales to registers (returned)."""
+    bk = ar(64, _sl(1, L_DOT_B))[:, None]
+    n = ar(BLOCK_N, _sl(0, L_DOT_B))
+    hb = n >= ITEM_N
+    e = where_in_layout(hb, eb, ea)
+    col = pin(tl.where(hb, jb * ITEM_N + n - ITEM_N, ja * ITEM_N + n), _sl(0, L_DOT_B))[None, :]
+    on = pin(e >= 0, _sl(0, L_DOT_B))[None, :]
+    w_off = pin(tl.maximum(e, 0) * stride_we, _sl(0, L_DOT_B))[None, :]  # int32, as in _w_offset
+    sn_ = ar(BLOCK_N, _sl(1, L_B_SCALE))
+    hs = sn_ >= ITEM_N
+    es = where_in_layout(hs, eb, ea)
+    sn = pin(tl.where(hs, jb * ITEM_N + sn_ - ITEM_N, ja * ITEM_N + sn_), _sl(1, L_B_SCALE))[:, None]
+    s_on = pin(es >= 0, _sl(1, L_B_SCALE))[:, None]
+    s_off = pin(tl.maximum(es, 0).to(tl.int64) * stride_se, _sl(1, L_B_SCALE))[:, None]
+    sk = ar(4, _sl(0, L_B_SCALE))[None, :]
+    scales = ()
+    for i in tl.static_range(KT):
+        kt = kt0 + i
+        boff = pin(_w_offset(w_off, kt * 64 + bk, col, W13_N).to(tl.int32), L_DOT_B)
+        bmask = pin((bk >= 0) & on, L_DOT_B)
+        tlx.buffer_load_to_local(tlx.local_view(ring, i), w, boff, mask=bmask, cache_modifier=".cg")
+        soff = pin(_s_offset(s_off, sn, kt * 4 + sk, stride_slin, stride_snb).to(tl.int32), L_B_SCALE)
+        smask = pin((sk >= 0) & s_on, L_B_SCALE)
+        scales += (tlx.buffer_load(ws, soff, mask=smask), )
+    tlx.async_load_commit_group()
+    return scales
+
+
+@triton.jit
+def _eq2_tiles(ring, scales):
+    """The stash's tiles in ``L_DOT_B`` with their ``scales`` (after the copies' wait and a barrier)."""
+    tiles = ()
+    for i in tl.static_range(len(scales)):
+        tiles += ((local_load(tlx.local_view(ring, i), L_DOT_B), scales[i]), )
+    return tiles
+
+
+@triton.jit
+def ex1_first(task, union, w13, w13s, stride_we, stride_se, stride_slin, stride_snb, STASH: tl.constexpr = False):
     """Ex1 task ``task``'s first tile (items ``task`` and ``task + EX1_TASKS``) and its first K quarter's weights,
-    issued before the A operand's poll."""
+    issued before the A operand's poll. ``STASH`` (EQ2, :func:`eq2`): also its second K quarter's weights, straight to
+    an LDS stash (every CTA runs an ex1 task: ``EX1_TASKS`` is the grid, so :func:`ex1_stage` always drains it)."""
+    KT: tl.constexpr = K_SLICE // 128
     items = union[3] * NB64
     ea, ja = _ex1_item(union, task, items)
     eb, jb = _ex1_item(union, task + EX1_TASKS, items)
-    tiles = _load_b2(w13, w13s, ea, ja, eb, jb, stride_we, stride_se, stride_slin, stride_snb, 0, K_SLICE // 128)
-    return ea, ja, eb, jb, tiles
+    tiles = _load_b2(w13, w13s, ea, ja, eb, jb, stride_we, stride_se, stride_slin, stride_snb, 0, KT)
+    if STASH:
+        ring = tlx.local_alloc((64, BLOCK_N), tl.uint8, KT, layout=_eq2_layout())
+        sc = _eq2_issue(ring, w13, w13s, ea, ja, eb, jb, stride_we, stride_se, stride_slin, stride_snb, KT, KT)
+        return ea, ja, eb, jb, tiles, ring, sc
+    else:
+        return ea, ja, eb, jb, tiles
 
 
 @triton.jit
 def ex1_stage(mb, task, a, union, first, w13, w13s, stride_we, stride_se, stride_slin, stride_snb):
     """Ex1 task ``task``: items ``task``, ``task + EX1_TASKS``, .. (:func:`_ex1_item`) two at a time in one
     ``BLOCK_N`` tile, each over the whole K in four quarters (the next quarter's weights issued before this one's
-    products), then their epilogue (:func:`_ex1_epilogue`) into ``h1``. ``first``: :func:`ex1_first`."""
+    products), then their epilogue (:func:`_ex1_epilogue`) into ``h1``. ``first``: :func:`ex1_first`. With its EQ2
+    stash, the first tile's second quarter comes from LDS: quarter 0's products go after quarter 2's issue, then
+    quarter 1's from the stash; the products and their sum order are the same."""
     KT: tl.constexpr = K_SLICE // 128
+    STASH: tl.constexpr = len(first) == 7
     items = union[3] * NB64
-    ea, ja, eb, jb, nxt = first
+    ea = first[0]
+    ja = first[1]
+    eb = first[2]
+    jb = first[3]
+    nxt = first[4]
     p_smem, s_smem = a
-    for g in range(task, items, 2 * EX1_TASKS):
+    g0 = task
+    if STASH:
+        ring = first[5]
+        sc = first[6]
+        # The A operand's poll already drained the copies (its vmcnt(0)); the barrier makes every wave's copied
+        # bytes visible to the others (uTLX: a thread reads back other threads' bytes).
+        tlx.async_load_wait_group(0)
+        barrier()
+        if task < items:
+            q = ()
+            tiles = nxt
+            nxt = _load_b2(w13, w13s, ea, ja, eb, jb, stride_we, stride_se, stride_slin, stride_snb, 2 * KT, KT)
+            q += (_mma_quarter(p_smem, s_smem, tiles, 0), )
+            q += (_mma_quarter(p_smem, s_smem, _eq2_tiles(ring, sc), 1), )
+            tiles = nxt
+            nxt = _load_b2(w13, w13s, ea, ja, eb, jb, stride_we, stride_se, stride_slin, stride_snb, 3 * KT, KT)
+            q += (_mma_quarter(p_smem, s_smem, tiles, 2), )
+            tiles = nxt
+            na, nja = _ex1_item(union, task + 2 * EX1_TASKS, items)
+            nb, njb = _ex1_item(union, task + 3 * EX1_TASKS, items)
+            nxt = _load_b2(w13, w13s, na, nja, nb, njb, stride_we, stride_se, stride_slin, stride_snb, 0, KT)
+            q += (_mma_quarter(p_smem, s_smem, tiles, 3), )
+            _ex1_epilogue(mb, union, q, ea, ja, eb, jb)
+            ea, ja, eb, jb = na, nja, nb, njb
+        g0 = task + 2 * EX1_TASKS
+    for g in range(g0, items, 2 * EX1_TASKS):
         q = ()
         for k in tl.static_range(KSPLIT):
             tiles = nxt

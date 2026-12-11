@@ -392,7 +392,8 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
             # expert comes from route alone, so its weights go out before the gather.
             e2 = moe_experts.ex2_first_expert(mb, task2)
             union = moe_experts.ex1_union(mb)
-            first1 = moe_experts.ex1_first(task1, union, w13, w13s, s13_we, s13_se, s13_lin, s13_nb)
+            first1 = moe_experts.ex1_first(task1, union, w13, w13s, s13_we, s13_se, s13_lin, s13_nb,
+                                           moe_experts.eq2(schedule.rows(PLAN)))
             a1 = moe_experts.ex1_xq(mb)
             if active1:
                 moe_experts.ex1_stage(mb, task1, a1, union, first1, w13, w13s, s13_we, s13_se, s13_lin, s13_nb)

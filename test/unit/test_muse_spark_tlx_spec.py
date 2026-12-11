@@ -78,6 +78,39 @@ def test_a_rank_precompile_error_stops_build_on_every_rank(monkeypatch, rank):
         tlx.SPEC.build(model, None, ctx)
 
 
+@pytest.mark.parametrize("rank", [0, 1])
+def test_a_rank_cache_validation_error_refuses_binding_everywhere(monkeypatch, rank):
+    from sglang.srt import runtime_context
+    from sglang.srt.model_executor import forward_context
+
+    pool = object()
+    backend = SimpleNamespace(token_to_kv_pool=pool)
+    group = SimpleNamespace(world_size=2, cpu_group=object())
+    monkeypatch.setattr(forward_context, "get_attn_backend", lambda: backend)
+    monkeypatch.setattr(
+        runtime_context, "get_parallel", lambda: SimpleNamespace(tp_group=group)
+    )
+    runner = mock.Mock()
+    runner.cache_reasons.return_value = []
+    if rank == 1:
+        runner.cache_reasons.side_effect = KeyError(7)
+    reasons = [[], ["cache validation failed: KeyError: 7"]]
+
+    def gather(every, local, *, group):
+        assert local == reasons[rank]
+        every[:] = reasons
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    built = SimpleNamespace(runner=runner)
+    with pytest.raises(
+        ValueError, match="rank 1: cache validation failed: KeyError: 7"
+    ):
+        tlx._TlxBuilt._bind(built)
+
+    runner.cache_reasons.assert_called_once_with(backend, pool)
+    runner.bind.assert_not_called()
+
+
 def test_muse_tlx_registers_as_a_named_implementation():
     with (
         mock.patch.dict(registry._REGISTRY, clear=True),

@@ -1,11 +1,14 @@
-"""``PeerBuffer.close()`` keeps the uncached memory under a closed buffer, on CPU.
+"""Peer buffer setup and retirement, checked on CPU.
 
 Freeing it is what the fix removes: pages a kernel had used uncached, once freed and
 reused by ordinary allocations, gave later kernels stale cache lines. The test builds a
 buffer without HIP and checks that closing it frees nothing.
 """
 
+from unittest import mock
+
 import pytest
+import torch
 
 from sgl_amd_mono.common import peer
 
@@ -42,3 +45,33 @@ def test_close_is_idempotent(retired):
     buf.close()
     buf.close()
     assert retired == [(0x1000, [])]
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_handle_failure_is_reported_before_opening_peers(monkeypatch, retired, rank):
+    address = (rank + 1) * 0x1000
+    monkeypatch.setattr(peer, "_alloc_uncached", lambda nbytes: address)
+    monkeypatch.setattr(torch, "as_tensor", lambda *args, **kwargs: object())
+    handle = mock.Mock(return_value=b"handle")
+    if rank == 1:
+        handle.side_effect = RuntimeError("cannot export handle")
+    monkeypatch.setattr(peer, "_handle", handle)
+    open_handle = mock.Mock()
+    monkeypatch.setattr(peer, "_open", open_handle)
+    results = [
+        (4096, b"handle", None),
+        (4096, None, "RuntimeError: cannot export handle"),
+    ]
+
+    def gather(offers, local, *, group):
+        assert local == results[rank]
+        offers[:] = results
+
+    monkeypatch.setattr(peer.dist, "all_gather_object", gather)
+    with pytest.raises(
+        peer.PeerMemoryError, match="rank 1: RuntimeError: cannot export handle"
+    ):
+        peer.PeerBuffer(4096, object(), rank, 2, torch.device("cpu"))
+
+    open_handle.assert_not_called()
+    assert retired == [(address, [])]

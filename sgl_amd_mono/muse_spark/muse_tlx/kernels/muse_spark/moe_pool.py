@@ -28,6 +28,13 @@ POOL_TASKS = tl.constexpr(32)
 
 PEERS = ("cg", )
 
+# PW: past 8 rows the pool CTAs (208 .., 0 .. 15) reach the pool only after router / routerpost and topk, so their
+# 256 KiB weight blocks would stream from HBM only then, under the x flags' wait. PW tasks on CTAs idle from the
+# attention tail to ex1 touch each block's 128-byte lines first (into the MALL, and the L2 of the block's pool CTAs:
+# block b runs on CTAs 208 + b and 240 + b, so PW task b on CTA PW_BASE + b shares their XCD, CTA % 8).
+PW_BASE = 64
+PW_LINES = tl.constexpr(16 * int(HIDDEN) * 2 // 128)  # 2048 lines of a 16-row block
+
 
 def regions() -> tuple[tuple[str, int], ...]:
     return (("cg", int(POOLED) // 2), )  # BF16 pairs of the pooled row
@@ -38,6 +45,15 @@ def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
     (pool, ) = placement(bases, ("pool", ))
     tasks = int(POOL_TASKS) * ((rows + 7) // 8)
     return (Stage("pool", tasks, pool, reads=("xin", "xflag"), writes=("cg", )), )
+
+
+def warm_stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
+    """PW past 8 rows (``POOL_TASKS`` tasks from :data:`PW_BASE`, the WIDE tail's first CTAs), else ()."""
+    if rows <= 8:
+        return ()
+    (pool, ) = placement(bases, ("pool", ))
+    assert pool % 8 == PW_BASE % 8 == 0 and (pool + int(POOL_TASKS)) % 8 == 0, pool
+    return (Stage("pw", int(POOL_TASKS), PW_BASE), )
 
 
 @triton.constexpr_function
@@ -122,3 +138,22 @@ def _pool_pass(mb, tiles, p0: tl.constexpr, n: tl.constexpr, task, RANK: tl.cons
     for r in tl.static_range(WORLD):
         # The padding rows past n are masked.
         mb.put_peer_pinned("cg", r, at, word, WL, mask=(row < n) & (p >= 0))
+
+
+@triton.jit
+def warm_stage(task, w, sink, never):
+    """PW task ``task`` (:func:`warm_stages`): read one dword of each of the :data:`PW_LINES` 128-byte lines of pool
+    weight block ``task`` (``w``: BF16 ``[512, 8192]`` in 16-row blocks, 256 KiB a block). ``sink``: an int64
+    buffer the values would go to, ``never``: a runtime false (the masked store keeps the loads; the CTA's next wait,
+    ex1's, drains them)."""
+    wd = w.to(tl.pointer_type(tl.int32), bitcast=True)
+    NW: tl.constexpr = tlx.num_warps()
+    L: tl.constexpr = blocked([4], [64], [NW], [0])
+    BLOCK: tl.constexpr = NW * 64 * 4
+    i = pin(tl.arange(0, BLOCK), L)
+    acc = pin(tl.zeros([BLOCK], tl.int32), L)
+    for k in tl.static_range(0, PW_LINES, BLOCK):
+        line = k + i
+        at = (task * PW_LINES + line).to(tl.int64) * 32
+        acc = pin(acc ^ pin(tl.load(wd + at, mask=line < PW_LINES, other=0), L), L)
+    tl.store(sink + i, acc.to(tl.int64), mask=(i < 16) & never)

@@ -232,7 +232,7 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
     stages = ((Stage("code", CODE_TASKS, 0 if (QN_CODE0 and not own_qkvg) else CODE_BASE), ) + front + attn + moe_route.pre_stages(rows) +
               attn_tail.stages(_bases(rows, nq, "oproj", "tail"), rows) +
               moe_route.stages(_route_bases(rows, nq), rows) +
-              moe_pool.stages(_bases(rows, nq, "pool"), rows) +
+              moe_pool.stages(_bases(rows, nq, "pool"), rows) + moe_pool.warm_stages(_bases(rows, nq, "pool"), rows) +
               (moe_ep.stages(_bases(rows, nq, "slt", "xb", "ug", "dn"), rows) if bf16_experts else
                moe_experts.stages(_bases(rows, nq, *_expert_stages(rows)), rows, _exr_parts(rows, next_qkvg),
                                   bf16_experts)) + mw +
@@ -356,6 +356,11 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
         # [TR1a] out's alpha2 h' words into every rank's ffz now, fire-and-forget (the CTA's next wait is ex1's slot
         # table), not in unpool's boundary put.
         moe_tail.ah_put(mb, task, ah_lo, ah_hi, RANK)
+    if schedule.has_stage(PLAN, "pw"):
+        # PW (past 8 rows): the pool's weight blocks into the MALL / L2 from CTAs idle from here to ex1.
+        task, active = schedule.stage_task(PLAN, "pw")
+        if active:
+            moe_pool.warm_stage(task, w_pool, scratch, layer < 0)
     task, active = schedule.stage_task(PLAN, "router")
     if active:
         moe_route.router_stage(mb, task, router_w, pre_gain, h_in, alpha1, beta1, RANK)

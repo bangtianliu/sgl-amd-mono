@@ -134,11 +134,17 @@ AOG_GATE2_BASE = 160
 MERGE_HALF = 128
 
 
+# QN-A (qnext-gap): AOG on the launches that read or hand on a projection too (qnext). Without it a qnext consumer's
+# full layer runs plain attention on every CTA, CTAs 0 .. 127 behind their 128 KiB gate task: merge ends 3.1 us later
+# than RSW's own-qkvg AOG launch (1x8, m09-09 stamps).
+QN_AOG = os.environ.get("TLX_QN_AOG", "1") == "1"
+
+
 def aog(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: bool, multi_req: bool, kv_page: int = 16) -> int:
     """Splits an attn task (``attention.AOG_SPLITS``) for an AOG launch (a full layer of verify requests of 8 tokens
     computing its own projection, on SGLang's FP8 serving cache: ``kv_page`` 16), else 1. (A BF16 cache's ring
     slots are twice the bytes, past the LDS.)"""
-    if full and chain == 8 and own_qkvg and not next_qkvg and not multi_req and kv_page == 16:
+    if full and chain == 8 and (QN_AOG or (own_qkvg and not next_qkvg)) and not multi_req and kv_page == 16:
         return int(attention.AOG_SPLITS)
     return 1
 
@@ -304,7 +310,7 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
         task, active = schedule.stage_task(PLAN, "attn")
         if active:
             attention.aog_stage(mb, task, seq_len, page_table, table_stride, k_cache, v_cache, k_ring, v_ring, SPLITS,
-                                KV_PAGE)
+                                KV_PAGE, proj=proj_in, OWN=OWN)
     else:
         attn_task, attn_rounds = schedule.stage_rounds(PLAN, "attn")
         for i in range(attn_rounds):

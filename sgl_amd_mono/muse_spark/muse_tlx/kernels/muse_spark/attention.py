@@ -1046,10 +1046,11 @@ def aog_prologue(mb, task, seq_len, table, table_stride, k_cache, v_cache, k_rin
 
 @triton.jit
 def aog_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, k_ring, v_ring, SPLITS: tl.constexpr,
-              KV_PAGE: tl.constexpr = PAGE, NBUF: tl.constexpr = AOG_NBUF):
+              KV_PAGE: tl.constexpr = PAGE, NBUF: tl.constexpr = AOG_NBUF, proj=None, OWN: tl.constexpr = True):
     """AOG task ``task`` of a full layer (aog_prologue issued its first steps): q (and, on the task holding the
-    request's last split, the launch's k and v) from the qkvg partials, then the ``AOG_SPLITS`` splits, each warp
-    group its own, then their words and flags as attn_stage publishes a split's."""
+    request's last split, the launch's k and v) from the qkvg partials (``OWN``), or from the projection the previous
+    launch handed on (``proj``, int32 ``[rows, PROJ_WORDS]``, as attn_stage reads it), then the ``AOG_SPLITS``
+    splits, each warp group its own, then their words and flags as attn_stage publishes a split's."""
     C: tl.constexpr = schedule.chain(mb.plan)
     QM: tl.constexpr = _qm(C)
     NW: tl.constexpr = tlx.num_warps()
@@ -1085,7 +1086,13 @@ def aog_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, k_ring, 
     last = s0 + G == SPLITS
     got_k = tlx.require_layout(tl.zeros([KT, HEAD // 2, 4], tl.int32), k3)
     got_v = got_k
-    if last:
+    if not OWN:
+        # Pinned, as the polled words (uTLX); as attn_stage's reads of the handed-on projection.
+        got_q = tlx.require_layout(tl.load(proj + tlx.require_layout(((base + q_tok) * PROJ_WORDS)[:, :, None] + q_at, q3)), q3)
+        if last:
+            got_k = tlx.require_layout(tl.load(proj + tlx.require_layout(((base + k_tok) * PROJ_WORDS)[:, :, None] + k_at, k3)), k3)
+            got_v = tlx.require_layout(tl.load(proj + tlx.require_layout(((base + k_tok) * PROJ_WORDS)[:, :, None] + v_at, k3)), k3)
+    elif last:
         got_q, got_k, got_v = mb.poll_many(
             ("qkvg", "qkvg", "qkvg"),
             (

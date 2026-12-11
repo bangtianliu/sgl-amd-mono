@@ -1416,7 +1416,9 @@ def ex2_finish(mb, task, loads, expert, union, w2, w2s, stride_we, stride_se, st
         # the extra slots (64 + U mod 8 of them) go to the top lanes, off the low CTAs that hold ex1's lone items
         # (items >= 1024 on CTAs < items - 1024). A permutation of the slots over the lanes; each slot's product is
         # its own, so the values are the same bit for bit.
-        lane2 = LANES - 1 - lane
+        # [E2S72] Reversed only up to 72 distinct experts (one extra slot a lane at most): at 75 (2 extra on three lanes)
+        # the reversal cost +1.6 us on MI350X.
+        lane2 = tl.where(count <= S * LANES + LANES, LANES - 1 - lane, lane)
         if count > lane2 + S * LANES:
             # [WB] Past 64 distinct experts, a lane with second-batch slots: the first batch's last slot also issues
             # the second batch's second slot's weights, so that batch starts with two slots' weights in flight (A 2)

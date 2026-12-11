@@ -851,29 +851,34 @@ def eq2(rows):
     return rows >= int(EQ2_MIN_ROWS)
 
 
+# The EQ2 copy's offsets: a thread's 16 K bytes of one column, lanes 4 K quads then 16 columns, warps along the
+# columns. Both uTLX builds keep it: pr198 keeps a pinned layout, and the served image's uTLX (rocm/sgl-dev 20261204)
+# re-lays out a direct-to-LDS copy's offsets to this order itself (it rejects ``L_DOT_B``'s lanes-columns-first order
+# with the stash layout below as "not coalesced"). ``L_DOT_B`` reads the stash back after a barrier.
+L_EQ2 = tl.constexpr(G(gl.BlockedLayout([16, 1], [4, 16], [1, NW], [0, 1])))
+
+
 @triton.constexpr_function
 def _eq2_layout():
     """The LDS layout of a ``[64, BLOCK_N]`` w13 quarter-tile of the EQ2 stash, dense, in the order the direct-to-LDS
-    copy writes it from ``L_DOT_B`` offsets: a thread's 16 K bytes of a column, then its lanes (16 columns, then 4 K
-    quads), then its warps, so each wave writes one contiguous 1 KB run and each thread reads back exactly the bytes it
-    copied. (uTLX pr198 keeps the pinned ``L_DOT_B`` offsets, unlike W2R's 12-06 uTLX, and rejects W2R's K-quads-first
-    order as uncoalesced.)"""
+    copy writes it from ``L_EQ2`` offsets: a thread's 16 K bytes of a column, then its lanes (4 K quads, then 16
+    columns), then its warps, so each wave writes one contiguous 1 KB run (W2R's uTLX ring layout)."""
     k = [[1, 0], [2, 0], [4, 0], [8, 0]]
-    bases = k + [[0, 1], [0, 2], [0, 4], [0, 8], [16, 0], [32, 0]]
+    bases = k + [[16, 0], [32, 0], [0, 1], [0, 2], [0, 4], [0, 8]]
     return tlx.shared_linear_layout_encoding(bases + [[0, 16], [0, 32], [0, 64]], [], alignment=16)
 
 
 @triton.jit
 def _eq2_issue(ring, w, ws, ea, ja, eb, jb, stride_we, stride_se, stride_slin, stride_snb, kt0, KT: tl.constexpr):
-    """:func:`_load_b2`'s tiles of K steps ``kt0 ..`` straight into ``ring`` (one buffer a K step, one commit group);
-    their scales to registers (returned)."""
-    bk = ar(64, _sl(1, L_DOT_B))[:, None]
-    n = ar(BLOCK_N, _sl(0, L_DOT_B))
+    """:func:`_load_b2`'s tiles of K steps ``kt0 ..`` straight into ``ring`` (one buffer a K step, one commit group;
+    offsets in ``L_EQ2``); their scales to registers (returned, as :func:`_load_b2` loads them)."""
+    bk = ar(64, _sl(1, L_EQ2))[:, None]
+    n = ar(BLOCK_N, _sl(0, L_EQ2))
     hb = n >= ITEM_N
     e = where_in_layout(hb, eb, ea)
-    col = pin(tl.where(hb, jb * ITEM_N + n - ITEM_N, ja * ITEM_N + n), _sl(0, L_DOT_B))[None, :]
-    on = pin(e >= 0, _sl(0, L_DOT_B))[None, :]
-    w_off = pin(tl.maximum(e, 0) * stride_we, _sl(0, L_DOT_B))[None, :]  # int32, as in _w_offset
+    col = pin(tl.where(hb, jb * ITEM_N + n - ITEM_N, ja * ITEM_N + n), _sl(0, L_EQ2))[None, :]
+    on = pin(e >= 0, _sl(0, L_EQ2))[None, :]
+    w_off = pin(tl.maximum(e, 0) * stride_we, _sl(0, L_EQ2))[None, :]  # int32, as in _w_offset
     sn_ = ar(BLOCK_N, _sl(1, L_B_SCALE))
     hs = sn_ >= ITEM_N
     es = where_in_layout(hs, eb, ea)
@@ -884,8 +889,8 @@ def _eq2_issue(ring, w, ws, ea, ja, eb, jb, stride_we, stride_se, stride_slin, s
     scales = ()
     for i in tl.static_range(KT):
         kt = kt0 + i
-        boff = pin(_w_offset(w_off, kt * 64 + bk, col, W13_N).to(tl.int32), L_DOT_B)
-        bmask = pin((bk >= 0) & on, L_DOT_B)
+        boff = pin(_w_offset(w_off, kt * 64 + bk, col, W13_N).to(tl.int32), L_EQ2)
+        bmask = pin((bk >= 0) & on, L_EQ2)
         tlx.buffer_load_to_local(tlx.local_view(ring, i), w, boff, mask=bmask, cache_modifier=".cg")
         soff = pin(_s_offset(s_off, sn, kt * 4 + sk, stride_slin, stride_snb).to(tl.int32), L_B_SCALE)
         smask = pin((sk >= 0) & s_on, L_B_SCALE)
@@ -942,7 +947,7 @@ def ex1_stage(mb, task, a, union, first, w13, w13s, stride_we, stride_se, stride
         ring = first[5]
         sc = first[6]
         # The A operand's poll already drained the copies (its vmcnt(0)); the barrier makes every wave's copied
-        # bytes visible to the others (uTLX: a thread reads back other threads' bytes).
+        # bytes visible to the others (``L_DOT_B`` reads other threads' copies).
         tlx.async_load_wait_group(0)
         barrier()
         if task < items:

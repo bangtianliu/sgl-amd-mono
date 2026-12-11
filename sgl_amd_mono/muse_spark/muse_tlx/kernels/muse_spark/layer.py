@@ -63,9 +63,13 @@ BASES = {
 # (behind a comb task, an unpool poll would also wait for comb's cmb puts). Out's tasks (128 at 8 rows) take CTAs
 # 192 .. 255, then comb's 0 .., never an unpool CTA: there an out task would first wait (vmcnt) for the unpool
 # task's 8 system-scope puts.
+# XQW: up to 8 rows xq's 32 tasks (5..8 rows) take CTAs 192 .. 223, not 240 .. 15. From 240 they wrapped onto CTAs
+# 0 .. 15, which also run the lone ex1 tile, ex2 lanes 0-1 and comb, and whose late ex2 end set comb's rz poll (stamps
+# RSWS 1x8 C38: CTAs 0-15 ex1 / ex2 end +1.1 / +1.0 over 16-63). CTAs 192 .. 223 are ex1-light below 46 distinct
+# experts at 8 rows, and their router task (160 ..) ends before the pool, which xq waits on. qnext launches keep 240.
 CHAINED_BASES = {**BASES, "head": 0, "tail": 64, "router": 160, "pool": 224, "merge": 128, "exr": 0, "comb": 0, "unpool": 64,
-                 "rearm": 128, "out": 192}
-NEXT_BASES = {**CHAINED_BASES, "qnext": 192, "out": 96, "exr": 128}
+                 "rearm": 128, "out": 192, "xq": 192}
+NEXT_BASES = {**CHAINED_BASES, "qnext": 192, "out": 96, "exr": 128, "xq": 240}
 # WIDE: past 8 rows the attention tail takes CTAs 64 .. 191 (8 tasks a row),
 # so the router and topk move to CTAs 192 .., the pool's two row groups to 208 .., xq to 160 .. and comb to 192 ...
 WIDE = {"router": 192, "topk": 192, "pool": 208, "xq": 160, "xb": 160, "comb": 192}

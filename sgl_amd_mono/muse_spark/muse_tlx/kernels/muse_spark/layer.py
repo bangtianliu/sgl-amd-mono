@@ -12,6 +12,8 @@ not enable them yet.
 from __future__ import annotations
 
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -113,6 +115,10 @@ CODE_TASKS = 64
 # The code warm stage runs on CTAs 192 .. 255, which at that time only wait for qkvg's rows (sliding: merge and two
 # attn tasks; full: attn), so it does not delay qkvg and the gate on CTAs 0 .. 63.
 CODE_BASE = 192
+# QN-C (qnext-gap): in a launch that reads a handed-on projection (no qkvg stage) the attention tasks start at entry,
+# and code on CTAs 192 .. would run ahead of the sliding attention tasks on CTAs 192 .. 193. There the code stage runs
+# on CTAs 0 .. 63 (as Gluon's), ahead of their gate task, which merge waits for only after attention.
+QN_CODE0 = os.environ.get("TLX_QN_CODE0", "1") == "1"
 # The full layer's gate runs on CTAs 160 .. 31 (wrapping), off most of the CTAs that run qkvg: an attention task
 # waits for its CTA's earlier qkvg and gate tasks. Not with qnext: without qkvg the attention inputs are ready at
 # once, and every CTA holds an attention task.
@@ -204,7 +210,7 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
         assert m.name == "merge" and m.base == MERGE_HALF, m
         attn = attn[:-1] + (Stage("merge", MERGE_HALF, m.base, reads=m.reads, writes=m.writes),
                             Stage("merge2", MERGE_HALF, m.base, reads=m.reads, writes=m.writes))
-    stages = ((Stage("code", CODE_TASKS, CODE_BASE), ) + front + attn + moe_route.pre_stages(rows) +
+    stages = ((Stage("code", CODE_TASKS, 0 if (QN_CODE0 and not own_qkvg) else CODE_BASE), ) + front + attn + moe_route.pre_stages(rows) +
               attn_tail.stages(_bases(rows, nq, "oproj", "tail"), rows) +
               moe_route.stages(_route_bases(rows, nq), rows) +
               moe_pool.stages(_bases(rows, nq, "pool"), rows) +

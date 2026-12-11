@@ -400,6 +400,7 @@ def _wide_slots(ids, RP: tl.constexpr):
     or -1; a pick owns its expert unless an earlier row picked it; its slot counts the owner picks below it; ``count``
     all owner picks. Returns the same ``(ids, owner, slot, count, table)`` as :func:`_ballot_slots`."""
     NP: tl.constexpr = ids.shape[0]
+    ids = pin(ids, L_LANES)  # as _ballot_slots: owner / slot are in L_LANES, and _slot_expert selects ids by them
     L3: tl.constexpr = _wide_l3(RP)
     SH: tl.constexpr = [NP, RP, 8]
     T2: tl.constexpr = _sl(2, L3)

@@ -83,7 +83,11 @@ def _alloc_uncached(nbytes: int) -> int:
         ),
         "hipExtMallocWithFlags",
     )
-    _check(hip_runtime().hipMemset(ptr, 0, size), "hipMemset")
+    try:
+        _check(hip_runtime().hipMemset(ptr, 0, size), "hipMemset")
+    except RuntimeError:
+        hip_runtime().hipFree(ptr)
+        raise
     return int(ptr.value)
 
 
@@ -125,38 +129,70 @@ class PeerBuffer:
 
     def __init__(self, nbytes: int, group, rank: int, npes: int, device: torch.device):
         self.rank = rank
-        self.local = _alloc_uncached(nbytes)
-        # a view, not an owner of the memory under it
-        self.bytes = torch.as_tensor(_DeviceBytes(self.local, nbytes), device=device)
+        self.local = 0
         self._opened: list[int] = []
-        addresses = [self.local]
-        if npes > 1:
-            handles: list = [None] * npes
-            dist.all_gather_object(handles, (nbytes, _handle(self.local)), group=group)
-            addresses, failure = [], None
-            try:
-                for peer, (size, handle) in enumerate(handles):
-                    if size != nbytes:
-                        raise RuntimeError(
-                            f"rank {peer} offers {size} bytes, this rank {nbytes}: "
-                            "the ranks build their buffers in different orders"
-                        )
-                    if peer == rank:
-                        addresses.append(self.local)
-                    else:
-                        base = _open(handle)
-                        self._opened.append(base)
-                        addresses.append(base)
-            except RuntimeError as err:  # every rank must still reach the agreement
-                failure = err
-            ok = torch.tensor([int(failure is None)], dtype=torch.int32)
-            dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
-            if not ok.item():
-                self.close()
-                raise PeerMemoryError(
-                    f"peer memory handshake failed on {'this' if failure else 'another'} rank"
-                ) from failure
-        self.addresses = torch.tensor(addresses, dtype=torch.int64, device=device)
+        try:
+            self._initialize(nbytes, group, npes, device)
+        except Exception:
+            self.close()
+            raise
+
+    def _initialize(self, nbytes: int, group, npes: int, device: torch.device) -> None:
+        handle, failure = None, None
+        try:
+            self.local = _alloc_uncached(nbytes)
+            # A view, not an owner of the memory under it.
+            self.bytes = torch.as_tensor(
+                _DeviceBytes(self.local, nbytes), device=device
+            )
+            if npes == 1:
+                self.addresses = torch.tensor(
+                    [self.local], dtype=torch.int64, device=device
+                )
+                return
+            handle = _handle(self.local)
+        except Exception as err:
+            if npes == 1:
+                raise
+            failure = err
+
+        # An allocation or handle error must reach the same exchange as valid offers.
+        error = None if failure is None else f"{type(failure).__name__}: {failure}"
+        offers: list = [None] * npes
+        dist.all_gather_object(offers, (nbytes, handle, error), group=group)
+        bad = [
+            f"rank {peer}: {error}"
+            for peer, (_, _, error) in enumerate(offers)
+            if error
+        ]
+        if bad:
+            raise PeerMemoryError(
+                "peer memory preparation failed on " + "; ".join(bad)
+            ) from failure
+
+        addresses, failure = [], None
+        try:
+            for peer, (size, handle, _) in enumerate(offers):
+                if size != nbytes:
+                    raise RuntimeError(
+                        f"rank {peer} offers {size} bytes, this rank {nbytes}: "
+                        "the ranks build their buffers in different orders"
+                    )
+                if peer == self.rank:
+                    addresses.append(self.local)
+                else:
+                    base = _open(handle)
+                    self._opened.append(base)
+                    addresses.append(base)
+            self.addresses = torch.tensor(addresses, dtype=torch.int64, device=device)
+        except Exception as err:  # Every rank must still reach the agreement.
+            failure = err
+        ok = torch.tensor([int(failure is None)], dtype=torch.int32)
+        dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
+        if not ok.item():
+            raise PeerMemoryError(
+                f"peer memory handshake failed on {'this' if failure else 'another'} rank"
+            ) from failure
 
     def close(self) -> None:
         """Drop the buffer, keeping its memory and peer mappings in ``_RETIRED``

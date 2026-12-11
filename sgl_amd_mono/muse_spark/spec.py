@@ -647,15 +647,21 @@ class _Built:
         from sglang.srt.model_executor.forward_context import get_attn_backend
         from sglang.srt.runtime_context import get_parallel
 
-        backend = get_attn_backend()
-        pool = backend.token_to_kv_pool
-        reasons = self.runner.cache_reasons(backend, pool)
         group = get_parallel().tp_group
+        failure = None
+        try:
+            backend = get_attn_backend()
+            pool = backend.token_to_kv_pool
+            reasons = self.runner.cache_reasons(backend, pool)
+        except Exception as err:
+            # A local cache lookup failure must still reach the admission collective.
+            failure = err
+            reasons = [f"cache validation failed: {type(err).__name__}: {err}"]
         every = [None] * group.world_size
         dist.all_gather_object(every, reasons, group=group.cpu_group)
         bad = [f"rank {k}: {why}" for k, rs in enumerate(every) for why in rs]
         if bad:
-            raise ValueError("Muse Spark monokernels: " + "; ".join(bad))
+            raise ValueError("Muse Spark monokernels: " + "; ".join(bad)) from failure
         self.runner.bind(backend, pool)
         # (gfx1250: no table copy; the input embedding keeps SGLang's all-reduce there)
         if not GFX1250:

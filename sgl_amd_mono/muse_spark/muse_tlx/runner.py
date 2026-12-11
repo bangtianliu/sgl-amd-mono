@@ -172,6 +172,9 @@ BF16_MONO = os.environ.get("SGLANG_AMD_MONO_MUSE_BF16_MONO", "1") == "1"
 QNEXT = os.environ.get("SGLANG_AMD_MONO_MUSE_TLX_QNEXT", "0") == "1"
 # qnext on one-token decode launches too (chain 1, past one row); off: verify launches only (the measured win)
 QNEXT_DECODE = os.environ.get("SGLANG_AMD_MONO_MUSE_TLX_QNEXT_DECODE", "0") == "1"
+# qnext on verify launches of one request (rows <= 8: measured +0.43 us/layer at 1x8, vs -1.89 at 2x8); off: past 8
+# rows only
+QNEXT_SMALL = os.environ.get("SGLANG_AMD_MONO_MUSE_TLX_QNEXT_SMALL", "0") == "1"
 # int32 words of one row's hand-off: FP32 partial sums of two K halves of q | k | v's 1280 rows (qkvg.PROJ_WORDS)
 PROJ_WORDS = 2560
 
@@ -355,7 +358,7 @@ def projection(i: int, rows: int, kernel_layers, bf16_layers, qnext: bool, chain
     """``(own, next)`` of layer ``i``'s launch on ``rows`` rows: whether it projects its own q | k | v (else it reads
     the one the previous launch handed on), and whether it ends with the next layer's (qnext). Past one row only,
     between two MXFP4 kernel layers."""
-    if not qnext or rows == 1 or (chain == 1 and not QNEXT_DECODE):
+    if not qnext or rows == 1 or (chain == 1 and not QNEXT_DECODE) or (chain > 1 and rows <= 8 and not QNEXT_SMALL):
         return True, False
     mx = lambda j: j in kernel_layers and j not in bf16_layers  # noqa: E731
     return not (mx(i - 1) and mx(i)), mx(i) and mx(i + 1)

@@ -170,6 +170,8 @@ BF16_MONO = os.environ.get("SGLANG_AMD_MONO_MUSE_BF16_MONO", "1") == "1"
 # [QN-TS probe, local] the runner's ``qnext`` (``projection``): past one row, a launch whose next layer is an MXFP4
 # kernel layer hands that layer's q | k | v on (the kernel's qnext stage); off by default (the served path)
 QNEXT = os.environ.get("SGLANG_AMD_MONO_MUSE_TLX_QNEXT", "0") == "1"
+# qnext on one-token decode launches too (chain 1, past one row); off: verify launches only (the measured win)
+QNEXT_DECODE = os.environ.get("SGLANG_AMD_MONO_MUSE_TLX_QNEXT_DECODE", "0") == "1"
 # int32 words of one row's hand-off: FP32 partial sums of two K halves of q | k | v's 1280 rows (qkvg.PROJ_WORDS)
 PROJ_WORDS = 2560
 
@@ -349,11 +351,11 @@ def whole_rows(i: int, kernel_layers, checked: bool) -> bool:
     return i + 1 not in kernel_layers or checked
 
 
-def projection(i: int, rows: int, kernel_layers, bf16_layers, qnext: bool) -> tuple[bool, bool]:
+def projection(i: int, rows: int, kernel_layers, bf16_layers, qnext: bool, chain: int = 8) -> tuple[bool, bool]:
     """``(own, next)`` of layer ``i``'s launch on ``rows`` rows: whether it projects its own q | k | v (else it reads
     the one the previous launch handed on), and whether it ends with the next layer's (qnext). Past one row only,
     between two MXFP4 kernel layers."""
-    if not qnext or rows == 1:
+    if not qnext or rows == 1 or (chain == 1 and not QNEXT_DECODE):
         return True, False
     mx = lambda j: j in kernel_layers and j not in bf16_layers  # noqa: E731
     return not (mx(i - 1) and mx(i)), mx(i) and mx(i + 1)
@@ -672,12 +674,12 @@ class MuseTlxRunner:
         full = key[0]
         js = [j for j in sorted(self.kernel_layers) if self.layers[j].full == full]
         if len(key) == 7:  # (..., own, nxt): the layers of that qnext role
-            js = [j for j in js if self._plan_of(j, key[1]) == tuple(key[5:])]
+            js = [j for j in js if self._plan_of(j, key[1], key[2]) == tuple(key[5:])]
         return js
 
-    def _plan_of(self, i: int, rows: int) -> tuple[bool, bool]:
-        """Layer ``i``'s launch on ``rows`` rows: ``(own, nxt)`` (``projection``)."""
-        return projection(i, rows, self.kernel_layers, self.bf16_layers, self.qnext)
+    def _plan_of(self, i: int, rows: int, chain: int) -> tuple[bool, bool]:
+        """Layer ``i``'s launch on ``rows`` rows of requests of ``chain``: ``(own, nxt)`` (``projection``)."""
+        return projection(i, rows, self.kernel_layers, self.bf16_layers, self.qnext, chain)
 
     def _compile(self, key: tuple, i: int | None = None, bound: bool = False) -> None:
         """Compile one launch variant ``(full, rows, chain, whole, tap)`` for this process
@@ -749,7 +751,7 @@ class MuseTlxRunner:
         self, i: int, *, rows: int, chain: int, whole: bool, tap=None, tap_slot=None, **operands
     ) -> None:
         """Layer ``i``'s persistent launch on the current stream (graph capturable)."""
-        own, nq = self._plan_of(i, rows)
+        own, nq = self._plan_of(i, rows, chain)
         if not own and self._proj_for != i:
             raise RuntimeError(f"Muse Spark TLX launch: layer {i} reads a projection handed to layer {self._proj_for}")  # fmt: skip
         self._proj_for = i + 1 if nq else None
@@ -794,10 +796,12 @@ class MuseTlxRunner:
         out = set()
         for i in sorted(self.kernel_layers):
             full = self._is_full(i)
-            out.add((full, rows, q_len, True, False))
+            pn = self._plan_of(i, rows, q_len)
+            role = () if pn == (True, False) else pn  # qnext roles key (..., own, nxt): served precompiles them too
+            out.add((full, rows, q_len, True, False) + role)
             if i + 1 in self.kernel_layers and not CHECK:
-                out.add((full, rows, q_len, False, False))
-                out.add((full, rows, q_len, False, True))
+                out.add((full, rows, q_len, False, False) + role)
+                out.add((full, rows, q_len, False, True) + role)
         return out
 
     def precompile(self, rows: int, q_len: int = 1) -> None:

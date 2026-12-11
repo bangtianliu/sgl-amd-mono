@@ -701,7 +701,9 @@ def main():
         place(case, 1000 + c + 101 * args.seed, dev)
         fill(model, case, 2000 + c + 101 * args.seed)
         for i in (SLIDING, FULL):
-            kept[(case.name, i)] = cell(runner, model, cpu, case, i, 3000 + 10 * c + i + 101 * args.seed, fails, alone=True)  # fmt: skip
+            # alone checks after both layers: a launch that hands the next layer its projection (qnext) is followed by
+            # that layer's launch, as served; a request alone (8 rows: no qnext) between them would break the hand-off
+            kept[(case.name, i)] = cell(runner, model, cpu, case, i, 3000 + 10 * c + i + 101 * args.seed, fails, alone=False)  # fmt: skip
             if args.tap:
                 got, (h, a) = kept[(case.name, i)]
                 kind = "full" if model.weights[i].full else "sliding"
@@ -709,6 +711,10 @@ def main():
             if args.time:
                 got, (h, a) = kept[(case.name, i)]
                 time_cell(runner, model, cpu, case, i, h, a, got, args.time, args.cold)
+        if case.requests > 1 and not args.no_ref:
+            for i in (SLIDING, FULL):
+                got, (h, a) = kept[(case.name, i)]
+                multi(runner, model, cpu, case, i, h, a, got, fails, f"{case.name} {'full' if model.weights[i].full else 'sliding'}")  # fmt: skip
     if jit is not None and jit_entries(runner) != jit:
         fails.append(f"{jit_entries(runner) - jit} compiles after the bind: a served launch's key the build did not compile")  # fmt: skip
     if args.bf16_rows and not args.no_ref:

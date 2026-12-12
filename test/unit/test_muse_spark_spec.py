@@ -73,6 +73,50 @@ def _config_reasons(cfg=CFG, hf_config=OMNI):
         return muse._config_disable_reasons(cfg, hf_config)
 
 
+@pytest.mark.parametrize("rank", [0, 1])
+def test_all_ranks_stop_before_the_embedding_gather_if_one_cannot_allocate(
+    monkeypatch, rank
+):
+    module = SimpleNamespace(
+        weight=torch.zeros(2, 4),
+        num_embeddings=4,
+        org_vocab_size=4,
+        shard_indices=SimpleNamespace(
+            org_vocab_start_index=rank * 2, org_vocab_end_index=(rank + 1) * 2
+        ),
+    )
+    model = SimpleNamespace(get_input_embeddings=lambda: module)
+    group = SimpleNamespace(world_size=2, cpu_group=object(), device_group=object())
+    error = "OutOfMemoryError: cannot reserve full embedding"
+    reports = iter(
+        [[None, None], [("sharded", (0, 2)), ("sharded", (2, 4))], [None, error]]
+    )
+
+    def gather(every, local, *, group):
+        report = next(reports)
+        assert local == report[rank]
+        every[:] = report
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    device_gather = mock.Mock()
+    monkeypatch.setattr(torch.distributed, "all_gather", device_gather)
+    if rank == 1:
+        monkeypatch.setattr(
+            torch,
+            "empty",
+            mock.Mock(
+                side_effect=torch.OutOfMemoryError("cannot reserve full embedding")
+            ),
+        )
+
+    with pytest.raises(
+        RuntimeError, match=f"embedding allocation failed on rank 1: {error}"
+    ):
+        muse._replicate_embedding(model, group)
+    device_gather.assert_not_called()
+    assert not hasattr(module, "replicated_weight")
+
+
 def test_the_plugin_registers_the_architecture():
     # what SGLang's load_plugins() runs, from the sglang.srt.plugins entry point
     sgl_amd_mono.register_specs()

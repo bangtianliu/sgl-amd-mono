@@ -383,15 +383,78 @@ def test_the_fault_armed_rank_skips_exactly_its_launch_after_after_launches(
     assert called == [n for n in range(6) if n not in skipped]
 
 
-def test_the_build_compiles_both_kinds_whole_and_owned_for_each_width():
+@pytest.mark.parametrize("check", [False, True])
+def test_the_build_compiles_both_kinds_whole_and_owned_for_each_width(
+    monkeypatch, check
+):
     r, _, _ = _kernel_runner(layers=6)
+    monkeypatch.setattr(R, "CHECK", check)
     # decode: 1 to 16 one-token requests (chain 1); DFlash2 verify: one request of 8 rows
     for rows in (1, 2, 4, 8, 16):
         assert r.variants(rows, 1) == {(f, rows, 1, w) for f in (False, True) for w in (False, True)}  # fmt: skip
     assert r.variants(8, 8) == {(f, 8, 8, w) for f in (False, True) for w in (False, True)}  # fmt: skip
     assert r.variants(32, 1) == set() and r.variants(1, 8) == set() and r.variants(16, 8) == set()  # fmt: skip
-    with mock.patch.object(R, "CHECK", True):
-        assert r.variants(1, 1) == {(False, 1, 1, True), (True, 1, 1, True)}
+
+
+def test_check_mode_graph_capture_only_launches_precompiled_variants(monkeypatch):
+    r, modules, batch = _kernel_runner(layers=6, rows=1)
+    monkeypatch.setattr(R, "CHECK", True)
+    monkeypatch.setattr(r, "_compile", mock.Mock())
+    r.precompile(1)
+
+    launched = set()
+
+    def launch(i, *, rows, chain, whole, **operands):
+        key = (r._is_full(i), rows, chain, whole)
+        assert key in r._compiled
+        launched.add(key)
+
+    monkeypatch.setattr(R, "capturing", lambda: True)
+    monkeypatch.setattr(r, "_launch_layer", launch)
+    stream = torch.zeros(1, R.HIDDEN)
+    attn = torch.zeros(1, R.HIDDEN, dtype=torch.bfloat16)
+    for i in range(len(modules)):
+        stream, attn = r.launch(
+            i=i, rows=1, q_len=1, positions=None, forward_batch=batch,
+            stream=stream, attn_input=attn, pre_norm_dtype=None,
+        )  # fmt: skip
+    r.end_step()
+    assert (True, 1, 1, False) in launched
+
+
+def test_retry_after_a_partial_step_rebuilds_metadata_and_advances_tag(monkeypatch):
+    r, _, batch = _kernel_runner(rows=1)
+    calls = []
+    fake_kernel = _fake_kernel(calls)
+
+    def kernel(i, **kwargs):
+        if i == 2:
+            raise ValueError("layer failed")
+        fake_kernel(i, **kwargs)
+
+    monkeypatch.setattr(r, "_launch_layer", kernel)
+
+    def launch(i, stream, attn):
+        return r.launch(
+            i=i, rows=1, q_len=1, positions=None, forward_batch=batch,
+            stream=stream, attn_input=attn, pre_norm_dtype=None,
+        )  # fmt: skip
+
+    stream = torch.zeros(1, R.HIDDEN)
+    attn = torch.zeros(1, R.HIDDEN, dtype=torch.bfloat16)
+    first = launch(0, stream, attn)
+    first = launch(1, *first)
+    with pytest.raises(ValueError, match="layer failed"):
+        launch(2, *first)
+    assert r._owned is not None and int(r.step) == 0
+
+    batch.seq_lens = torch.tensor([80])
+    batch.out_cache_loc = torch.tensor([22])
+    retry = launch(0, stream, attn)
+    assert r._owned is None and int(r.step) == 1
+    launch(1, *retry)
+    assert [c["seq_len"].tolist() for c in calls] == [[40], [80]]
+    assert [c["slot"].tolist() for c in calls] == [[10], [22]]
 
 
 def test_a_compile_uses_the_served_strides():

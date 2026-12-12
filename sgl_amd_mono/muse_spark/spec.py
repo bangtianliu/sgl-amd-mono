@@ -52,6 +52,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 from sgl_amd_mono.common.arch import GFX1250
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.muse_spark import DRAFT_TOKENS, HF_CONFIG, TP
+from sgl_amd_mono.muse_spark.setup import setup_phase
 
 if GFX1250:
     # The server's expert-item form (``gfx1250.stages.ffn.K3_WAVE``): a wave streams a whole item through its own
@@ -317,39 +318,46 @@ def _embed_norm(input_embeds: torch.Tensor, norm, residual_dtype):
     return stream, attn_input
 
 
-def _replicate_embedding(module, group) -> None:
+def _replicate_embedding(model, group) -> None:
     """The vocab-parallel input embedding's whole table on every rank, as the inner
     embedding's ``replicated_weight`` (``embed`` then looks rows up without the
     all-reduce). Built at bind, after SGLang sized the KV cache (~3.3 GB a rank)."""
     import torch.distributed as dist
 
-    inner = getattr(module, "_embedding", module)
-    shard = getattr(inner, "shard_indices", None)
-    if (
-        shard is None
-        or getattr(inner, "replicated_weight", None) is not None
-        or group.world_size == 1
-    ):
+    if group.world_size == 1:
         return
-    if (
-        inner.num_embeddings != inner.org_vocab_size
-    ):  # added vocabulary: keep the module's lookup
+    with setup_phase(group.cpu_group, group.world_size, "embedding preparation"):
+        module = model.get_input_embeddings()
+        inner = getattr(module, "_embedding", module)
+        shard = getattr(inner, "shard_indices", None)
+        span = None
+        if getattr(inner, "replicated_weight", None) is not None:
+            mode = "replicated"
+        elif shard is None or inner.num_embeddings != inner.org_vocab_size:
+            mode = "stock"
+        else:
+            mode = "sharded"
+            span = (shard.org_vocab_start_index, shard.org_vocab_end_index)
+    offers = [None] * group.world_size
+    dist.all_gather_object(offers, (mode, span), group=group.cpu_group)
+    if any(peer_mode != mode for peer_mode, _ in offers):
+        raise RuntimeError(
+            "Muse Spark monokernels: ranks disagree on embedding replication"
+        )
+    if mode != "sharded":
         return
-    spans = [None] * group.world_size
-    dist.all_gather_object(
-        spans,
-        (shard.org_vocab_start_index, shard.org_vocab_end_index),
-        group=group.cpu_group,
-    )
-    local = inner.weight.data
-    parts = [torch.empty_like(local) for _ in range(group.world_size)]
-    dist.all_gather(parts, local.contiguous(), group=group.device_group)
-    full = torch.empty(
-        (inner.org_vocab_size, local.shape[1]), dtype=local.dtype, device=local.device
-    )
-    for (start, end), part in zip(spans, parts):
-        full[start:end] = part[: end - start]
-    del parts
+    with setup_phase(group.cpu_group, group.world_size, "embedding allocation"):
+        local = inner.weight.data.contiguous()
+        parts = [torch.empty_like(local) for _ in range(group.world_size)]
+        full = torch.empty(
+            (inner.org_vocab_size, local.shape[1]),
+            dtype=local.dtype,
+            device=local.device,
+        )
+    dist.all_gather(parts, local, group=group.device_group)
+    with setup_phase(group.cpu_group, group.world_size, "embedding assembly"):
+        for (_, (start, end)), part in zip(offers, parts):
+            full[start:end] = part[: end - start]
     inner.replicated_weight = full
 
 
@@ -373,6 +381,7 @@ class _Built:
         self.lm, self.model, self.runner = lm, lm.model.language_model, runner
         self.original = original  # the model class's own forward, for media batches
         self.check = os.environ.get("SGLANG_AMD_MONO_CHECK", "0") == "1"
+        self._bound = False
 
     def forward(
         self,
@@ -405,8 +414,9 @@ class _Built:
         """``MuseSpark1xModel.forward`` on a decode-phase step (no sequence
         parallelism): every layer one launch, the DFlash aux after the listed ones."""
         m, r = self.model, self.runner
-        if r.backend is None:
+        if not self._bound:
             self._bind()
+            self._bound = True
         rows, q_len = plan.key.rows, plan.key.tokens_per_request
         stream, attn_input = _embed_norm(
             input_embeds, m.layers[0].self_attn.pre_attn_norm, m.residual_dtype
@@ -665,7 +675,7 @@ class _Built:
         self.runner.bind(backend, pool)
         # (gfx1250: no table copy; the input embedding keeps SGLang's all-reduce there)
         if not GFX1250:
-            _replicate_embedding(self.lm.get_input_embeddings(), group)
+            _replicate_embedding(self.lm, group)
 
 
 def _log_check(lid: int, live: torch.Tensor, got, ref) -> None:

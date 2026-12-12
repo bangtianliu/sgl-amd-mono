@@ -74,7 +74,7 @@ import os
 import torch
 
 from sgl_amd_mono.muse_spark.muse_tlx import DEFAULT_RETRIES
-from sgl_amd_mono.muse_spark.muse_tlx.setup import setup_phase
+from sgl_amd_mono.muse_spark.setup import setup_phase
 
 logger = logging.getLogger(__name__)
 
@@ -624,7 +624,8 @@ class MuseTlxRunner:
         """The launch variants a step of ``rows`` rows can run, ``(full, rows, chain
         (q_len), whole rows out)``: whole rows before SGLang's layer 61, a DFlash2
         tap (the taps are set after the build, so every kind compiles both) or in check
-        mode."""
+        mode. Graph capture suppresses the checks, so it can use the owned-column
+        variant even when check mode is enabled."""
         if not (
             self.use_kernels
             and rows <= CHAIN_ROWS
@@ -636,7 +637,7 @@ class MuseTlxRunner:
         for i in sorted(self.kernel_layers):
             full = self._is_full(i)
             out.add((full, rows, q_len, True))
-            if i + 1 in self.kernel_layers and not CHECK:
+            if i + 1 in self.kernel_layers:
                 out.add((full, rows, q_len, False))
         return out
 
@@ -792,6 +793,10 @@ class MuseTlxRunner:
         """Layer ``i`` on ``rows`` rows (``q_len`` a request): (stream, next layer's
         attention input). With ``aux`` and ``aux_slot >= 0``, the layer's residual out
         (bf16) goes to ``aux[:, slot * HIDDEN : (slot + 1) * HIDDEN]``."""
+        if i == 0 and self._ops is not None:
+            # A prior step stopped before end_step. Retire its metadata and its
+            # mailbox tag before any layer in this attempt uses them.
+            self._advance_step()
         if not (self.use_kernels and i in self.kernel_layers and rows % q_len == 0):
             # (a kernel layer's successor: the launch wrote whole rows, ``_owned`` is None)
             assert self._owned is None, f"layer {i}: residual columns still owned"
@@ -838,12 +843,15 @@ class MuseTlxRunner:
         self._owned = None if whole else h_out
         return stream, a_out
 
+    def _advance_step(self) -> None:
+        self._owned = None
+        self._ops = None
+        self.step.add_(1)
+
     def end_step(self) -> None:
         """The next step's tag, enqueued after this step's last launch; on an eager step,
         the no-compile watch (``jit_entries``)."""
-        self.step.add_(1)
-        self._owned = None
-        self._ops = None
+        self._advance_step()
         if self._jit_entries is not None and not capturing():
             n = self.jit_entries()
             if n != self._jit_entries:

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Rank agreement between local TLX setup work and the next collective."""
+"""Rank agreement between local Muse Spark setup work and the next collective."""
 
 from contextlib import contextmanager
 
@@ -25,5 +25,5 @@ def setup_phase(cpu_group, world_size: int, phase: str):
     failed = [f"rank {rank}: {reason}" for rank, reason in enumerate(status) if reason]
     if failed:
         raise RuntimeError(
-            f"Muse Spark TLX {phase} failed on " + "; ".join(failed)
+            f"Muse Spark monokernels {phase} failed on " + "; ".join(failed)
         ) from error

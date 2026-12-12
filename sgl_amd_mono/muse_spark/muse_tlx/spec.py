@@ -47,7 +47,7 @@ from sgl_amd_mono.muse_spark.muse_tlx.runner import (
     MuseTlxRunner,
     kv_format,
 )
-from sgl_amd_mono.muse_spark.muse_tlx.setup import setup_phase
+from sgl_amd_mono.muse_spark.setup import setup_phase
 from sgl_amd_mono.muse_spark.spec import (
     NUMERICS,
     _Built,

@@ -48,7 +48,7 @@ from __future__ import annotations
 
 import torch
 
-from sgl_amd_mono.muse_spark.muse_tlx.setup import setup_phase
+from sgl_amd_mono.muse_spark.setup import setup_phase
 
 EXPERTS = 256
 INTER = 4096  # an expert's intermediate width

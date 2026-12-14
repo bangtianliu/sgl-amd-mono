@@ -28,7 +28,8 @@ The TLX spec refuses speculative decoding and requires a Triton build with TLX.
 
 | file | contents |
 | --- | --- |
-| `spec.py` | the `MonoSpec`, its refusal reasons and the forward (the FlyDSL spec's `_Built` over this runner) |
+| `spec.py` | the `MonoSpec`, its refusal reasons and the forward (a copy of the FlyDSL spec's, over this runner) |
+| `setup.py` | rank agreement on local setup work before the next collective |
 | `runner.py` | buffers, peer mailboxes, the expert-slice build, compiles and launches of one rank |
 | `pack.py` | the dense weights packed for the launch |
 | `experts.py` | each rank's TP8 slices of every expert, in the kernels' MXFP4 layout |

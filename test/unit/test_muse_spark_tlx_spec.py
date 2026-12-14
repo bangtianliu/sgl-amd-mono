@@ -28,7 +28,7 @@ MUSE = ["MuseSparkForConditionalGeneration"]
 
 
 def test_only_the_stock_end_layers_can_have_native_bf16_experts(monkeypatch):
-    monkeypatch.setattr(tlx, "_flydsl_model_disable_reasons", lambda *args: [])
+    monkeypatch.setattr(tlx, "_model_mismatch_reasons", lambda model: [])
     bf16 = type("MuseSpark1xNativeExperts", (), {})
     mxfp4 = type("MuseSpark1xMxfp4Experts", (), {})
     layers = [
@@ -276,14 +276,22 @@ def test_steps_outside_plain_decode_use_the_models_forward(
 
 @pytest.mark.parametrize("batch_size", tlx.WIDTHS)
 def test_plain_decode_widths_use_the_tlx_runner(monkeypatch, batch_size):
-    parent_forward = mock.Mock(return_value="monokernel")
-    monkeypatch.setattr(flydsl._Built, "forward", parent_forward)
+    backbone = mock.Mock(return_value="hidden")
+    monkeypatch.setattr(tlx._TlxBuilt, "_backbone", backbone)
+    monkeypatch.setattr(tlx, "_embed", lambda module, ids: ("embeds", module, ids))
     original = mock.Mock()
-    lm = SimpleNamespace(model=SimpleNamespace(language_model=None))
+    logits = mock.Mock(return_value="logits")
+    lm = SimpleNamespace(
+        model=SimpleNamespace(language_model=None),
+        get_input_embeddings=lambda: "table",
+        logits_processor=logits,
+        lm_head="head",
+    )
     built = tlx._TlxBuilt(lm, runner=None, original=original)
     plan = Plan(
         key=ShapeKey(forward_mode="decode", batch_size=batch_size, tokens_per_request=1)
     )
-    assert built.forward(plan, "ids", "pos", "batch") == "monokernel"
-    parent_forward.assert_called_once_with(plan, "ids", "pos", "batch", None)
+    assert built.forward(plan, "ids", "pos", "batch") == "logits"
+    backbone.assert_called_once_with(plan, "pos", "batch", ("embeds", "table", "ids"))
+    logits.assert_called_once_with("ids", "hidden", "head", "batch", None)
     original.assert_not_called()

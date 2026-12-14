@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Rank agreement between local Muse Spark setup work and the next collective."""
+"""Rank agreement between local TLX setup work and the next collective."""
 
 from contextlib import contextmanager
 

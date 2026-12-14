@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """One rank's Muse Spark launches on gfx950, TLX kernels (``--enable-amd-monokernel tlx``).
 
-The runner the FlyDSL spec's forward drives (``spec._Built``): ``launch`` takes a decoder
+The runner the spec's forward drives (``spec._TlxBuilt``): ``launch`` takes a decoder
 layer's ``(stream, attn_input)``, the fp32 residual rows and the layer's bf16 attention
 input, and hands on the next pair. Layers 1-60 run one persistent launch each of the
 TLX layer kernel (``kernels/``, vendored): q | k | v | gate, the KV write and the
@@ -74,7 +74,7 @@ import os
 import torch
 
 from sgl_amd_mono.muse_spark.muse_tlx import DEFAULT_RETRIES
-from sgl_amd_mono.muse_spark.setup import setup_phase
+from sgl_amd_mono.muse_spark.muse_tlx.setup import setup_phase
 
 logger = logging.getLogger(__name__)
 
@@ -328,12 +328,6 @@ class MuseTlxRunner:
         self._jit_entries = None  # the kernel's compiled binaries after the bind
         with setup_phase(self.cpu_group, self.npes, "buffer preparation"):
             self.step = torch.zeros(1, dtype=torch.int32, device=self.device)
-            # check mode's attention isolation reads q / o (``spec._Built._attn_check``,
-            # a no-op for TLX: the launch keeps them in its mailboxes)
-            self.q = torch.zeros(
-                MAX_ROWS, Q_K, dtype=torch.bfloat16, device=self.device
-            )
-            self.o = torch.zeros_like(self.q)
             if self.use_kernels:
                 if self.kv is None:
                     raise ValueError("Muse Spark TLX monokernels: the build passes the KV format")  # fmt: skip

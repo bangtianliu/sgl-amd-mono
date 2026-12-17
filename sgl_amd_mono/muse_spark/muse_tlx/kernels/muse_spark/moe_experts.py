@@ -712,6 +712,51 @@ def ex2_first_expert(mb, task2):
     return tl.max(firsts, axis=0)
 
 
+# [SLR] Slot-to-lane by readiness, 3 .. 8 rows (ex1 by items, not split K) at SLR_MIN .. SLR_MAX distinct experts.
+# There CTA t's ex1 runs items t, t + 256 as a pair and item t + 512 alone ([LT] lone tile), on CTAs 0 .. 16 U - 513:
+# the lone items are slots 32 .. U - 1, slot s on lane (s - 32) // 2's CTAs, and they end ~5.5 us after the pairs.
+# By default lane l gathers slots l, l + 8, ..: lanes 0 .. U - 33 each hold a lone slot, so their one gather waits for
+# the lone tiles, and the lone CTAs then run a full lane of slots after their lone tile (U = 38: g0-g2 end ~4.6 us past
+# the balanced end). SLR gives each lone lane (a = ceil((U - 32) / 2) of them) its own two lone slots, and slots
+# 0 .. 31 round-robin over the other b = 8 - a lanes, up to 8 a lane (S); the rest (b < 4) round-robin over the lone
+# lanes after their lone slots. A permutation of the slots over the lanes: each slot's products are its own and comb
+# sums by pick, so the values are the same bit for bit.
+SLR_MIN = tl.constexpr(33)
+SLR_MAX = tl.constexpr(44)  # past 44 the lone lanes keep as many slots as before: no gain
+
+
+@triton.constexpr_function
+def slr(rows):
+    """[SLR] Whether ex2's lanes take their slots by readiness at ``rows`` rows."""
+    return int(KSPLIT_ROWS) < int(rows) <= int(LT_ROWS)
+
+
+@triton.jit
+def _lane_slot(lane, k, count):
+    """[SLR] Slot of lane ``lane``'s ``k``-th position (scalar or tensor ``k``), -1 where it has none."""
+    on = (count >= SLR_MIN) & (count <= SLR_MAX)
+    a = (count - 31) // 2
+    b = LANES - a
+    s_lone = 32 + 2 * lane + k
+    s_over = 8 * b + (k - 2) * a + lane
+    v_lone = tl.where(k < 2, s_lone < count, s_over < 32)
+    s_lo = tl.where(k < 2, s_lone, s_over)
+    s_rest = (lane - a) + k * b
+    v_rest = s_rest < tl.minimum(32, 8 * b)
+    s_slr = tl.where(lane < a, s_lo, s_rest)
+    v_slr = tl.where(lane < a, v_lone, v_rest)
+    s_id = lane + k * LANES
+    s = tl.where(on, s_slr, s_id)
+    v = tl.where(on, v_slr, s_id < count)
+    return tl.where(v, s, -1)
+
+
+@triton.jit
+def ex2_first_slr(union, task2):
+    """[SLR] The first expert of the task's ex2 lane (its position 0), from the union."""
+    return _slot_expert(union, _lane_slot(task2 // (NB2 // EX2_BLOCKS), 0, union[3]))
+
+
 @triton.jit
 def ex1_xq(mb):
     """The A operand of every ex1 task: the launch's MXFP4 rows over the whole K (the four xq quarters, after their
@@ -861,7 +906,7 @@ def eq2(rows):
 
 
 # The EQ2 copy's offsets: a thread's 16 K bytes of one column, lanes 4 K quads then 16 columns, warps along the
-# columns. Both uTLX builds keep it: pr198 keeps a pinned layout, and the served image's uTLX (rocm/sgl-dev 20261204)
+# columns. Both uTLX builds keep it: #198 keeps a pinned layout, and the served image's uTLX (rocm/sgl-dev 20261204)
 # re-lays out a direct-to-LDS copy's offsets to this order itself (it rejects ``L_DOT_B``'s lanes-columns-first order
 # with the stash layout below as "not coalesced"). ``L_DOT_B`` reads the stash back after a barrier.
 L_EQ2 = tl.constexpr(G(gl.BlockedLayout([16, 1], [4, 16], [1, NW], [0, 1])))
@@ -1049,7 +1094,7 @@ def ex1_stage(mb, task, a, union, first, w13, w13s, stride_we, stride_se, stride
             q2 = _mma_quarter(p_smem, s_smem, t2, 2)
             _ex1_epilogue(mb, union, (q0, q1, q2, q3), ea, ja, eb, jb)
     else:
-        # Past LT_ROWS rows (C64 lost +0.8 with LT): the plain loop, with EQ2's stashed first tile.
+        # Past LT_ROWS rows (LT cost +0.8 at U = 64): the plain loop, with EQ2's stashed first tile.
         g0 = task
         if STASH:
             ring = first[5]
@@ -1264,7 +1309,8 @@ def ex2_issue(mb, task, active, expert, w2, w2s, stride_we, stride_se, stride_sl
 
 
 @triton.jit
-def _ex2_gather_lane(mb, union, lane, S: tl.constexpr, KEEP_PICKS: tl.constexpr, K0: tl.constexpr = 0):
+def _ex2_gather_lane(mb, union, lane, S: tl.constexpr, KEEP_PICKS: tl.constexpr, K0: tl.constexpr = 0,
+                     SLR: tl.constexpr = False):
     """The A operand of the lane's ``S`` slots: their ``h1`` rows polled and stored to LDS, ``M_DUP`` MFMA rows a
     slot. With ``KEEP_PICKS`` (past one row) it also returns the slots' row picks in LDS, ``int32 [S, 16]``: row ``k``
     slot ``lane + 8 (K0 + k)``, column ``r`` row ``r``'s pick of its expert or -1. ``K0``: the first slot is the
@@ -1279,8 +1325,13 @@ def _ex2_gather_lane(mb, union, lane, S: tl.constexpr, KEEP_PICKS: tl.constexpr,
     # implicit [1, ...] broadcasts.
     SH: tl.constexpr = [S, NP, RP]
     j = ar(S, _sl(1, _sl(2, L3)))[:, None, None]
-    want = pin(tl.broadcast_to(lane + (K0 + j) * LANES, SH), L3)
-    want = pin(where_in_layout(want < count, want, lane), L3)
+    if SLR:
+        # [SLR] The lane's positions by readiness; a position without a slot polls its position 0 (always a slot).
+        want = pin(tl.broadcast_to(_lane_slot(lane, K0 + j, count), SH), L3)
+        want = pin(where_in_layout(want >= 0, want, _lane_slot(lane, 0, count)), L3)
+    else:
+        want = pin(tl.broadcast_to(lane + (K0 + j) * LANES, SH), L3)
+        want = pin(where_in_layout(want < count, want, lane), L3)
     own = pin(tl.broadcast_to(cvt(owner, PLs)[None, :, None], SH), L3)
     mine = pin(tl.broadcast_to(cvt(slot, PLs)[None, :, None], SH), L3)
     t3 = pin(tl.broadcast_to(cvt(table, _sl(0, L3))[None, :, :], SH), L3)
@@ -1290,7 +1341,10 @@ def _ex2_gather_lane(mb, union, lane, S: tl.constexpr, KEEP_PICKS: tl.constexpr,
     if KEEP_PICKS:
         picks_smem = tlx.local_view(tlx.local_alloc((S, M_DUP), tl.int32, 1), 0)
         ks = pin(tl.broadcast_to(ar(S, _sl(1, TP))[:, None], [S, RP]), TP)
-        valid = pin(lane + (K0 + ks) * LANES < count, TP)
+        if SLR:
+            valid = pin(_lane_slot(lane, K0 + ks, count) >= 0, TP)
+        else:
+            valid = pin(lane + (K0 + ks) * LANES < count, TP)
         tlx.local_store(tlx.local_slice(picks_smem, [0, 0], [S, RP]), pin(tl.where(valid, picks, -1), TP))
         # MFMA rows past the launch's rows: no pick, in power-of-two blocks [RP, 2 RP), [2 RP, 4 RP), ..
         for k in tl.static_range(4):
@@ -1441,11 +1495,18 @@ def ex2_finish(mb, task, loads, expert, union, w2, w2s, stride_we, stride_se, st
     A: tl.constexpr = (1 if R > 8 else _ex2_ahead(S))
     lane = task // (NB2 // EX2_BLOCKS)
     count = union[3]
+    SLR: tl.constexpr = slr(R)
     tiles = (loads, )
     for k in tl.static_range(1, A):
-        tiles += (_ex2_loads(task, True, _slot_expert(union, lane + k * LANES), w2, w2s, stride_we, stride_se,
-                             stride_slin, stride_snb), )
-    if R > 1:
+        if SLR:
+            tiles += (_ex2_loads(task, True, _slot_expert(union, _lane_slot(lane, k, count)), w2, w2s, stride_we,
+                                 stride_se, stride_slin, stride_snb), )
+        else:
+            tiles += (_ex2_loads(task, True, _slot_expert(union, lane + k * LANES), w2, w2s, stride_we, stride_se,
+                                 stride_slin, stride_snb), )
+    if SLR:
+        p_smem, s_smem, picks_smem = _ex2_gather_lane(mb, union, lane, S, True, 0, True)
+    elif R > 1:
         p_smem, s_smem, picks_smem = _ex2_gather_lane(mb, union, lane, S, True)
     else:
         p_smem, s_smem = _ex2_gather_lane(mb, union, lane, S, False)
@@ -1470,6 +1531,14 @@ def ex2_finish(mb, task, loads, expert, union, w2, w2s, stride_we, stride_se, st
             # No second-batch slot on this lane (every lane at 64 distinct experts or fewer): as before [WB].
             _ex2_first_batch(mb, task, union, lane, count, tiles, (p_smem, s_smem), picks_smem, w2, w2s, stride_we,
                              stride_se, stride_slin, stride_snb, S, A, 1, RANK, lane2)
+    elif SLR:
+        # [SLR] The lane's positions by readiness (:func:`_lane_slot`); a position without a slot is skipped.
+        for k in tl.static_range(S):
+            if k + A < S:
+                tiles += (_ex2_loads(task, True, _slot_expert(union, _lane_slot(lane, k + A, count)), w2, w2s,
+                                     stride_we, stride_se, stride_slin, stride_snb), )
+            if _lane_slot(lane, k, count) >= 0:
+                _ex2_compute_picked(mb, task, tiles[k], (p_smem, s_smem), picks_smem, k, RANK)
     else:
         for k in tl.static_range(S):
             i = lane + k * LANES

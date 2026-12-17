@@ -167,7 +167,7 @@ _KV_DTYPES = {
 USE_KERNELS = os.environ.get("SGLANG_AMD_MONO_MUSE_KERNELS", "1") == "1"
 # SGLANG_AMD_MONO_MUSE_BF16_MONO=0: layers 0 and 61 on SGLang's modules (FlyDSL's switch, the same default)
 BF16_MONO = os.environ.get("SGLANG_AMD_MONO_MUSE_BF16_MONO", "1") == "1"
-# [QN-TS probe, local] the runner's ``qnext`` (``projection``): past one row, a launch whose next layer is an MXFP4
+# [QNEXT] the runner's ``qnext`` (``projection``): past one row, a launch whose next layer is an MXFP4
 # kernel layer hands that layer's q | k | v on (the kernel's qnext stage); off by default (the served path)
 QNEXT = os.environ.get("SGLANG_AMD_MONO_MUSE_TLX_QNEXT", "0") == "1"
 # qnext on one-token decode launches too (chain 1, past one row); off: verify launches only (the measured win)

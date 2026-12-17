@@ -65,7 +65,7 @@ BASES = {
 # task's 8 system-scope puts.
 # XQW: at 5 .. 8 rows xq's 32 tasks take CTAs 192 .. 223 (XQ_ROWS5_8), not 240 .. 15. From 240 they wrapped onto CTAs
 # 0 .. 15, which also run the lone ex1 tile, ex2 lanes 0-1 and comb, and whose late ex2 end set comb's rz poll (stamps
-# RSWS 1x8 C38: CTAs 0-15 ex1 / ex2 end +1.1 / +1.0 over 16-63). CTAs 192 .. 223 are ex1-light below 46 distinct
+# at 1x8, U = 38: CTAs 0-15 ex1 / ex2 end +1.1 / +1.0 over 16-63). CTAs 192 .. 223 are ex1-light below 46 distinct
 # experts at 8 rows, and their router task (160 ..) ends before the pool, which xq waits on. Rows 2 .. 4 (16 tasks, no
 # wrap) and qnext launches keep 240.
 CHAINED_BASES = {**BASES, "head": 0, "tail": 64, "router": 160, "pool": 224, "merge": 128, "exr": 0, "comb": 0, "unpool": 64,
@@ -77,14 +77,14 @@ NEXT_BASES = {**CHAINED_BASES, "qnext": 192, "out": 96, "exr": 128}
 WIDE = {"router": 192, "topk": 192, "pool": 208, "xq": 160, "xb": 160, "comb": 192}
 
 
-# QN-B (qnext-gap, as Gluon's WIDE_NEXT_EXR): past 8 rows a launch that ends with qnext spreads exr over every CTA in
+# QN-B (as Gluon's WIDE_NEXT_EXR): past 8 rows a launch that ends with qnext spreads exr over every CTA in
 # 4 parts. From CTA 128 in 2 parts (the 8-row qnext placement) exr shares CTAs 128 .. 255 with ex2's lanes 4 .. 7,
 # whose ex2 then starts only after their own exr task. Out's tasks share CTAs with qnext's there: those CTAs issue
 # their qnext weights before the out task (the kernel body).
 QN_WIDE = os.environ.get("TLX_QN_WIDE", "1") == "1"
 QN_WIDE_K = tl.constexpr(QN_WIDE)  # the kernel reads this copy (Triton globals must be constexpr)
 WIDE_NEXT_EXR = (0, 4)
-# KVW (12-11): past 8 rows a launch that reads a handed-on projection (qnext, not own) runs its head tasks at entry, on
+# KVW: past 8 rows a launch that reads a handed-on projection (qnext, not own) runs its head tasks at entry, on
 # CTAs whose first task is not attention (a sliding layer: the idle CTAs 128 ..; a full layer: 64 .., ahead of their
 # gate task), and they publish the launch's k and v as the cache holds them (attention.head_out); each request's last
 # attn split polls them instead of loading and preparing its own copy (attention.kvw_words).
@@ -140,7 +140,7 @@ CODE_TASKS = 64
 # The code warm stage runs on CTAs 192 .. 255, which at that time only wait for qkvg's rows (sliding: merge and two
 # attn tasks; full: attn), so it does not delay qkvg and the gate on CTAs 0 .. 63.
 CODE_BASE = 192
-# QN-C (qnext-gap): in a launch that reads a handed-on projection (no qkvg stage) the attention tasks start at entry,
+# QN-C: in a launch that reads a handed-on projection (no qkvg stage) the attention tasks start at entry,
 # and code on CTAs 192 .. would run ahead of the sliding attention tasks on CTAs 192 .. 193. There the code stage runs
 # on CTAs 0 .. 63 (as Gluon's), ahead of their gate task, which merge waits for only after attention.
 QN_CODE0 = os.environ.get("TLX_QN_CODE0", "1") == "1"
@@ -159,9 +159,9 @@ AOG_GATE2_BASE = 160
 MERGE_HALF = 128
 
 
-# QN-A (qnext-gap): AOG on the launches that read or hand on a projection too (qnext). Without it a qnext consumer's
+# QN-A: AOG on the launches that read or hand on a projection too (qnext). Without it a qnext consumer's
 # full layer runs plain attention on every CTA, CTAs 0 .. 127 behind their 128 KiB gate task: merge ends 3.1 us later
-# than RSW's own-qkvg AOG launch (1x8, m09-09 stamps).
+# than an own-qkvg AOG launch (1x8, stamps).
 QN_AOG = os.environ.get("TLX_QN_AOG", "1") == "1"
 
 
@@ -456,8 +456,13 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
             # A CTA's ex1 and ex2 tasks run in parts: the slot table, the A operand, ex1's items (products over the
             # whole K, SiLU and the quant into h1), then ex2's weights ahead of ex2's gather. The ex2 lane's first
             # expert comes from route alone, so its weights go out before the gather.
-            e2 = moe_experts.ex2_first_expert(mb, task2)
-            union = moe_experts.ex1_union(mb)
+            if moe_experts.slr(schedule.rows(PLAN)):
+                # [SLR] The lane's first slot is by readiness: its expert from the union (built here, before ex1).
+                union = moe_experts.ex1_union(mb)
+                e2 = moe_experts.ex2_first_slr(union, task2)
+            else:
+                e2 = moe_experts.ex2_first_expert(mb, task2)
+                union = moe_experts.ex1_union(mb)
             first1 = moe_experts.ex1_first(task1, union, w13, w13s, s13_we, s13_se, s13_lin, s13_nb,
                                            moe_experts.eq2(schedule.rows(PLAN)))
             a1 = moe_experts.ex1_xq(mb)

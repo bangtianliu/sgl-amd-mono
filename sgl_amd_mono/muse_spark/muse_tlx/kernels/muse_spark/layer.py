@@ -105,6 +105,12 @@ WIDE_NEXT_EXR = (0, 4)
 # gate task), and they publish the launch's k and v as the cache holds them (attention.head_out); each request's last
 # attn split polls them instead of loading and preparing its own copy (attention.kvw_words).
 KVW = os.environ.get("TLX_KVW", "1") == "1"
+# [CMV] TLX_CMV=1: at 3 .. 8 rows comb1 / comb2 sit on CTAs 0 .. 63, which are the lone ex2 lanes (the last
+# to end ex2 on the SLR path); comb's first vector wait (its gain load) then drains those CTAs' own rz peer puts (vmcnt
+# counts stores) before it polls rz. CMV moves comb to CTAs 192 .. (ex2 lanes 6 .. 7, ~1 us earlier; WIDE's comb base
+# past 8 rows). The same tasks on other CTAs: exact.
+CMV = os.environ.get("TLX_CMV", "0") == "1"
+CMV_BASE = int(os.environ.get("TLX_CMV_BASE", "192"))  # CMV2: 128 (lanes 4 .. 5; lane 4 has ~0.8 us slack in full layers with LS2)
 KVW_HEAD_BASE = {False: 128, True: 64}  # by full
 
 
@@ -112,6 +118,8 @@ def _bases(rows: int, next_qkvg: bool, *names: str) -> dict[str, int]:
     table = NEXT_BASES if next_qkvg else BASES if rows == 1 else CHAINED_BASES
     if 5 <= rows <= 8 and not next_qkvg:
         table = {**table, "xq": XQ_ROWS5_8}
+    if CMV and 3 <= rows <= 8:
+        table = {**table, "comb": CMV_BASE}
     if rows > 8:
         table = {**table, **WIDE}
         if next_qkvg and QN_WIDE:

@@ -45,6 +45,38 @@ from .moe_pool import POOLED, pairs_layout
 
 # [CMB1] TLX_CMB1=1: unpool polls its two cmb row groups (16 rows: 8 a task, 4 a group) in one asm, one round trip.
 CMB1 = tl.constexpr(os.environ.get("TLX_CMB1", "0") == "1")
+# [UPH] TLX_UPH=1: unpool's epilogue terms that need no cmb row (alpha h' of the task's pairs and each row's sum of their
+# squares) are computed right after the hp poll, before the cmb poll: their layout conversions (LDS round trips,
+# barriers) then run in the wait for the rows instead of after the GEMV. Off: the same IR as before.
+# [UPHP] Under UPH, each row sum's per-pair term is one explicit FMA, fma(lo, lo', hi * hi'): the form LLVM's contraction
+# picks without UPH. Left implicit (lo * lo' + hi * hi'), the SLP packing decides which product is rounded first, and
+# UPH's packing flipped it for s_by (fma(hi, hi, lo * lo)): ss_by moved by an ulp. Pinned, UPH is bit-exact.
+UPH = tl.constexpr(os.environ.get("TLX_UPH", "0") == "1")
+# [ZX16] TLX_ZX16=1: UPH and CBH at 16 rows too (c = 2; each unpool task's row group is 8 rows there, as at 8 rows).
+# TLX_ZX16=c: CBH only (CBH16); =u: UPH only. Off: rows 16 keep their IR.
+UPH16 = tl.constexpr(os.environ.get("TLX_ZX16", "0") in ("1", "u"))
+CBH16 = tl.constexpr(os.environ.get("TLX_ZX16", "0") in ("1", "c"))
+
+
+@triton.constexpr_function
+def _uph_rows(rows):
+    """[UPH] At 2 .. 8 rows (the c = 1 launches past one row), and 16 with ZX16: rows 1 (and 16 without) keep their
+    IR."""
+    return bool(UPH) and (1 < int(rows) <= 8 or (bool(UPH16) and int(rows) == 16))
+
+
+# [CBH] TLX_CBH=1 (uTLX): comb2's route-sum layout conversions of its own rows (``_route_split``: lo / hi to the
+# routes-in-registers layout, LDS round trips with barriers) run right after the ss3 put, before the route / ss3 polls,
+# so they overlap the wait for the other comb tasks' sums instead of following it. The same values, the same pairwise
+# tree (bit-exact). Off: the same IR as before.
+CBH = tl.constexpr(os.environ.get("TLX_CBH", "0") == "1")
+
+
+@triton.constexpr_function
+def _cbh_rows(rows):
+    """[CBH] At 2 .. 8 rows (the c = 1 launches past one row), and 16 with ZX16: rows 1 (and 16 without) keep their
+    IR."""
+    return bool(CBH) and (1 < int(rows) <= 8 or (bool(CBH16) and int(rows) == 16))
 
 EP_LOCAL_EXPERTS = tl.constexpr(32)  # BF16 EP experts (moe_ep): expert e runs on rank e // 32
 
@@ -231,6 +263,11 @@ def comb_stages(mb, task, pen_gain, RANK: tl.constexpr, EP: tl.constexpr = False
     else:
         for p in tl.static_range(WORLD):
             mb.put_peer_pinned("ss3", p, (RANK * COMB_TASKS + task) * TOP_K + kk, word, RL)
+    CBHR: tl.constexpr = utlx() and _cbh_rows(schedule.rows(mb.plan))
+    if CBHR:
+        # [CBH] The route-sum's slices of lo / hi now, in the wait for the other tasks' sums (as ``_route_sum``).
+        v_lo = _route_split(lo)
+        v_hi = _route_split(hi)
 
     tl_: tl.constexpr = blocked([1, 1], [8, 8], [nw, 1], [1, 0])
     rt = pin(tl.arange(0, WORLD * COMB_TASKS), sliced(1, tl_))[:, None]
@@ -244,7 +281,10 @@ def comb_stages(mb, task, pen_gain, RANK: tl.constexpr, EP: tl.constexpr = False
     total = tl.sum(got_s.to(tl.float32, bitcast=True), axis=0)  # [8 routes]
     inv = tl.rsqrt(total / POOLED + POST_EPS)
     scale = convert(inv, RL) * convert(got_w.to(tl.float32, bitcast=True), RL)
-    if utlx():
+    if CBHR:
+        out_lo = _route_fin(v_lo, scale)
+        out_hi = _route_fin(v_hi, scale)
+    elif utlx():
         out_lo = _route_sum(lo, scale)
         out_hi = _route_sum(hi, scale)
     else:
@@ -378,6 +418,24 @@ def _route_sum(v, scale):
     return ((v0 * s0 + v1 * s1) + (v2 * s2 + v3 * s3)) + ((v4 * s4 + v5 * s5) + (v6 * s6 + v7 * s7))
 
 
+@triton.jit
+def _route_split(v):
+    """[CBH] ``_route_sum``'s first half: the 8 route slices of ``v`` ``[TOP_K, n]``, routes in each thread."""
+    RT: tl.constexpr = blocked([1, TOP_K], [64, 1], [tlx.num_warps(), 1], [1, 0])
+    vt = pin(tl.permute(v, (1, 0)), RT)  # [n, TOP_K]
+    return _eights(vt)
+
+
+@triton.jit
+def _route_fin(vs, scale):
+    """[CBH] ``_route_sum``'s second half on ``_route_split``'s slices ``vs``: the same products and pairwise tree."""
+    RT: tl.constexpr = blocked([1, TOP_K], [64, 1], [tlx.num_warps(), 1], [1, 0])
+    v0, v1, v2, v3, v4, v5, v6, v7 = vs
+    s0, s1, s2, s3, s4, s5, s6, s7 = _eights(
+        pin(tl.broadcast_to(pin(scale, sliced(0, RT))[None, :], [v0.shape[0], TOP_K]), RT))
+    return ((v0 * s0 + v1 * s1) + (v2 * s2 + v3 * s3)) + ((v4 * s4 + v5 * s5) + (v6 * s6 + v7 * s7))
+
+
 @triton.constexpr_function
 def _sums_layout(num_warps):
     return blocked([1, SUMS], [64, 1], [num_warps, 1], [1, 0])
@@ -442,6 +500,7 @@ def unpool_stages(mb, task, w, post_gain, alpha, beta, RANK: tl.constexpr, EP: t
     """
     H: tl.constexpr = unpool_halves(schedule.rows(mb.plan))
     R: tl.constexpr = schedule.rows(mb.plan) // H
+    UPHR: tl.constexpr = _uph_rows(schedule.rows(mb.plan))
     nw: tl.constexpr = tlx.num_warps()
     # The task's row group: the mailbox view of its first row.
     launch_mb = mb
@@ -479,6 +538,17 @@ def unpool_stages(mb, task, w, post_gain, alpha, beta, RANK: tl.constexpr, EP: t
     hc = task * UNPOOL_COLS + 2 * pin(tl.arange(0, UNPOOL_COLS // 2), sliced(0, P2))
     hat = pin(mb.row_offset(hr) + hc[None, :], P2)
     hp_lo_w, hp_hi_w = mb.poll_group(("hp", "hp"), (hat, hat + 1), P2)
+    if UPHR:
+        # [UPH] alpha h' and its row sums now, in the wait for cmb (the same ops as the epilogue's, below).
+        CPH: tl.constexpr = sliced(0, P2)
+        SHH: tl.constexpr = [RPP, UNPOOL_COLS // 2]
+        hp_lo = hp_lo_w.to(tl.float32, bitcast=True)
+        hp_hi = hp_hi_w.to(tl.float32, bitcast=True)
+        a2_lo = pin(convert(a_lo, CPH)[None, :], P2)
+        a2_hi = pin(convert(a_hi, CPH)[None, :], P2)
+        ah_lo = a2_lo * hp_lo
+        ah_hi = a2_hi * hp_hi
+        s_ah = pin(tl.broadcast_to(tl.sum(tl.fma(ah_lo, ah_lo, ah_hi * ah_hi), axis=1)[:, None], SHH), P2)
     if cz2(schedule.rows(launch_mb.plan), EP):
         # [CZ2] The rows as zero-sentinel words (``cz``): one wave spins on hints of the group's last row first (past
         # one row every wave of many CTAs polls several whole rows), then every word is polled.
@@ -497,8 +567,9 @@ def unpool_stages(mb, task, w, post_gain, alpha, beta, RANK: tl.constexpr, EP: t
     # (alpha h')_hi of the 8 pairs; kind 3 holds the row's 4 sums. One put per peer serves every row.
     SH2: tl.constexpr = [RP, UNPOOL_COLS // 2]
     j2 = pin(tl.broadcast_to(pin(tl.arange(0, UNPOOL_COLS // 2), sliced(0, P2))[None, :], SH2), P2)
-    hp_lo = hp_lo_w.to(tl.float32, bitcast=True)
-    hp_hi = hp_hi_w.to(tl.float32, bitcast=True)
+    if not UPHR:
+        hp_lo = hp_lo_w.to(tl.float32, bitcast=True)
+        hp_hi = hp_hi_w.to(tl.float32, bitcast=True)
     p_lo = convert(lo, P2).to(tl.bfloat16).to(tl.float32)
     p_hi = convert(hi, P2).to(tl.bfloat16).to(tl.float32)
     p_word = _bf16_word(p_lo, p_hi).to(tl.float32, bitcast=True)
@@ -507,18 +578,26 @@ def unpool_stages(mb, task, w, post_gain, alpha, beta, RANK: tl.constexpr, EP: t
     # unpinned, TLXFixup's layout reconciliation loops.
     y_lo = p_lo * pin(convert(post_lo, CP)[None, :], P2)
     y_hi = p_hi * pin(convert(post_hi, CP)[None, :], P2)
-    a2_lo = pin(convert(a_lo, CP)[None, :], P2)
-    a2_hi = pin(convert(a_hi, CP)[None, :], P2)
+    if not UPHR:
+        a2_lo = pin(convert(a_lo, CP)[None, :], P2)
+        a2_hi = pin(convert(a_hi, CP)[None, :], P2)
     b2_lo = pin(convert(b_lo, CP)[None, :], P2)
     b2_hi = pin(convert(b_hi, CP)[None, :], P2)
-    ah_lo = a2_lo * hp_lo
-    ah_hi = a2_hi * hp_hi
+    if not UPHR:
+        ah_lo = a2_lo * hp_lo
+        ah_hi = a2_hi * hp_hi
     by_lo = b2_lo * y_lo
     by_hi = b2_hi * y_hi
-    s_y = pin(tl.broadcast_to(tl.sum(y_lo * y_lo + y_hi * y_hi, axis=1)[:, None], SH2), P2)
-    s_by = pin(tl.broadcast_to(tl.sum(by_lo * by_lo + by_hi * by_hi, axis=1)[:, None], SH2), P2)
-    s_x = pin(tl.broadcast_to(tl.sum(ah_lo * by_lo + ah_hi * by_hi, axis=1)[:, None], SH2), P2)
-    s_ah = pin(tl.broadcast_to(tl.sum(ah_lo * ah_lo + ah_hi * ah_hi, axis=1)[:, None], SH2), P2)
+    if UPHR:
+        # [UPHP] One explicit FMA per term (see UPH above).
+        s_y = pin(tl.broadcast_to(tl.sum(tl.fma(y_lo, y_lo, y_hi * y_hi), axis=1)[:, None], SH2), P2)
+        s_by = pin(tl.broadcast_to(tl.sum(tl.fma(by_lo, by_lo, by_hi * by_hi), axis=1)[:, None], SH2), P2)
+        s_x = pin(tl.broadcast_to(tl.sum(tl.fma(ah_lo, by_lo, ah_hi * by_hi), axis=1)[:, None], SH2), P2)
+    else:
+        s_y = pin(tl.broadcast_to(tl.sum(y_lo * y_lo + y_hi * y_hi, axis=1)[:, None], SH2), P2)
+        s_by = pin(tl.broadcast_to(tl.sum(by_lo * by_lo + by_hi * by_hi, axis=1)[:, None], SH2), P2)
+        s_x = pin(tl.broadcast_to(tl.sum(ah_lo * by_lo + ah_hi * by_hi, axis=1)[:, None], SH2), P2)
+        s_ah = pin(tl.broadcast_to(tl.sum(ah_lo * ah_lo + ah_hi * ah_hi, axis=1)[:, None], SH2), P2)
     sr = tl.where(j2 == 0, s_y, tl.where(j2 == 1, s_by, tl.where(j2 == 2, s_x, s_ah)))
     SH3: tl.constexpr = [RP, 8, UNPOOL_COLS // 2]
     k = pin(tl.broadcast_to(pin(tl.arange(0, 8), sliced(0, sliced(2, L3)))[None, :, None], SH3), L3)

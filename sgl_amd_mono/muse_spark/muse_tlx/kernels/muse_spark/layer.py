@@ -94,6 +94,18 @@ MWG_MIN = tl.constexpr(64)
 # and before out: they idle there (U = 64: comb1 end ~86 / 89 us, out ~94.5). Past MWG_MIN it stays where it is (hidden
 # behind the second ex2 batch on CTAs 0 .. 63, which are then the late ones). Warm loads only, so exact either way.
 MWR_K = tl.constexpr(os.environ.get("TLX_MWR", "0") == "1")
+# [MWX] TLX_MWX=1 (with TLX_MWR=1): past 8 rows, MWR's placement at every union size. Now
+# the second ex2 batch also runs on the unpool CTAs past MWG_MIN (sliding: LRB's receivers 64..95 and
+# 160..191, and L5 ends last; full: every lane, and 64..95 ends last), so MWR's "hidden behind the second ex2 batch on
+# CTAs 0 .. 63" no longer holds. At U = 76 the warm makes the latest unpool CTA ready only as the latest comb ends, and
+# the out gate comes 2.1-2.5 us later after the latest comb than at U = 64 (stamps). Warm loads only, so exact.
+_MWX = os.environ.get("TLX_MWX", "0") == "1"
+
+
+@triton.constexpr_function
+def mwx(rows, bf16_experts):
+    """MWX in a launch of ``rows`` rows: MWR's relocation at every union size (past 8 rows, MXFP4 experts, MWR on)."""
+    return _MWX and bool(MWR_K.value) and int(rows) > 8 and not bool(bf16_experts)
 # [MW0] TLX_MW0=1: the step's first launch (layer 0, BF16 experts) also warms the next layer's q | k | v
 # rows into the MALL, on the unpool CTAs after its dn task. Without it layer 1 is the one MXFP4 layer whose front reads
 # its weights cold (after the draft and layer 0's BF16 experts). The BF16 path builds no union, so the warm is not
@@ -272,6 +284,14 @@ MG2 = os.environ.get("TLX_MG2", "0") == "1"
 # than an own-qkvg AOG launch (1x8, stamps).
 QN_AOG = os.environ.get("TLX_QN_AOG", "1") == "1"
 
+# [OW8] TLX_OW8=1: past 8 rows without qnext, out runs 8 tasks a row (1024 columns each: 128 tasks from 192, the
+# comb CTAs 192 .. 255, 0 .. 63) instead of 16, so no out task follows an unpool task (there out's first
+# ffz poll waits, vmcnt, for that CTA's own ffz put acks). Not on the F2' launch (its final-norm sum spans the row's
+# out tasks). Same columns, same sums words: bit-exact. TLX_OW8=s: sliding layers only (ISA: on the full rows-16
+# chain-8 launch OW8 moves the SGPR allocation, 4 more spills, s43 -> s47, reloaded in ex2's RO3D puts).
+OW8 = os.environ.get("TLX_OW8", "0") in ("1", "s")
+OW8_FULL = os.environ.get("TLX_OW8", "0") == "1"
+
 
 def aog(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: bool, multi_req: bool, kv_page: int = 16) -> int:
     """Splits an attn task (``attention.AOG_SPLITS``) for an AOG launch (a full layer of verify requests of 8 tokens
@@ -298,12 +318,14 @@ def _exr_parts(rows: int, next_qkvg: bool) -> int:
 
 
 def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: bool, bf16_experts: bool,
-               multi_req: bool = False, kv_page: int = 16, warm_next: bool = False, _tail: bool = True) -> Plan:
+               multi_req: bool = False, kv_page: int = 16, warm_next: bool = False, _tail: bool = True,
+               last: bool = False) -> Plan:
     """The plan of one layer's launch: ``rows`` rows of requests of ``chain`` tokens. ``own_qkvg``: the launch
     computes its own projection (else it reads one, ``proj_in``); ``next_qkvg``: it also runs the next layer's
     (qnext). ``multi_req`` (``chain`` 1): the rows are one-token requests whose attn tasks are shared out over the
     rows by their keys (``attention.stages(..., multi_req=True)``, :func:`attn_splits`). ``warm_next``: the launch
-    has a next kernel layer, whose q | k | v rows it warms into the MALL (MWT)."""
+    has a next kernel layer, whose q | k | v rows it warms into the MALL (MWT). ``last``: the F2' launch (its out
+    keeps 16 tasks a row, see OW8)."""
     if not 1 <= rows <= MAX_ROWS or rows % chain:
         raise ValueError(f"a launch serves 1 to {MAX_ROWS} rows of requests of {chain}, got {rows}")
     if next_qkvg and rows == 1:
@@ -375,7 +397,10 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
               (moe_ep.stages(_bases(rows, nq, "slt", "xb", "ug", "dn"), rows) if bf16_experts else
                moe_experts.stages(_bases(rows, nq, *_expert_stages(rows)), rows, _exr_parts(rows, next_qkvg),
                                   bf16_experts)) + mw +
-              moe_tail.stages(_bases(rows, nq, "comb", "unpool", "out"), rows, 8 if next_qkvg and not (qkvg.QST == 2 and rows <= 8) else 16, next_qkvg,
+              moe_tail.stages(_bases(rows, nq, "comb", "unpool", "out"), rows,
+                              8 if (next_qkvg and not (qkvg.QST == 2 and rows <= 8))
+                              or (OW8 and rows > 8 and not nq and not last and (OW8_FULL or not full))
+                              else 16, next_qkvg,
                               bf16_experts) +
               (qkvg.next_stages(_bases(rows, nq, "qnext")) if next_qkvg else ()))
     peers = (attention.PEERS + attn_tail.peers(rows) + moe_route.PEERS + moe_pool.PEERS + moe_experts.PEERS +
@@ -718,17 +743,19 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
     # MWT: the next layer's q | k | v rows into the MALL (w_next), on the unpool CTAs between ex2 and unpool.
     # [XMW] the warm's shards by the XCD of the next launch's qkvg CTAs (its plan has this one's qkvg base: the mw
     # stage exists only in a launch that projects its own q | k | v, and so does the next one).
+    MWXK: tl.constexpr = mwx(schedule.rows(PLAN), BF16_EXPERTS)
     if schedule.has_stage(PLAN, "mw"):
-        task, active = schedule.stage_task(PLAN, "mw")
-        if (MWG_K or MWR_K) and not BF16_EXPERTS:
-            active = active & (union[3] > MWG_MIN)
-        if active:
-            if KT:
-                qkvg.mw_stage(task, _kp(ktab, 9, w_next), scratch, layer < 0,
-                               qkvg.xmw(schedule.rows(PLAN)), schedule._stage_base(PLAN, "qkvg"))
-            else:
-                qkvg.mw_stage(task, w_next, scratch, layer < 0,
-                               qkvg.xmw(schedule.rows(PLAN)), schedule._stage_base(PLAN, "qkvg"))
+        if not MWXK:  # [MWX] off: the warm stays here past MWG_MIN, as before
+            task, active = schedule.stage_task(PLAN, "mw")
+            if (MWG_K or MWR_K) and not BF16_EXPERTS:
+                active = active & (union[3] > MWG_MIN)
+            if active:
+                if KT:
+                    qkvg.mw_stage(task, _kp(ktab, 9, w_next), scratch, layer < 0,
+                                   qkvg.xmw(schedule.rows(PLAN)), schedule._stage_base(PLAN, "qkvg"))
+                else:
+                    qkvg.mw_stage(task, w_next, scratch, layer < 0,
+                                   qkvg.xmw(schedule.rows(PLAN)), schedule._stage_base(PLAN, "qkvg"))
     task, active = schedule.stage_task(PLAN, "comb1")
     if active:
         if KT:
@@ -750,7 +777,10 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
             tl.static_assert(MWR_G - MWN >= MWN, "MWR: fewer spare CTAs than mw tasks")
             r_task, r_active = schedule.stage_task(PLAN, "mw")
             r_task = r_task - MWN
-            if (r_task >= 0) & (r_task < MWN) & (union[3] <= MWG_MIN):
+            r_go = (r_task >= 0) & (r_task < MWN)
+            if not MWXK:  # [MWX] off: only up to MWG_MIN, as before
+                r_go = r_go & (union[3] <= MWG_MIN)
+            if r_go:
                 if KT:
                     qkvg.mw_stage(r_task, _kp(ktab, 9, w_next), scratch, layer < 0,
                                    qkvg.xmw(schedule.rows(PLAN)), schedule._stage_base(PLAN, "qkvg"))
@@ -809,7 +839,7 @@ def launch_layer(scratch, step, layer, bases, attn_ops, moe_ops, tap, tap_slot, 
     if kv_page not in (64, 16) or (kv_page == 16 and attn_ops[6].dtype != torch.float8_e4m3fn):
         raise ValueError("kv_page: 64, or 16 with an FP8 e4m3 cache")
     plan = layer_plan(full, rows, chain, proj_in is None, proj_out is not None, bf16_experts, multi_req, kv_page,
-                      warm_next is not None)
+                      warm_next is not None, last=whole_rows == 2)
     if tap is None:
         tap_args = (attn_ops[0], 0, 0)
     else:

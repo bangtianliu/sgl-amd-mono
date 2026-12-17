@@ -36,6 +36,10 @@ PXL = tl.constexpr(os.environ.get("TLX_PXL", "0") == "1")
 # the caches (global_load_dwordx4 sc0 sc1, one a quad) in one zero-sentinel spin: a lane re-loads only its quads with a
 # word still 0 (no CTA reduce, no barrier; the same words, the same decode: bit-exact). Off: the same IR as before.
 UPX4 = tl.constexpr(os.environ.get("TLX_UPX4", "0") == "1")
+# [UPX1] TLX_UPX1=1 (with UPX4, CMB1): load_rows_zs' one-group round trip (rows 2 .. 8 under TLX_CZ2=2: a task's R rows
+# in one poll) as UPX4's two-group dwordx4 spin over the two halves of the group: the same words, loaded 4 a quad, into
+# the same LDS places (bit-exact). Off, or past one group: the same IR as before.
+UPX1 = tl.constexpr(os.environ.get("TLX_UPX1", "0") == "1")
 
 KITER = tl.constexpr(32)  # K values per MFMA
 
@@ -260,6 +264,14 @@ def _poll_group_rows(RP, KP, num_warps):
     return group
 
 
+@triton.constexpr_function
+def _upx4_group(G, RP, R, UPX1):
+    """[UPX1] The rows of a UPX4 poll group: half of a one-group round trip (``RP == G``, every row real, two rows or
+    more) with ``UPX1``, else ``G``."""
+    G, RP, R = int(G), int(RP), int(R)
+    return G // 2 if bool(UPX1) and RP == G and R == RP and RP >= 2 else G
+
+
 @triton.jit
 def load_rows(mb, region: tl.constexpr, k0, KS: tl.constexpr, R: tl.constexpr, JOIN2: tl.constexpr = False):
     """Poll BF16 rows ``0 .. R - 1``, values ``k0 .. k0 + KS - 1`` of each, into LDS for :func:`gemv`, in one round
@@ -323,17 +335,18 @@ def load_rows_zs(mb, region: tl.constexpr, at0, ROW_WORDS: tl.constexpr, KS: tl.
     pair = tl.minimum(at, KS // 2 - 1)
     words = _word_rows_smem(RP, KP)
     row = tl.minimum(p // (KP * 16), R - 1)
-    if UPX4 and JOIN2 and RP // G == 2 and KS // 2 == KP * 16:
+    G4: tl.constexpr = _upx4_group(G, RP, R, UPX1)
+    if UPX4 and JOIN2 and RP // G4 == 2 and KS // 2 == KP * 16:
         # [UPX4] Both groups in one round trip, 4 consecutive words a thread, one dwordx4 a quad; a lane re-loads
         # only its quads with a word still 0 (every word of a row exists: no clamp).
         tl.static_assert(R == RP)
         tl.static_assert(ROW_WORDS % 4 == 0)
         L4: tl.constexpr = blocked([4], [64], [tlx.num_warps()], [0])
-        p4 = pin(tl.arange(0, G * KP * 16), L4)
+        p4 = pin(tl.arange(0, G4 * KP * 16), L4)
         i0 = pin(tl.multiple_of(at0, 4) + (p4 // (KP * 16)) * ROW_WORDS + p4 % (KP * 16), L4)
-        got, more = mb.zs_poll2_rows_x4(region, i0, G * ROW_WORDS, L4)
-        _store_word_rows(words, got, 0, G, RP, KP)
-        _store_word_rows(words, more, 1, G, RP, KP)
+        got, more = mb.zs_poll2_rows_x4(region, i0, G4 * ROW_WORDS, L4)
+        _store_word_rows(words, got, 0, G4, RP, KP)
+        _store_word_rows(words, more, 1, G4, RP, KP)
     elif JOIN2 and RP // G == 2:
         # As load_rows' [CMB1] path: group 1's words are group 0's plus G rows, from a second uniform base.
         tl.static_assert(R == RP)

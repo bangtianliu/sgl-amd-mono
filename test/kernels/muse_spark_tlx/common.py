@@ -240,6 +240,12 @@ class Weights:
     sentinel: bool = False  # their last local experts' sentinels (``expert_bf16``)
 
 
+# Opt-in ``MUSE_BENCH_ROUTING_PERSIST=1`` (unset: unchanged): residual gates alpha 1 and beta / PERSIST_BETA_DIV, so
+# each layer's branches move the residual only a little and every layer of a chain routes rows as correlated as layer
+# 1's (``MUSE_BENCH_ROUTING`` shapes layer 1's rows; the default gates decorrelate them within a layer or two).
+PERSIST_BETA_DIV = 64.0
+
+
 class Model:
     """Rank ``rank``'s four decoder layers as SGLang's modules (the runner reads these
     attributes), and the kernel layers' ``Weights``. ``bf16_experts``: the kernel layers'
@@ -296,6 +302,19 @@ class Model:
                 bf16_experts=bf,
                 sentinel=sentinel,
             )
+            if os.environ.get("MUSE_BENCH_ROUTING_PERSIST", "") == "1":
+                # after the draws above: every other weight as without the knob
+                for k in ("alpha1", "alpha2"):
+                    setattr(w, k, torch.ones_like(getattr(w, k)))
+                for k in ("beta1", "beta2"):
+                    setattr(w, k, getattr(w, k) / PERSIST_BETA_DIV)
+            fs = os.environ.get("MUSE_BENCH_FULL_ROUTER_SCALE", "")
+            if fs and full:
+                # Opt-in (unset: unchanged), test only: the full layers' router weights times this scale, after
+                # the draws above. MUSE_BENCH_ROUTING calibrates its rho on the SLIDING router only, so at 1x8 the full
+                # router on the same rows reached 45 distinct experts where served full layers route ~38 (p50 38, mean
+                # 37.7, a served DFlash2 routing dump); a calibrated scale brings the full layers to ~38.
+                w.router = w.router * float(fs)
             if top_experts:
                 w.bias[LOCAL_EXPERTS - 1 :: LOCAL_EXPERTS] += 1.0
             self.weights[i] = w
@@ -489,6 +508,8 @@ def fill(model, case, seed):
     pool's keys before every row's window (SGLang may have reused those slots); the first
     and last attended cached key's V +-``EDGE_V``. The SWA map of every key. Random per
     rank: each holds its own two KV heads."""
+    global _ROUTING_MODEL
+    _ROUTING_MODEL = model  # (the opt-in served-like routing of ``inputs`` calibrates on its router)
     g = gen(model.dev, seed + 7919 * model.rank)
     # the kernel layers, full ones first (without ``ends``: FULL, SLIDING, the draws' order)
     layers = sorted(model.weights, key=lambda i: (not model.weights[i].full, i))
@@ -515,9 +536,75 @@ def fill(model, case, seed):
 
 
 def inputs(case, seed, dev):
-    """The step's residual rows (FP32) and attention input (BF16), the same on every rank."""
+    """The step's residual rows (FP32) and attention input (BF16), the same on every rank.
+
+    Opt-in ``MUSE_BENCH_ROUTING`` (unset: unchanged): served-like routing, see :func:`served_like_rows`."""
     g = gen(dev, seed)
-    return randn(g, case.rows, HIDDEN, dtype=F32), randn(g, case.rows, HIDDEN)
+    h, a = randn(g, case.rows, HIDDEN, dtype=F32), randn(g, case.rows, HIDDEN)
+    mode = os.environ.get("MUSE_BENCH_ROUTING", "")
+    return served_like_rows(case, h, a, mode) if mode else (h, a)
+
+
+# ---------------------------------------------------------------------------- served-like routing (opt-in)
+# The default rows are independent N(0, 1), so a verify's 8 rows route like 8 unrelated tokens: 16 rows x top-8 of
+# 256 reach ~103 distinct experts. A served verify's draft rows are consecutive tokens of one sequence and share
+# experts, so served launches carry less expert work than the bench. ``MUSE_BENCH_ROUTING`` mixes each request's rows
+# toward one shared base row, h_r = sqrt(rho) base + sqrt(1 - rho) h_r (a the same way; the router reads the residual
+# after attention, which the residual dominates):
+#   corr:RHO                   that rho for every case;
+#   distinct:8=N8,16=N16       per row count (verify rows of the launch), the rho whose layer-SLIDING router on
+#                              the mixed rows reaches ~N distinct experts (bisection; needs ``fill`` first);
+#   served:PATH                the same from a JSON {"8": N8, "16": N16} (distinct experts counted in a served dump).
+# Decode cases (one row a request) are unchanged: their rows are separate requests.
+_ROUTING_MODEL = None
+
+
+def _mix(case, t, rho):
+    q = case.q_len
+    rows = t.float().view(case.requests, q, -1)
+    base = rows[:, :1, :]
+    out = (rho ** 0.5) * base + ((1.0 - rho) ** 0.5) * rows
+    return out.view(case.rows, -1).to(t.dtype)
+
+
+def _distinct(case, h, layer):
+    w = _ROUTING_MODEL.weights[layer]
+    ids, _, _ = ref_route(w, ffn_input(w, h))
+    return int(torch.unique(ids).numel())
+
+
+def served_like_rows(case, h, a, mode):
+    if case.q_len == 1:
+        return h, a
+    kind, _, arg = mode.partition(":")
+    if kind == "corr":
+        rho = float(arg)
+    else:
+        if kind == "served":
+            import json
+
+            with open(arg) as f:
+                targets = {int(k): float(v) for k, v in json.load(f).items()}
+        elif kind == "distinct":
+            targets = {int(k): float(v) for k, v in (kv.split("=") for kv in arg.split(","))}
+        else:
+            raise ValueError(f"MUSE_BENCH_ROUTING: unknown mode {mode!r}")
+        if _ROUTING_MODEL is None:
+            raise RuntimeError("MUSE_BENCH_ROUTING=distinct/served needs fill(model, ...) before inputs()")
+        target = targets[case.rows]
+        lo, hi = 0.0, 1.0  # distinct falls as rho rises
+        for _ in range(20):
+            mid = (lo + hi) / 2
+            if _distinct(case, _mix(case, h, mid), SLIDING) > target:
+                lo = mid
+            else:
+                hi = mid
+        rho = (lo + hi) / 2
+    h2, a2 = _mix(case, h, rho), _mix(case, a, rho)
+    if _ROUTING_MODEL is not None and (not dist.is_initialized() or dist.get_rank() == 0):
+        print(f"[routing] {mode} rows={case.rows} rho={rho:.4f} layer-{SLIDING} distinct experts "
+              f"{_distinct(case, h2, SLIDING)} (default rows {_distinct(case, h, SLIDING)})", flush=True)
+    return h2, a2
 
 
 # ---------------------------------------------------------------------------- reference

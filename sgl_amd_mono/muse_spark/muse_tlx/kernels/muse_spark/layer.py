@@ -140,6 +140,18 @@ CODE_TASKS = 64
 # The code warm stage runs on CTAs 192 .. 255, which at that time only wait for qkvg's rows (sliding: merge and two
 # attn tasks; full: attn), so it does not delay qkvg and the gate on CTAs 0 .. 63.
 CODE_BASE = 192
+# [L2] LS8 (TLX_LS8=p/q): a sliding 1x8 launch that projects its own q | k | v runs the code warm as 56 tasks on
+# CTAs 200 .. 255 (7 a XCD), off attn CTAs 192 .. 193 (193 holds KV head 1's last split).
+LS8_L2 = os.environ.get("TLX_LS8", "0") in ("p", "q", "r", "o")
+# [L4] TLX_LS8=q: in that launch the launch's tokens are their own part (attention.own8_stage), 2 tasks on CTAs 160 ..
+# 161 (idle at entry), and merge weighs SPLITS + 1 parts in 32 slots (reorder class: check_layer cos).
+LS8_L4 = os.environ.get("TLX_LS8", "0") in ("q", "r", "o")
+# [OWN17] TLX_LS8=o: L4 on every chain-8 sliding launch of 8 or 16 rows, own or handed-on projection, so a request's
+# attention is the same alone (8 rows) and batched (16 rows). Own8's tasks (2 a request) take CTAs idle at entry: at 8
+# rows 160 .. 161; at 16 rows 226 .. 229 (past attn's 64 tasks on 162 .. 225; own: behind the code warm, whose CTAs
+# wait for qkvg's rows anyway; qnext: nothing before them; merge's 128 .. 255 follow).
+OWN17 = os.environ.get("TLX_LS8", "0") == "o"
+OWN8_BASE = {8: 160, 16: 226}
 # QN-C: in a launch that reads a handed-on projection (no qkvg stage) the attention tasks start at entry,
 # and code on CTAs 192 .. would run ahead of the sliding attention tasks on CTAs 192 .. 193. There the code stage runs
 # on CTAs 0 .. 63 (as Gluon's), ahead of their gate task, which merge waits for only after attention.
@@ -247,7 +259,17 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
         assert m.name == "merge" and m.base == MERGE_HALF, m
         attn = attn[:-1] + (Stage("merge", MERGE_HALF, m.base, reads=m.reads, writes=m.writes),
                             Stage("merge2", MERGE_HALF, m.base, reads=m.reads, writes=m.writes))
-    stages = ((Stage("code", CODE_TASKS, 0 if (QN_CODE0 and not own_qkvg) else CODE_BASE), ) + front + attn + moe_route.pre_stages(rows) +
+    l2 = LS8_L2 and not full and rows == 8 and chain == 8 and own_qkvg and not nq and not multi_req
+    o17 = OWN17 and not full and rows in OWN8_BASE and chain == 8 and not multi_req and ag == 1
+    if (l2 and LS8_L4) or o17:
+        # Right after attn (before merge, or merge and merge2 at 16 rows).
+        ai = [s.name for s in attn].index("attn") + 1
+        a_reads = [s for s in attn if s.name == "attn"][0].reads
+        attn = attn[:ai] + (Stage("own8", rows // chain * int(attention.KV_HEADS), OWN8_BASE[rows], reads=a_reads,
+                                  writes=("part", "lse")), ) + attn[ai:]
+    code = (Stage("code", 56, 200) if l2 else
+            Stage("code", CODE_TASKS, 0 if (QN_CODE0 and not own_qkvg) else CODE_BASE))
+    stages = ((code, ) + front + attn + moe_route.pre_stages(rows) +
               attn_tail.stages(_bases(rows, nq, "oproj", "tail"), rows) +
               moe_route.stages(_route_bases(rows, nq), rows) +
               moe_pool.stages(_bases(rows, nq, "pool"), rows) + moe_pool.warm_stages(_bases(rows, nq, "pool"), rows) +
@@ -306,6 +328,7 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
         code_warm.code_warm_stage(task, schedule.stage_tasks(PLAN, "code"), scratch, code_offset, code_quads)
     # KVW: the head tasks at entry (their input, the handed-on projection, is there at entry; layer_plan).
     KVW_K: tl.constexpr = schedule.has_region(PLAN, "kvw")
+    OWN8: tl.constexpr = schedule.has_stage(PLAN, "own8")  # [L4]
     if KVW_K:
         task, active = schedule.stage_task(PLAN, "head")
         if active:
@@ -363,7 +386,11 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
         attn_task, attn_rounds = schedule.stage_rounds(PLAN, "attn")
         for i in range(attn_rounds):
             attention.attn_stage(mb, attn_task + i * G, seq_len, page_table, table_stride, k_cache, v_cache, cos_sin,
-                                 proj_in, ROPE, OWN, SPLITS, WIN, KV_PAGE, MULTI, KVW_K)
+                                 proj_in, ROPE, OWN, SPLITS, WIN, KV_PAGE, MULTI, KVW_K, OWN8)
+    if OWN8:
+        task, active = schedule.stage_task(PLAN, "own8")
+        if active:
+            attention.own8_stage(mb, task, seq_len, cos_sin, k_cache, ROPE, KV_PAGE, SPLITS, proj_in, OWN, KVW_K)
     # The head tasks (the launch's k and v to the KV cache) run after the CTA's attention tasks: nothing in the launch
     # reads them (attention takes cached keys before the launch's first position, and the launch's own k and v from
     # the projection), and on a CTA that also holds an attention task a head task would hold it back until qkvg ends.
@@ -373,11 +400,18 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
             attention.head_stage(mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj_in, ROPE, OWN, KV_PAGE)
     task, active = schedule.stage_task(PLAN, "merge")
     if active:
-        attention.merge_stage(mb, task, SPLITS, seq_len, WIN, MULTI)
+        if OWN8:
+            attention.merge_stage(mb, task, 32, seq_len, WIN, MULTI, SPLITS + 1)
+        else:
+            attention.merge_stage(mb, task, SPLITS, seq_len, WIN, MULTI)
     if schedule.has_stage(PLAN, "merge2"):
         task, active = schedule.stage_task(PLAN, "merge2")
         if active:
-            attention.merge_stage(mb, schedule.stage_tasks(PLAN, "merge") + task, SPLITS, seq_len, WIN, MULTI)
+            if OWN8:
+                attention.merge_stage(mb, schedule.stage_tasks(PLAN, "merge") + task, 32, seq_len, WIN, MULTI,
+                                      SPLITS + 1)
+            else:
+                attention.merge_stage(mb, schedule.stage_tasks(PLAN, "merge") + task, SPLITS, seq_len, WIN, MULTI)
     if schedule.has_stage(PLAN, "routerpre"):
         # RE: the wrapped router tasks' weights and lg2 term, while these CTAs wait for z (oproj's input).
         task, active = schedule.stage_task(PLAN, "routerpre")

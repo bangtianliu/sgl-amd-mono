@@ -1632,3 +1632,89 @@ def merge_stage(mb, task, SPLITS: tl.constexpr, seq_len=None, WINDOW: tl.constex
     # Re-arm the part words this task read (their one reader), once every wave has read them.
     barrier()
     launch_mb.zs_rearm_pinned("part", row * PART_ROW_WORDS + part, ml)
+
+
+# [MGP] (stamps: at 16 rows the second merge round on CTAs 128 .. 255 is gate poll 0.84 / lse+part poll
+# 0.93 / math 1.27 / tail 0.17 us (full), on inputs that landed in round one). TLX_MGP=1, past 8 rows: one task a row
+# and pair of q heads of one KV head (2 p, 2 p + 1: GROUP is 8, so the same attn tasks wrote both), 8 tasks a row, one
+# round on CTAs 128 ... Both heads' gates poll in one round trip (it overlaps the attention wait, as merge's first
+# round's does); both heads' lse pairs and part words in one spin (:meth:`Mailbox.poll2_with_zs`). Each head's merge,
+# norm, gate and z put are :func:`merge_stage`'s, same layouts and order: exact.
+MGP_PER_ROW = tl.constexpr(int(MERGE_TASKS) // 2)
+
+
+@triton.jit
+def _merge_math(mb, got_p, got_l2, got_g, h, s, nr, live, CL: tl.constexpr, sl: tl.constexpr, cl: tl.constexpr):
+    """:func:`merge_stage`'s math of head ``h`` from its polled part words, lse payloads and gate words: the z put."""
+    got_l = tlx.require_layout(tl.reduce(got_l2, 1, _keep_first), sl)
+    if CL:
+        got_p = tl.where(live, got_p, 0)
+    lse = got_l.to(tl.float32, bitcast=True)
+    if CL:
+        lse = tl.where(s < nr, lse, float("-inf"))
+    top = tl.max(lse, axis=0)
+    w = tl.where(lse == float("-inf"), 0.0, tl.exp2(lse - top))
+    p = got_p.to(tl.float32, bitcast=True)
+    out = tl.sum(p * w[:, None], axis=0) / tl.sum(w, axis=0)
+    a = out.to(tl.bfloat16).to(tl.float32)
+    inv = tl.rsqrt(tl.sum(a * a, axis=0) / HEAD + EPS)
+    gate = tl.sum(got_g.to(tl.float32, bitcast=True), axis=1)
+    gate = tlx.require_layout(gate.to(tl.bfloat16).to(tl.float32), cl)
+    z = a * inv * mx.sigmoid(gate)
+    mx.put_bf16(mb, "z", h * (HEAD // 2), z)
+
+
+@triton.jit
+def merge_pair_stage(mb, task, SPLITS: tl.constexpr, seq_len=None, WINDOW: tl.constexpr = 0,
+                     MULTI: tl.constexpr = False, PARTS: tl.constexpr = 0):
+    """[MGP] Merge-pair task ``task``: q heads ``2 p`` and ``2 p + 1`` (``p = task % 8``) of row ``task // 8``, each
+    as :func:`merge_stage` computes it, with both heads' polls in one round trip each."""
+    row, pi, tok = schedule.row_task(mb.plan, task, MGP_PER_ROW)
+    launch_mb = mb  # part is a fixed region: its indices include the row
+    mb = mb.row(row)
+    h0 = 2 * pi
+    g = h0 // GROUP
+    hh0 = h0 % GROUP
+    NW: tl.constexpr = tlx.num_warps()
+    ml: tl.constexpr = _merge_layout(NW, [SPLITS, HEAD])
+    sl: tl.constexpr = slice_of(ml, 1)
+    cl: tl.constexpr = slice_of(ml, 0)
+    s = tlx.require_layout(tl.arange(0, SPLITS), sl)
+    CL: tl.constexpr = MULTI or PARTS > 0
+    if PARTS > 0:
+        # [L4] as merge_stage: the first PARTS slots are parts (attn's splits and own8's), the rest weigh 0.
+        nr = PARTS
+        sa = tl.minimum(tl.arange(0, SPLITS), nr - 1)
+        live = tlx.require_layout((tl.arange(0, SPLITS) < nr)[:, None] & (tl.arange(0, HEAD) >= 0)[None, :], ml)
+    elif MULTI:
+        _, n = _row_splits(seq_len, schedule.rows(mb.plan), SPLITS, WINDOW)
+        nr = tl.sum(tl.where(tl.arange(0, n.shape[0]) == row, n, 0), axis=0)
+        # Slots past the row's splits poll its last split's lse pair and part words again, and weigh 0.
+        sa = tl.minimum(tl.arange(0, SPLITS), nr - 1)
+        live = tlx.require_layout((tl.arange(0, SPLITS) < nr)[:, None] & (tl.arange(0, HEAD) >= 0)[None, :], ml)
+    else:
+        nr = SPLITS
+        sa = tl.arange(0, SPLITS)
+        live = tlx.require_layout((tl.arange(0, SPLITS) >= 0)[:, None] & (tl.arange(0, HEAD) >= 0)[None, :], ml)
+    part0 = tlx.require_layout(((sa[:, None] * KV_HEADS + g) * GROUP + hh0) * HEAD + tl.arange(0, HEAD)[None, :], ml)
+    part1 = tlx.require_layout(((sa[:, None] * KV_HEADS + g) * GROUP + hh0 + 1) * HEAD + tl.arange(0, HEAD)[None, :],
+                               ml)
+    gl2: tl.constexpr = _gate_layout(NW)
+    gate_at0 = tlx.require_layout(
+        tl.arange(0, 2)[None, :] * (QKVG - GATE_ROW) + h0 * HEAD + tl.arange(0, HEAD)[:, None], gl2)
+    gate_at1 = tlx.require_layout(
+        tl.arange(0, 2)[None, :] * (QKVG - GATE_ROW) + (h0 + 1) * HEAD + tl.arange(0, HEAD)[:, None], gl2)
+    # Both heads' gates (long published) in one round trip, first: it overlaps the attention wait.
+    got_g0, got_g1 = mb.poll_many(("gate", "gate"), (gate_at0, gate_at1),
+                                  (regs_per_thread(gl2), regs_per_thread(gl2)))
+    # Both heads' lse pairs and part words in one spin.
+    lse_at0 = tlx.require_layout((sa * Q_HEADS + h0)[:, None] + tl.zeros([SPLITS, HEAD], tl.int32), ml)
+    lse_at1 = tlx.require_layout((sa * Q_HEADS + h0 + 1)[:, None] + tl.zeros([SPLITS, HEAD], tl.int32), ml)
+    pbase = launch_mb._words("part") + row * PART_ROW_WORDS
+    got_p0, got_p1, got_l0, got_l1 = mb.poll2_with_zs("lse", lse_at0, lse_at1, pbase + part0, pbase + part1, ml, 1)
+    _merge_math(mb, got_p0, got_l0, got_g0, h0, s, nr, live, CL, sl, cl)
+    _merge_math(mb, got_p1, got_l1, got_g1, h0 + 1, s, nr, live, CL, sl, cl)
+    # Re-arm both heads' part words (their one reader), once every wave has read them.
+    barrier()
+    launch_mb.zs_rearm_pinned("part", row * PART_ROW_WORDS + part0, ml)
+    launch_mb.zs_rearm_pinned("part", row * PART_ROW_WORDS + part1, ml)

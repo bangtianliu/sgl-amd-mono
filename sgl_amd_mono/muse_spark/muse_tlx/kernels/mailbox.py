@@ -1091,6 +1091,95 @@ def _zs_pairs_poll_asm(P, REP, SCOPE):
 
 
 @triton.constexpr_function
+def _zs_pairs_poll2_asm(P, REP, SCOPE):
+    """[MGP] :func:`_zs_pairs_poll_asm` of two groups (two heads' words and pairs, one shape and layout) in one spin,
+    one round trip: every load of both groups issues before one ``vmcnt`` wait, and a retry re-loads only the words and
+    pairs still missing. The same lines as :func:`_zs_pairs_poll_asm` over ``2 P`` words and ``2 P`` pairs.
+
+    Operands (pack = P): outputs the words of group 0 then 1 $0.. (=&v i32, 2 tensors), the pairs $2P.. (=&v i64,
+    2 tensors), then ``_zs_pairs_aux(P)`` i64 outputs whose registers $4P.. hold tmp (=&v), acc and the saved EXEC
+    (=&s), then retries (=&s i32); inputs the word pointers (2 tensors), the pair pointers (2) and the tag (2 copies)."""
+    P = int(P)
+    A = _zs_pairs_aux(P)
+    REP = [int(r) for r in REP] + [int(r) + P for r in REP]
+    Q = 2 * P
+    cache = _POLL_CACHE[SCOPE]
+    words = [f"${k}" for k in range(Q)]
+    pairs = [f"${Q + k}" for k in range(Q)]
+    tmp, acc, save, retries = f"${2 * Q}", f"${2 * Q + 1}", f"${2 * Q + 2}", f"${2 * Q + A * P}"
+    i = 2 * Q + (A + 1) * P
+    wptrs = [f"${i + k}" for k in range(Q)]
+    pptrs = [f"${i + Q + k}" for k in range(Q)]
+    tags = [f"${i + 2 * Q + k}" for k in range(Q)]
+    reps = [k for k in range(Q) if REP[k] == k]
+    lines = [f"s_mov_b32 {retries}, 0"]
+    lines += [f"global_load_dword {w}, {a}, off sc0 sc1" for w, a in zip(words, wptrs)]
+    lines += [f"global_load_dwordx2 {pairs[k]}, {pptrs[k]}, off {cache}" for k in reps]
+    lines += ["1:", "s_waitcnt vmcnt(0)", f"s_mov_b64 {acc}, 0"]
+    for w in words:
+        lines += [f"v_cmp_eq_u32 vcc, 0, {w}", f"s_or_b64 {acc}, {acc}, vcc"]
+    for k in reps:
+        lines += [f"v_lshrrev_b64 {tmp}, 32, {pairs[k]}", f"v_cmp_ne_u64 vcc, {tags[k]}, {tmp}",
+                  f"s_or_b64 {acc}, {acc}, vcc"]
+    lines += [f"s_cmp_eq_u64 {acc}, 0", "s_cbranch_scc1 2f"]
+    lines += [
+        f"s_add_u32 {retries}, {retries}, 1",
+        f"s_cmp_gt_u32 {retries}, {MAX_RETRIES}",
+        "s_cbranch_scc1 3f",
+        "s_sleep 1",
+        f"s_mov_b64 {save}, exec",
+    ]
+    for w, a in zip(words, wptrs):
+        lines += [
+            f"v_cmp_eq_u32 vcc, 0, {w}",
+            f"s_and_b64 exec, {save}, vcc",
+            f"global_load_dword {w}, {a}, off sc0 sc1",
+            f"s_mov_b64 exec, {save}",
+        ]
+    for k in reps:
+        lines += [
+            f"v_lshrrev_b64 {tmp}, 32, {pairs[k]}",
+            f"v_cmp_ne_u64 vcc, {tags[k]}, {tmp}",
+            f"s_and_b64 exec, {save}, vcc",
+            f"global_load_dwordx2 {pairs[k]}, {pptrs[k]}, off {cache}",
+            f"s_mov_b64 exec, {save}",
+        ]
+    lines += ["s_branch 1b", "3:", "s_trap 2", "2:"]
+    lines += [f"v_lshrrev_b64 {pairs[k]}, 0, {pairs[REP[k]]}" for k in range(Q) if REP[k] != k]
+    return "\n".join(lines)
+
+
+@triton.constexpr_function
+def _zs_pairs_poll2_constraints(P):
+    P = int(P)
+    A = _zs_pairs_aux(P)
+    outs = ["=&v"] * (4 * P) + ["=&v"] + ["=&s"] * (A * P - 1) + ["=&s"] * P
+    return ",".join(outs + ["v"] * (6 * P)) + ",~{vcc},~{scc}"
+
+
+@triton.constexpr_function
+def _zs_pairs_poll2_dtypes(P):
+    return (tl.int32, tl.int32, tl.int64, tl.int64) + (tl.int64, ) * _zs_pairs_aux(P) + (tl.int32, )
+
+
+@triton.jit
+def _zs_pairs_poll2_pinned(word_ptrs0, word_ptrs1, pair_ptrs0, pair_ptrs1, tag, SCOPE: tl.constexpr,
+                           LAYOUT: tl.constexpr, DIM: tl.constexpr):
+    """[MGP] :func:`_zs_pairs_poll_pinned` of two groups in one spin (:func:`_zs_pairs_poll2_asm`). Returns (group 0's
+    words decoded, group 1's, group 0's payloads, group 1's)."""
+    shape: tl.constexpr = word_ptrs0.shape
+    P: tl.constexpr = elems(LAYOUT, shape)
+    REP: tl.constexpr = _bcast_reps(LAYOUT, shape, DIM)
+    tag64 = pin((tag.to(tl.int64) & 0xFFFFFFFF) + tl.zeros(shape, tl.int64), LAYOUT)
+    out = asm_multi(_zs_pairs_poll2_asm(P, REP, SCOPE), _zs_pairs_poll2_constraints(P),
+                    [pin(word_ptrs0, LAYOUT), pin(word_ptrs1, LAYOUT), pin(pair_ptrs0, LAYOUT),
+                     pin(pair_ptrs1, LAYOUT), tag64, tag64],
+                    dtype=_zs_pairs_poll2_dtypes(P), is_pure=False, pack=P)
+    return (pin(out[0], LAYOUT) ^ -1, pin(out[1], LAYOUT) ^ -1, _payload(pin(out[2], LAYOUT)),
+            _payload(pin(out[3], LAYOUT)))
+
+
+@triton.constexpr_function
 def _zs_pairs_aux(P):
     """The i64 outputs that hold :func:`_zs_pairs_poll_asm`'s tmp, acc and saved EXEC (3 registers, P an output)."""
     return -(-3 // int(P))
@@ -1471,6 +1560,15 @@ class Mailbox:
         as for :meth:`zs_poll_pinned`."""
         return _zs_pairs_poll_pinned(word_ptrs, self.scratch + self._base(region) + index, self.tag,
                                      _scope(self.plan, region), LAYOUT, DIM)
+
+    @triton.jit
+    def poll2_with_zs(self, region: tl.constexpr, index0, index1, word_ptrs0, word_ptrs1, LAYOUT: tl.constexpr,
+                      DIM: tl.constexpr):
+        """[MGP] :meth:`poll_with_zs` of two groups (index / word pointers 0 and 1, one shape) in one spin, one
+        round trip. Returns (words 0, words 1, payloads 0, payloads 1)."""
+        base = self.scratch + self._base(region)
+        return _zs_pairs_poll2_pinned(word_ptrs0, word_ptrs1, base + index0, base + index1, self.tag,
+                                      _scope(self.plan, region), LAYOUT, DIM)
 
     @triton.jit
     def zs_poll2_rows(self, region: tl.constexpr, index, DELTA: tl.constexpr, LAYOUT: tl.constexpr):

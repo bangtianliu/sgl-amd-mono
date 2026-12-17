@@ -277,6 +277,14 @@ MERGE_HALF = 128
 # on CTAs 0 .. 127, after their gate task, in parallel with merge on 128 .. 255. The cost OP avoided: oproj's w_o
 # stream on CTAs 0 .. 127 starts after their merge2 task. The same tasks on other CTAs: exact.
 MG2 = os.environ.get("TLX_MG2", "0") == "1"
+# [MGP] TLX_MGP=1: past 8 rows merge runs as one stage "mergep" of 8 tasks a row (a pair of q
+# heads of one KV head a task, attention.merge_pair_stage) on CTAs 128 .., one round, instead of merge / merge2 (OP) or
+# one wrapping stage. Verify launches only (chain 8: the served c=2 2x8; in the ISA, chain-1 16-row full launches,
+# 128 splits a KV head, spill 10-20 VGPRs with both heads' parts in one spin). With own8 (sliding 2x8) the pair task
+# takes the own8 part slot as merge_stage does (32 slots, SPLITS + 1 parts).
+# Same math per head: exact. Rows <= 8: untouched.
+# [MGP-F] TLX_MGP=2: full layers only. Sliding 2x8 keeps merge + merge2 + own8 (its oproj is w_o-bound).
+MGP = os.environ.get("TLX_MGP", "0")
 
 
 # QN-A: AOG on the launches that read or hand on a projection too (qnext). Without it a qnext consumer's
@@ -386,6 +394,12 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
         a_reads = [s for s in attn if s.name == "attn"][0].reads
         attn = attn[:ai] + (Stage("own8", rows // chain * int(attention.KV_HEADS), OWN8_BASE[rows], reads=a_reads,
                                   writes=("part", "lse")), ) + attn[ai:]
+    if MGP in ("1", "2") and rows > 8 and chain == 8 and (full or MGP == "1"):
+        mi = [x.name for x in attn].index("merge")
+        m = attn[mi]
+        assert m.base == MERGE_HALF and all(x.name in ("merge", "merge2") for x in attn[mi:]), attn
+        attn = attn[:mi] + (Stage("mergep", int(attention.MGP_PER_ROW) * rows, MERGE_HALF, reads=m.reads,
+                                  writes=m.writes), )
     code = (Stage("code", 56, 200) if l2 else
             Stage("code", CODE_TASKS, 0 if (QN_CODE0 and not own_qkvg) else CODE_BASE))
     if CWG == 2 and kvw and not full and abases["head"] == CWG_HEAD_BASE:
@@ -609,12 +623,20 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
         task, active = schedule.stage_task(PLAN, "head")
         if active:
             attention.head_stage(mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj_in, ROPE, OWN, KV_PAGE)
-    task, active = schedule.stage_task(PLAN, "merge")
-    if active:
-        if OWN8:
-            attention.merge_stage(mb, task, 32, seq_len, WIN, MULTI, SPLITS + 1)
-        else:
-            attention.merge_stage(mb, task, SPLITS, seq_len, WIN, MULTI)
+    if schedule.has_stage(PLAN, "merge"):
+        task, active = schedule.stage_task(PLAN, "merge")
+        if active:
+            if OWN8:
+                attention.merge_stage(mb, task, 32, seq_len, WIN, MULTI, SPLITS + 1)
+            else:
+                attention.merge_stage(mb, task, SPLITS, seq_len, WIN, MULTI)
+    if schedule.has_stage(PLAN, "mergep"):  # [MGP]
+        task, active = schedule.stage_task(PLAN, "mergep")
+        if active:
+            if OWN8:
+                attention.merge_pair_stage(mb, task, 32, seq_len, WIN, MULTI, SPLITS + 1)
+            else:
+                attention.merge_pair_stage(mb, task, SPLITS, seq_len, WIN, MULTI)
     if schedule.has_stage(PLAN, "merge2"):
         task, active = schedule.stage_task(PLAN, "merge2")
         if active:

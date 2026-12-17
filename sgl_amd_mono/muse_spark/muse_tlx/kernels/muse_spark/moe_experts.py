@@ -35,6 +35,7 @@ from triton.experimental.gluon.language.amd.cdna4 import get_mfma_scale_layout
 from .. import mx, schedule
 from .._tlx import asm_multi, barrier, in_layout_of, lanes, shared, utlx, where_in_layout
 from ..glayouts import G, local_load, pin
+from .dims import ro3
 
 TOP_K = tl.constexpr(8)
 EXPERTS = tl.constexpr(256)
@@ -59,6 +60,7 @@ EX2_BLOCKS = tl.constexpr(1)
 EX2_GATHER = tl.constexpr(8)
 EX2_TAIL = tl.constexpr(2)  # [EW2] ex2's short second batch (slots), just past 64 distinct experts
 OWNED_OUT = tl.constexpr(512)
+RZ_SLOT_WORDS = tl.constexpr(8 * 8 * 4096 // 2)  # [RO3] moe_tail's ``rz`` words a slot: WORLD * TOP_K * POOLED / 2
 RZ_ROW_WORDS = tl.constexpr(8 * 8 * 512 // 2)  # [TR1b] moe_tail's ``rz`` words a row: WORLD * TOP_K * OWNED_OUT / 2
 PRE_EPS = tl.constexpr(1e-5)
 POOLED = tl.constexpr(4096)
@@ -256,6 +258,9 @@ L_EP = tl.constexpr(G(gl.BlockedLayout([1, 2], [16, 4], [1, NW], [0, 1])))
 _EP3 = gl.BlockedLayout([1, 1, 2], [16, 4, 1], [1, NW, 1], [2, 0, 1])
 L_EP3 = tl.constexpr(G(_EP3))
 L_EP2 = tl.constexpr(G(gl.SliceLayout(2, _EP3)))
+# [RO3] ex2's [M_DUP, BLOCK_N // 4] word pairs with rows 2 w, 2 w + 1 in wave w (32 lanes a row): a wave's (or a
+# half-wave's) pairs go to one row owner.
+L_RO3 = tl.constexpr(G(gl.BlockedLayout([1, 1], [2, 32], [NW, 1], [1, 0])))
 
 
 @triton.constexpr_function
@@ -1701,13 +1706,35 @@ def _ex2_compute_picked(mb, task, loads, a, picks_smem, k: tl.constexpr, RANK: t
     even, odd = tl.split(pin(tl.reshape(word, [M_DUP, BLOCK_N // 4, 2]), L_EP3))
     # [ex2bc] (c) The slot's row picks loaded from LDS straight into [M_DUP, 1] of the store layout (a transposed
     # view), not loaded as a row and converted.
-    pick2 = local_load(tlx.local_trans(tlx.local_slice(picks_smem, [k, 0], [1, M_DUP]), (1, 0)), L_EP2)
-    mm2 = ar(M_DUP, _sl(1, L_EP2))[:, None]
-    p2 = ar(BLOCK_N // 4, _sl(0, L_EP2))[None, :]
-    at2 = (tl.minimum(mm2, schedule.rows(mb.plan) - 1) * RZ_ROW_WORDS + ((RANK * TOP_K + pick2) * OWNED_OUT + col) // 2 +
-           2 * p2)
-    mask2 = pin(tl.broadcast_to((pick2 >= 0) & (p2 >= 0), [M_DUP, BLOCK_N // 4]), L_EP2)
-    mb.zs_put2_peer_pinned("rz", owner, pin(at2, L_EP2), pin(even, L_EP2), pin(odd, L_EP2), L_EP2, mask=mask2)
+    if ro3(schedule.rows(mb.plan)):
+        _ex2_put_ro3(mb, blk, even, odd, picks_smem, k, RANK)
+    else:
+        pick2 = local_load(tlx.local_trans(tlx.local_slice(picks_smem, [k, 0], [1, M_DUP]), (1, 0)), L_EP2)
+        mm2 = ar(M_DUP, _sl(1, L_EP2))[:, None]
+        p2 = ar(BLOCK_N // 4, _sl(0, L_EP2))[None, :]
+        at2 = (tl.minimum(mm2, schedule.rows(mb.plan) - 1) * RZ_ROW_WORDS + ((RANK * TOP_K + pick2) * OWNED_OUT + col) // 2 +
+               2 * p2)
+        mask2 = pin(tl.broadcast_to((pick2 >= 0) & (p2 >= 0), [M_DUP, BLOCK_N // 4]), L_EP2)
+        mb.zs_put2_peer_pinned("rz", owner, pin(at2, L_EP2), pin(even, L_EP2), pin(odd, L_EP2), L_EP2, mask=mask2)
+
+
+@triton.jit
+def _ex2_put_ro3(mb, blk, even, odd, picks_smem, k: tl.constexpr, RANK: tl.constexpr):
+    """[RO3] Put ex2's word pairs of slot ``k`` (``even`` / ``odd`` in L_EP2) to each row's owner, rank
+    ``row // (rows / 8)``, at ``rz`` [slot row % (rows / 8)][this rank][pick][pooled column pair]: re-laid out to L_RO3
+    (an LDS round trip) so a wave's lanes share a row, then one dwordx2 a lane to the lane's owner."""
+    R: tl.constexpr = schedule.rows(mb.plan)
+    RPO: tl.constexpr = R // 8
+    ev = cvt(even, L_RO3)
+    od = cvt(odd, L_RO3)
+    pick = local_load(tlx.local_trans(tlx.local_slice(picks_smem, [k, 0], [1, M_DUP]), (1, 0)), L_RO3)
+    mm = ar(M_DUP, _sl(1, L_RO3))[:, None]
+    p = ar(BLOCK_N // 4, _sl(0, L_RO3))[None, :]
+    row = tl.minimum(mm, R - 1)
+    owner = pin(tl.broadcast_to(row // RPO, [M_DUP, BLOCK_N // 4]), L_RO3)
+    at = pin((row % RPO) * RZ_SLOT_WORDS + ((RANK * TOP_K + pick) * POOLED + blk * BLOCK_N) // 2 + 2 * p, L_RO3)
+    mask = pin(tl.broadcast_to((pick >= 0) & (p >= 0), [M_DUP, BLOCK_N // 4]), L_RO3)
+    mb.zs_put2_lanes_pinned("rz", owner, at, ev, od, L_RO3, mask=mask)
 
 
 @triton.jit

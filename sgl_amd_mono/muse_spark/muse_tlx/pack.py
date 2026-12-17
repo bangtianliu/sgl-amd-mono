@@ -129,8 +129,9 @@ def pack_layer(
             pre_exp_gain=_gain(
                 moe.pre_expert_norm, i, "pre_expert_norm", copies
             ).contiguous(),  # fmt: skip
+            # [RO3] all pooled columns (a row owner combines them all); else the owned ones.
             pen_gain=_gain(moe.post_expert_norm, i, "post_expert_norm", copies)[
-                pool_own
+                slice(None) if int(os.environ.get("TLX_RO3", "0")) else pool_own
             ].contiguous(),  # fmt: skip
             post=bf16_tiles(moe.post_expert_proj.weight.data[own]),
             post_gain=_gain(

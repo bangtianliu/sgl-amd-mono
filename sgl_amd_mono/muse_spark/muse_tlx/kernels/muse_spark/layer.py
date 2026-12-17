@@ -494,7 +494,7 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
             moe_route.router_stage(mb, task, router_w, pre_gain, h_in, alpha1, beta1, RANK, 2)
     task, active = schedule.stage_task(PLAN, "topk")
     if active:
-        moe_route.topk_stage(mb, task, router_bias)
+        moe_route.topk_stage(mb, task, router_bias, BF16_EXPERTS)
     task, active = schedule.stage_task(PLAN, "pool")
     if active:
         moe_pool.pool_stage(mb, task, w_pool, RANK)

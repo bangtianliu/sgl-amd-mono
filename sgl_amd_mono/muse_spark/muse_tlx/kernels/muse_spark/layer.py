@@ -83,6 +83,17 @@ WIDE = {"router": 192, "topk": 192, "pool": 208, "xq": 160, "xb": 160, "comb": 1
 # their qnext weights before the out task (the kernel body).
 QN_WIDE = os.environ.get("TLX_QN_WIDE", "1") == "1"
 QN_WIDE_K = tl.constexpr(QN_WIDE)  # the kernel reads this copy (Triton globals must be constexpr)
+# [MWG] TLX_MWG=1: MWT only when the launch's union holds more than MWG_MIN experts. Up to 64 every CTA's ex2 ends
+# together and the warm lands on the rz / ss3 / comb1 hand-offs (U = 64: -0.33 hot, -1.61 after a 32 MB write with MWT
+# off); past 64 the second ex2 batch on CTAs 0 .. 63 hides it and its next-front gain stays (U = 67: +1.1 hot with it).
+# Warm loads only, so exact either way. The count is wave-uniform (every CTA builds the same union).
+MWG_K = tl.constexpr(os.environ.get("TLX_MWG", "0") == "1")
+MWG_MIN = tl.constexpr(64)
+# [MWR] TLX_MWR=1: MWG plus a relocation. Up to MWG_MIN experts the warm moves off the unpool CTAs (where it
+# pushed unpool / out by up to its own ~2.6 us) to the other 128 CTAs (2x8: 192 .. 255 and 0 .. 63), after their unpool
+# and before out: they idle there (U = 64: comb1 end ~86 / 89 us, out ~94.5). Past MWG_MIN it stays where it is (hidden
+# behind the second ex2 batch on CTAs 0 .. 63, which are then the late ones). Warm loads only, so exact either way.
+MWR_K = tl.constexpr(os.environ.get("TLX_MWR", "0") == "1")
 WIDE_NEXT_EXR = (0, 4)
 # KVW: past 8 rows a launch that reads a handed-on projection (qnext, not own) runs its head tasks at entry, on
 # CTAs whose first task is not attention (a sliding layer: the idle CTAs 128 ..; a full layer: 64 .., ahead of their
@@ -508,6 +519,8 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
     # MWT: the next layer's q | k | v rows into the MALL (w_next), on the unpool CTAs between ex2 and unpool.
     if schedule.has_stage(PLAN, "mw"):
         task, active = schedule.stage_task(PLAN, "mw")
+        if MWG_K or MWR_K:
+            active = active & (union[3] > MWG_MIN)
         if active:
             qkvg.mw_stage(task, w_next, scratch, layer < 0)
     task, active = schedule.stage_task(PLAN, "comb1")
@@ -516,6 +529,16 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
     task, active = schedule.stage_task(PLAN, "unpool")
     if active:
         moe_tail.unpool_stages(mb, task, w_post, post_gain, alpha2, beta2, RANK)
+    if MWR_K:
+        if schedule.has_stage(PLAN, "mw"):
+            # [MWR] the CTAs past the mw stage's tasks (counted from its base) take its tasks, one each, at <= MWG_MIN
+            MWN: tl.constexpr = schedule.stage_tasks(PLAN, "mw")
+            MWR_G: tl.constexpr = schedule.grid(PLAN)
+            tl.static_assert(MWR_G - MWN >= MWN, "MWR: fewer spare CTAs than mw tasks")
+            r_task, r_active = schedule.stage_task(PLAN, "mw")
+            r_task = r_task - MWN
+            if (r_task >= 0) & (r_task < MWN) & (union[3] <= MWG_MIN):
+                qkvg.mw_stage(r_task, w_next, scratch, layer < 0)
     task, active = schedule.stage_task(PLAN, "out")
     OPR: tl.constexpr = schedule.stage_tasks(PLAN, "out") // schedule.rows(PLAN)
     if schedule.has_stage(PLAN, "qnext") and schedule.rows(PLAN) > 8 and QN_WIDE_K:

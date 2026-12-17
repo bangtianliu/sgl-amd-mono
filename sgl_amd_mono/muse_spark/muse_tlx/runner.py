@@ -188,6 +188,8 @@ FINAL_NORM_IN_LAUNCH = False
 # F2': the last launch's ``a_out`` is the final norm of bf16(h'') (``moe_tail.out_stage``, WHOLE_ROWS 2): SGLang's
 # ``_final_norm`` math in the launch, its sum of squares in another order; not the torch norm after it
 F2P = os.environ.get("SGLANG_AMD_MONO_MUSE_TLX_F2P", "0") == "1"
+# MWT switch (host only): TLX_MWT=0 passes no ``warm_next``, so no launch plans the "mw" stage (default 1: as before)
+MWT = os.environ.get("TLX_MWT", "1") == "1"
 # the kernels' input-norm eps (``moe_tail.PRE_EPS``): the final norm folds in only with it
 _KERNEL_PRE_EPS = 1e-5
 
@@ -659,6 +661,10 @@ class MuseTlxRunner:
         attn_ops, moe_ops = ops
         # MWT: a launch with a next kernel layer (part rows out) warms that layer's q | k | v rows into the MALL
         nxt = None if whole or nxt_qkvg else self.layers.get(i + 1)
+        if nxt is not None and not getattr(self, "_mwt_logged", False):
+            # a one-time log of TLX_MWT: the first launch that has a next layer says whether it plans the mw stage
+            self._mwt_logged = True
+            logger.info("MWT %s layer=%d rank=%d", "on: warm_next passed (mw stage planned)" if MWT else "off: no warm_next (no mw stage)", i, self.rank)  # fmt: skip
         if (not own or nxt_qkvg) and self._proj is None:
             self._proj = torch.zeros(2, CHAIN_ROWS, PROJ_WORDS, dtype=torch.int32, device=self.device)
         return layer.launch_layer(
@@ -672,7 +678,7 @@ class MuseTlxRunner:
             compile_only,
             multi_req=None,  # the per-kind mode (layer.served_multi_req)
             kv_page=self.kv[1], window=self.kv[2],
-            warm_next=None if nxt is None else nxt.qkvg,
+            warm_next=None if (nxt is None or not MWT) else nxt.qkvg,
         )  # fmt: skip
 
     def _layers_of(self, key: tuple) -> list:

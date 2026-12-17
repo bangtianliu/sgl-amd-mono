@@ -137,6 +137,28 @@ WORLD = tl.constexpr(8)
 # EX1_PAIR_ORDER, the X1P tail groups last), gathered after a pre-poll of their hints, only as many as the lane has.
 # The same words, products and puts, so the values are the same bit for bit.
 H1R_K = tl.constexpr(os.environ.get("TLX_H1R", "0") == "1")
+# [PKC] TLX_PKC=1: fewer layout conversions in ex2's head (the gather's picks block), ex2-only code. (1) The picks
+# compare takes one union conversion less: owner and slot as one value (the slot, or -1 off an owner), so the hit is
+# one compare. (2) Each position-row's poll offset and routed flag travel as one value (the offset, or -offset - 1 off
+# a routed row) into the h1 word and scale layouts: two conversions instead of six. The same picks, offsets and
+# masks: bit-exact. Measured head on MI350X: compare 1.4 us (12 s_barrier), conversions 2.1 us.
+PKC = tl.constexpr(os.environ.get("TLX_PKC", "0") == "1")
+# [RPV] TLX_RPV=1 (with H1R, past LT_ROWS rows): ex1's epilogue takes an item's [M_DUP] row picks straight from the
+# slot table's reduced row (one cross-warp reduction an item, shared by the words' and the scale bytes' layouts)
+# instead of 16 scalar extractions a call and four calls a tile. The same integers, so the same puts bit for bit.
+# TLX_RPV=3: no layout conversion in ex1's loop: before ex1's xq wait the union's table goes once to TW (picks in a
+# thread's registers and 8 lanes, rows on the lanes and warps of L_W8's rows; each entry packed with its pick's owner
+# expert, :func:`ex1_rpv_union`), so an item's row is a warp-local reduction already in L_W8's row layout; the scale
+# bytes' puts use L_W8 too (the same words, addresses and masks). ex2's gather reads the packed table (one copy live).
+# TLX_RPV=4: as 3, the packed table in LDS ([rows, picks], stored once before ex1's xq wait), loaded each epilogue in
+# _twt_layout (L_W8 with 16 picks a thread: a lane-local reduction into L_W8's rows); ex2's gather loads it too, so no
+# register copy of the table stays live across ex1.
+# TLX_RPV=5: as 4, but ex2 reads a register copy of the packed table, loaded once right after ex1's tile loop and
+# followed by one CTA barrier (:func:`ex2_rpv_union`): ex2 never reads the table's LDS, and no wave starts ex2's LDS
+# writes (some of which reuse ex1's A operand and weight ring) while another wave is still in ex1. The copy lives from
+# ex1's end into ex2's head only, not across ex1. RPV4 faulted (HSA exception) at U = 70 on MI350X; RPV5 is the fix.
+# TLX_RPV=2: one scalar decomposition (:func:`_row_picks`) an item, shared by both layouts (no layout conversion).
+RPV_K = tl.constexpr(int(os.environ.get("TLX_RPV", "0") or 0))
 PEERS = ("rr", )
 FIXED = ()
 
@@ -156,6 +178,31 @@ def h1r(rows):
     """[H1R] Whether h1 is slot-major (and ex2's second batch by readiness) at ``rows`` rows (as :func:`_h1r`, the
     host's copy: the kernel's dependency hash takes no plain function)."""
     return bool(H1R_K) and int(rows) > int(LT_ROWS)
+
+
+@triton.constexpr_function
+def rpv(rows):
+    """[RPV] Whether ex1's epilogue takes its row picks as vectors (:func:`_row_vec`) at ``rows`` rows."""
+    return int(RPV_K) if (bool(H1R_K) and int(rows) > int(LT_ROWS)) else 0
+
+
+@triton.constexpr_function
+def _tw_layout(RP):
+    """[RPV3] ``[128 picks, RP rows]``: 16 picks a thread x 8 lanes; rows on lanes 8 .. 63 and the warps, as
+    ``_sl(1, L_W8)`` holds ``M_DUP`` rows (its reduction over picks: in a warp, already in that layout)."""
+    return _b([16, 1], [8, 8], [1, NW], [0, 1])
+
+
+@triton.constexpr_function
+def _twt_layout(NP):
+    """[RPV4] ``[16 rows, NP picks]``: L_W8 with 16 picks a thread (rows on lanes 8 .. 63 and the warps)."""
+    return _b([1, int(NP) // 8], [8, 8], [NW, 1], [1, 0])
+
+
+@triton.constexpr_function
+def _s2_layout(mode):
+    """[RPV3] ex1's scale-byte puts' layout: ``L_W8`` (as the words' picks) with RPV 3 or 4, else ``L_S2``."""
+    return L_W8.value if int(mode) >= 3 else L_S2.value
 
 
 @triton.constexpr_function
@@ -606,6 +653,91 @@ def _row_picks(union, expert, R: tl.constexpr):
     return picks
 
 
+@triton.jit
+def _row_vec(union, expert):
+    """[RPV] ``[RP]`` (the table's row axis, every row in each thread): row ``r``'s pick of ``expert``, or -1 (the
+    ``row`` :func:`_row_picks` reduces before its scalar extraction)."""
+    ids, owner, _, _, table = union
+    RP: tl.constexpr = table.shape[1]
+    TL: tl.constexpr = _table_layout(RP)
+    mine = cvt(ids, _sl(1, TL))
+    own = cvt(owner, _sl(1, TL))
+    hit = ((own > 0) & (mine == expert))[:, None]
+    return tl.max(tl.where(hit, table, -1), axis=0)
+
+
+@triton.jit
+def _picks_of(row, R: tl.constexpr, L: tl.constexpr):
+    """[RPV] ``[M_DUP]`` in ``L`` from :func:`_row_vec`'s ``row``: :func:`_ex1_picks`'s values (rows past ``R``: -1)."""
+    tl.static_assert(row.shape[0] == M_DUP, "RPV: the table's padded rows are the MFMA rows")
+    m = ar(M_DUP, L)
+    return tl.where(m < R, cvt(row, L), -1)
+
+
+@triton.jit
+def ex1_rpv_union(union):
+    """[RPV3] The union with its table in :func:`_tw_layout`, each entry ``(pick + 1) << 16 | key`` (key: the pick's
+    expert if it owns it, else 511, which matches no expert nor -1)."""
+    ids, owner, slot, count, table = union
+    NP: tl.constexpr = table.shape[0]
+    RP: tl.constexpr = table.shape[1]
+    tl.static_assert(NP == 128 and RP == M_DUP, "RPV3: 16 rows of 8 picks")
+    TW: tl.constexpr = _tw_layout(RP)
+    key = cvt(tl.where(owner > 0, ids, 511), _sl(1, TW))
+    w = pin(((cvt(table, TW) + 1) << 16) | pin(tl.broadcast_to(key[:, None], [NP, RP]), TW), TW)
+    if RPV_K >= 4:
+        # [RPV4] [rows, picks] in LDS, once; every wave's stores visible before ex1's first load
+        tsm = tlx.local_view(tlx.local_alloc((RP, NP), tl.int32, 1), 0)
+        tlx.local_store(tsm, cvt(tl.trans(w), _twt_layout(NP)))
+        barrier()
+        return ids, owner, slot, count, tsm
+    else:
+        return ids, owner, slot, count, w
+
+
+@triton.jit
+def _rows_t(union):
+    """[RPV4] The packed table ``[rows, picks]`` from LDS in :func:`_twt_layout`."""
+    tsm = union[4]
+    return local_load(tsm, _twt_layout(tsm.shape[1]))
+
+
+@triton.jit
+def ex2_rpv_union(union):
+    """[RPV5] After ex1's tile loop: the packed table from LDS into registers (``_twt_layout``), then a CTA barrier;
+    ex2 reads only this copy."""
+    wt = _rows_t(union)
+    barrier()
+    return union[0], union[1], union[2], union[3], wt
+
+
+@triton.jit
+def _row_vec4(wt, expert):
+    """[RPV4] :func:`_row_vec3` from :func:`_rows_t`: ``[M_DUP]`` in ``_sl(1, _twt_layout)`` (``_sl(1, L_W8)``)."""
+    TT: tl.constexpr = _twt_layout(wt.shape[1])
+    hit = pin((wt & 0xFFFF) == expert, TT)
+    return tl.max(pin(tl.where(hit, (wt >> 16) - 1, -1), TT), axis=1)
+
+
+@triton.jit
+def _row_vec3(union, expert):
+    """[RPV3] :func:`_row_vec` from :func:`ex1_rpv_union`'s packed table, in ``_sl(0, TW)`` (``_sl(1, L_W8)``'s rows)."""
+    w = union[4]
+    TW: tl.constexpr = _tw_layout(w.shape[1])
+    hit = pin((w & 0xFFFF) == expert, TW)
+    return tl.max(pin(tl.where(hit, (w >> 16) - 1, -1), TW), axis=0)
+
+
+@triton.jit
+def _picks_in(picks, R: tl.constexpr, L: tl.constexpr):
+    """[RPV] :func:`_ex1_picks` from :func:`_row_picks`'s ``picks`` (the same assembly)."""
+    m = ar(M_DUP, L)
+    k = pin(tl.full([M_DUP], -1, tl.int32), L)
+    for r in tl.static_range(R):
+        k = where_in_layout(m == r, picks[r], k)
+    return k
+
+
 # ---------------------------------------------------------------------------------------------------- MFMA
 @triton.jit
 def _w_offset(w_expert_off, k_pack, n_col, n_phys):
@@ -999,8 +1131,41 @@ def _ex1_epilogue(mb, union, q, ea, ja, eb, jb, sa=None, sb=None):
     packed, scales = _quantize_tile(inter)
     WPI: tl.constexpr = ITEM_N // 16  # h1 words an item (32 FP4 values)
     words = cvt(_words(packed), L_W8)  # [M_DUP, 2 WPI]: item a's words, then item b's
-    ka = pin(_ex1_picks(union, ea, R, _sl(1, L_W8))[:, None], L_W8)
-    kb = pin(_ex1_picks(union, eb, R, _sl(1, L_W8))[:, None], L_W8)
+    LS: tl.constexpr = _s2_layout(rpv(R))
+    if rpv(R) >= 4:
+        # [RPV4] the table from LDS once, each item's row: a lane-local reduction in L_W8's rows
+        wt = _rows_t(union)
+        m4 = ar(M_DUP, _sl(1, L_W8))
+        ka = pin(tl.where(m4 < R, cvt(_row_vec4(wt, ea), _sl(1, L_W8)), -1)[:, None], L_W8)
+        kb = pin(tl.where(m4 < R, cvt(_row_vec4(wt, eb), _sl(1, L_W8)), -1)[:, None], L_W8)
+        ka2 = ka
+        kb2 = kb
+    elif rpv(R) == 3:
+        # [RPV3] each item's row: a warp-local reduction, in L_W8's rows; the scale puts take the same picks
+        m3 = ar(M_DUP, _sl(1, L_W8))
+        ka = pin(tl.where(m3 < R, cvt(_row_vec3(union, ea), _sl(1, L_W8)), -1)[:, None], L_W8)
+        kb = pin(tl.where(m3 < R, cvt(_row_vec3(union, eb), _sl(1, L_W8)), -1)[:, None], L_W8)
+        ka2 = ka
+        kb2 = kb
+    elif rpv(R) == 2:
+        # [RPV2] each item's picks once, both layouts' from them now
+        pa = _row_picks(union, ea, R)
+        pb = _row_picks(union, eb, R)
+        ka = pin(_picks_in(pa, R, _sl(1, L_W8))[:, None], L_W8)
+        kb = pin(_picks_in(pb, R, _sl(1, L_W8))[:, None], L_W8)
+        ka2 = pin(_picks_in(pa, R, _sl(1, L_S2))[:, None], L_S2)
+        kb2 = pin(_picks_in(pb, R, _sl(1, L_S2))[:, None], L_S2)
+    elif rpv(R) == 1:
+        # [RPV] each item's row once, both layouts' picks from it now (the row dies here)
+        rowa = _row_vec(union, ea)
+        rowb = _row_vec(union, eb)
+        ka = pin(_picks_of(rowa, R, _sl(1, L_W8))[:, None], L_W8)
+        kb = pin(_picks_of(rowb, R, _sl(1, L_W8))[:, None], L_W8)
+        ka2 = pin(_picks_of(rowa, R, _sl(1, L_S2))[:, None], L_S2)
+        kb2 = pin(_picks_of(rowb, R, _sl(1, L_S2))[:, None], L_S2)
+    else:
+        ka = pin(_ex1_picks(union, ea, R, _sl(1, L_W8))[:, None], L_W8)
+        kb = pin(_ex1_picks(union, eb, R, _sl(1, L_W8))[:, None], L_W8)
     m = pin(ar(M_DUP, _sl(1, L_W8))[:, None], L_W8)
     c = pin(ar(2 * WPI, _sl(0, L_W8))[None, :], L_W8)
     hb = pin(c >= WPI, L_W8)
@@ -1020,28 +1185,29 @@ def _ex1_epilogue(mb, union, q, ea, ja, eb, jb, sa=None, sb=None):
     else:
         at = pin(k * H1_WORDS + tl.where(hb, jb * WPI + c - WPI, ja * WPI + c), L_W8)
         mb.put("h1", pin(pin(mb.row_offset(m), L_W8) + at, L_W8), words, mask=pin(k >= 0, L_W8))
-    sc = cvt(scales.to(tl.int32), L_S2)  # [M_DUP, 2]: item a's scale byte, item b's
-    ka2 = pin(_ex1_picks(union, ea, R, _sl(1, L_S2))[:, None], L_S2)
-    kb2 = pin(_ex1_picks(union, eb, R, _sl(1, L_S2))[:, None], L_S2)
-    m2 = pin(ar(M_DUP, _sl(1, L_S2))[:, None], L_S2)
-    c2 = pin(ar(2, _sl(0, L_S2))[None, :], L_S2)
-    hb2 = pin(c2 > 0, L_S2)
-    k2 = pin(tl.where(hb2, kb2, ka2), L_S2)
+    sc = cvt(scales.to(tl.int32), LS)  # [M_DUP, 2]: item a's scale byte, item b's
+    if rpv(R) == 0:
+        ka2 = pin(_ex1_picks(union, ea, R, _sl(1, LS))[:, None], LS)
+        kb2 = pin(_ex1_picks(union, eb, R, _sl(1, LS))[:, None], LS)
+    m2 = pin(ar(M_DUP, _sl(1, LS))[:, None], LS)
+    c2 = pin(ar(2, _sl(0, LS))[None, :], LS)
+    hb2 = pin(c2 > 0, LS)
+    k2 = pin(tl.where(hb2, kb2, ka2), LS)
     if h1r(R):
-        base2 = pin(where_in_layout(hb2, _h1s_base(mb, sb), _h1s_base(mb, sa)), L_S2)
-        at2 = pin(base2 + m2 * H1_WORDS + INTER // 8 + where_in_layout(hb2, jb, ja), L_S2)
-        mb.put("h1", at2, sc, mask=pin(k2 >= 0, L_S2))
+        base2 = pin(where_in_layout(hb2, _h1s_base(mb, sb), _h1s_base(mb, sa)), LS)
+        at2 = pin(base2 + m2 * H1_WORDS + INTER // 8 + where_in_layout(hb2, jb, ja), LS)
+        mb.put("h1", at2, sc, mask=pin(k2 >= 0, LS))
         # [H1R] The items' ready hints (after their data puts; a throttle only: ex2 still polls every pair): one pair
         # an item, at h1f of its slot's row, (slot % LANES) NB64 + block; only second-batch slots (>= 64), the only
         # ones ex2 pre-polls.
-        s2 = pin(where_in_layout(hb2, sb, sa), L_S2)
-        e2 = pin(tl.broadcast_to(where_in_layout(hb2, eb, ea), [M_DUP, 2]), L_S2)
+        s2 = pin(where_in_layout(hb2, sb, sa), LS)
+        e2 = pin(tl.broadcast_to(where_in_layout(hb2, eb, ea), [M_DUP, 2]), LS)
         hat = pin(tl.broadcast_to(mb.row_offset(tl.maximum(s2, 0) // LANES) + (tl.maximum(s2, 0) % LANES) * NB64 +
-                                  where_in_layout(hb2, jb, ja), [M_DUP, 2]), L_S2)
-        mb.put("h1f", hat, pin(tl.full([M_DUP, 2], 1, tl.int32), L_S2), mask=pin((m2 == 0) & (e2 >= 0) & (s2 >= EX2_GATHER * LANES), L_S2))
+                                  where_in_layout(hb2, jb, ja), [M_DUP, 2]), LS)
+        mb.put("h1f", hat, pin(tl.full([M_DUP, 2], 1, tl.int32), LS), mask=pin((m2 == 0) & (e2 >= 0) & (s2 >= EX2_GATHER * LANES), LS))
     else:
-        at2 = pin(k2 * H1_WORDS + INTER // 8 + where_in_layout(hb2, jb, ja), L_S2)
-        mb.put("h1", pin(pin(mb.row_offset(m2), L_S2) + at2, L_S2), sc, mask=pin(k2 >= 0, L_S2))
+        at2 = pin(k2 * H1_WORDS + INTER // 8 + where_in_layout(hb2, jb, ja), LS)
+        mb.put("h1", pin(pin(mb.row_offset(m2), LS) + at2, LS), sc, mask=pin(k2 >= 0, LS))
 
 
 @triton.jit
@@ -1675,6 +1841,12 @@ def _ex2_gather_lane(mb, union, lane, S: tl.constexpr, KEEP_PICKS: tl.constexpr,
     R: tl.constexpr = schedule.rows(mb.plan)
     RP: tl.constexpr = _next_pow2(R)
     ids, owner, slot, count, table = union
+    if rpv(R) == 4:
+        table = tlx.local_trans(union[4])  # [RPV4] the packed table's LDS buffer as [picks, rows] (loaded below)
+    elif rpv(R) == 5:
+        table = (tl.trans(table) >> 16) - 1  # [RPV5] ex2_rpv_union's register copy ([rows, picks]): its pick
+    elif rpv(R) == 3:
+        table = (table >> 16) - 1  # [RPV3] ex1_rpv_union's packed table: its pick
     L3: tl.constexpr = _l3(RP)
     PLs: tl.constexpr = _sl(0, _sl(2, L3))
     NP: tl.constexpr = table.shape[0]
@@ -1689,10 +1861,21 @@ def _ex2_gather_lane(mb, union, lane, S: tl.constexpr, KEEP_PICKS: tl.constexpr,
     else:
         want = pin(tl.broadcast_to(lane + (K0 + j) * LANES, SH), L3)
         want = pin(where_in_layout(want < count, want, lane), L3)
-    own = pin(tl.broadcast_to(cvt(owner, PLs)[None, :, None], SH), L3)
-    mine = pin(tl.broadcast_to(cvt(slot, PLs)[None, :, None], SH), L3)
-    t3 = pin(tl.broadcast_to(cvt(table, _sl(0, L3))[None, :, :], SH), L3)
-    hit = pin((own > 0) & (mine == want), L3)
+    if PKC:
+        # [PKC] owner and slot as one value: the slot of an owner pick, else -1 (``want`` >= 0 never matches it)
+        meta = pin(tl.broadcast_to(cvt(tl.where(owner > 0, slot, -1), PLs)[None, :, None], SH), L3)
+    else:
+        own = pin(tl.broadcast_to(cvt(owner, PLs)[None, :, None], SH), L3)
+        mine = pin(tl.broadcast_to(cvt(slot, PLs)[None, :, None], SH), L3)
+    if rpv(R) == 4:
+        # [RPV4] straight from LDS in the compare's layout (no conversion), then its pick
+        t3 = pin(tl.broadcast_to(((local_load(table, _sl(0, L3)) >> 16) - 1)[None, :, :], SH), L3)
+    else:
+        t3 = pin(tl.broadcast_to(cvt(table, _sl(0, L3))[None, :, :], SH), L3)
+    if PKC:
+        hit = pin(meta == want, L3)
+    else:
+        hit = pin((own > 0) & (mine == want), L3)  # (after t3, as before PKC: flags off is the same IR)
     TP: tl.constexpr = _sl(1, L3)
     picks = pin(tl.max(pin(tl.where(hit, t3, -1), L3), axis=1), TP)  # [S, RP]
     if KEEP_PICKS:
@@ -1727,34 +1910,58 @@ def _ex2_gather_lane(mb, union, lane, S: tl.constexpr, KEEP_PICKS: tl.constexpr,
     SH_S: tl.constexpr = [S, RP, NB64]
     v = pin(tl.broadcast_to(ar(INTER // 8, _sl(0, _sl(1, WL)))[None, None, :], SH_W), WL)
     b = pin(tl.broadcast_to(ar(NB64, _sl(0, _sl(1, SL)))[None, None, :], SH_S), SL)
-    row_w = pin(tl.broadcast_to(cvt(row, _sl(2, WL))[:, :, None], SH_W), WL)
-    pick_w = pin(tl.broadcast_to(cvt(pick, _sl(2, WL))[:, :, None], SH_W), WL)
-    routed_w = pin(tl.broadcast_to(cvt(routed.to(tl.int32), _sl(2, WL))[:, :, None], SH_W), WL) > 0
-    row_s = pin(tl.broadcast_to(cvt(row, _sl(2, SL))[:, :, None], SH_S), SL)
-    pick_s = pin(tl.broadcast_to(cvt(pick, _sl(2, SL))[:, :, None], SH_S), SL)
-    routed_s = pin(tl.broadcast_to(cvt(routed.to(tl.int32), _sl(2, SL))[:, :, None], SH_S), SL) > 0
-    if h1r(R):
-        # [H1R] Slot-major: position j's slot block (a scalar base a slot), row ``row`` in it.
-        # [S, RP]: the slot of each position (``want`` without its NP axis: no cross-lane reduction)
-        jj = pin(tl.broadcast_to(ar(S, _sl(1, TP))[:, None], [S, RP]), TP)
-        sw = pin(lane + (K0 + jj) * LANES, TP)
-        sw = pin(where_in_layout(sw < count, sw, lane), TP)
-        hb_w = pin(tl.broadcast_to(cvt(_h1s_base(mb, sw), _sl(2, WL))[:, :, None], SH_W), WL)
-        hb_s = pin(tl.broadcast_to(cvt(_h1s_base(mb, sw), _sl(2, SL))[:, :, None], SH_S), SL)
-        if K0 > 0:
-            # [H1R] Second-batch slots finish last (the X1P tail): wave 0 spins on their items' hints first (up to
-            # 64: 4 slots' 16 items), so the wide poll below is not re-issued against unfinished slots.
+    if PKC:
+        # [PKC] each position-row's poll offset (as below), routed rows as is, others as -offset - 1: one value into
+        # each of the two poll layouts
+        if h1r(R):
+            jj = pin(tl.broadcast_to(ar(S, _sl(1, TP))[:, None], [S, RP]), TP)
+            sw = pin(lane + (K0 + jj) * LANES, TP)
+            sw = pin(where_in_layout(sw < count, sw, lane), TP)
+            off = pin(_h1s_base(mb, sw) + row * H1_WORDS, TP)
+        else:
+            off = pin(mb.row_offset(row) + pick * H1_WORDS, TP)
+        enc = pin(tl.where(routed, off, -off - 1), TP)
+        enc_w = pin(tl.broadcast_to(cvt(enc, _sl(2, WL))[:, :, None], SH_W), WL)
+        enc_s = pin(tl.broadcast_to(cvt(enc, _sl(2, SL))[:, :, None], SH_S), SL)
+        routed_w = pin(enc_w >= 0, WL)
+        routed_s = pin(enc_s >= 0, SL)
+        if h1r(R) and K0 > 0:
+            # [H1R] as below: the second batch's hint pre-poll first
             i = lanes()
             hs = (lane + (K0 + tl.minimum(i // NB64, S - 1)) * LANES)
-            # A position past the launch's slots waits on the batch's first slot (64 + lane, always one here, and
-            # hinted: hints are put for second-batch slots only).
             hs = tl.where(hs < count, hs, lane + K0 * LANES)
             mb.pre_poll("h1f", mb.row_offset(hs // LANES) + (hs % LANES) * NB64 + i % NB64)
-        got = mb.poll_pinned("h1", hb_w + row_w * H1_WORDS + v, WL)
-        sc = mb.poll_pinned("h1", hb_s + row_s * H1_WORDS + INTER // 8 + b, SL)
+        got = mb.poll_pinned("h1", pin(tl.where(routed_w, enc_w, -enc_w - 1), WL) + v, WL)
+        sc = mb.poll_pinned("h1", pin(tl.where(routed_s, enc_s, -enc_s - 1), SL) + INTER // 8 + b, SL)
     else:
-        got = mb.poll_pinned("h1", mb.row_offset(row_w) + pick_w * H1_WORDS + v, WL)
-        sc = mb.poll_pinned("h1", mb.row_offset(row_s) + pick_s * H1_WORDS + INTER // 8 + b, SL)
+        row_w = pin(tl.broadcast_to(cvt(row, _sl(2, WL))[:, :, None], SH_W), WL)
+        pick_w = pin(tl.broadcast_to(cvt(pick, _sl(2, WL))[:, :, None], SH_W), WL)
+        routed_w = pin(tl.broadcast_to(cvt(routed.to(tl.int32), _sl(2, WL))[:, :, None], SH_W), WL) > 0
+        row_s = pin(tl.broadcast_to(cvt(row, _sl(2, SL))[:, :, None], SH_S), SL)
+        pick_s = pin(tl.broadcast_to(cvt(pick, _sl(2, SL))[:, :, None], SH_S), SL)
+        routed_s = pin(tl.broadcast_to(cvt(routed.to(tl.int32), _sl(2, SL))[:, :, None], SH_S), SL) > 0
+        if h1r(R):
+            # [H1R] Slot-major: position j's slot block (a scalar base a slot), row ``row`` in it.
+            # [S, RP]: the slot of each position (``want`` without its NP axis: no cross-lane reduction)
+            jj = pin(tl.broadcast_to(ar(S, _sl(1, TP))[:, None], [S, RP]), TP)
+            sw = pin(lane + (K0 + jj) * LANES, TP)
+            sw = pin(where_in_layout(sw < count, sw, lane), TP)
+            hb_w = pin(tl.broadcast_to(cvt(_h1s_base(mb, sw), _sl(2, WL))[:, :, None], SH_W), WL)
+            hb_s = pin(tl.broadcast_to(cvt(_h1s_base(mb, sw), _sl(2, SL))[:, :, None], SH_S), SL)
+            if K0 > 0:
+                # [H1R] Second-batch slots finish last (the X1P tail): wave 0 spins on their items' hints first (up to
+                # 64: 4 slots' 16 items), so the wide poll below is not re-issued against unfinished slots.
+                i = lanes()
+                hs = (lane + (K0 + tl.minimum(i // NB64, S - 1)) * LANES)
+                # A position past the launch's slots waits on the batch's first slot (64 + lane, always one here, and
+                # hinted: hints are put for second-batch slots only).
+                hs = tl.where(hs < count, hs, lane + K0 * LANES)
+                mb.pre_poll("h1f", mb.row_offset(hs // LANES) + (hs % LANES) * NB64 + i % NB64)
+            got = mb.poll_pinned("h1", hb_w + row_w * H1_WORDS + v, WL)
+            sc = mb.poll_pinned("h1", hb_s + row_s * H1_WORDS + INTER // 8 + b, SL)
+        else:
+            got = mb.poll_pinned("h1", mb.row_offset(row_w) + pick_w * H1_WORDS + v, WL)
+            sc = mb.poll_pinned("h1", mb.row_offset(row_s) + pick_s * H1_WORDS + INTER // 8 + b, SL)
     got = pin(tl.where(routed_w, got, 0), WL)
     sc = pin(tl.where(routed_s, sc, 0), SL)
     got = pin(tl.broadcast_to(tl.expand_dims(got, 1), [S, D, RP, INTER // 8]), W4)

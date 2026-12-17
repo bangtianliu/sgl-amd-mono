@@ -595,9 +595,13 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
             if PX2L:
                 # [PX2] past 64 distinct experts: the short second batches' picks and h1 offsets, in the xq wait
                 px2b = moe_experts.ex2_px2_prep(mb, union, task2)
+            if moe_experts.rpv(schedule.rows(PLAN)) >= 3:
+                union = moe_experts.ex1_rpv_union(union)  # [RPV3] the table once to ex1's row layout (ex2 reads it)
             a1 = moe_experts.ex1_xq(mb)
             if active1:
                 moe_experts.ex1_stage(mb, task1, a1, union, first1, w13, w13s, s13_we, s13_se, s13_lin, s13_nb)
+            if moe_experts.rpv(schedule.rows(PLAN)) == 5:
+                union = moe_experts.ex2_rpv_union(union)  # [RPV5] ex2's register copy of the table, then a barrier
         loads2 = moe_experts.ex2_issue(mb, task2, active2, e2, w2, w2s, s2_we, s2_se, s2_lin, s2_nb)
         if active2:
             if moe_experts.PKE and moe_experts.slr(schedule.rows(PLAN)) and schedule.rows(PLAN) > moe_experts.KSPLIT_ROWS:

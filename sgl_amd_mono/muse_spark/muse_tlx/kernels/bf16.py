@@ -32,6 +32,10 @@ from .glayouts import blocked, pin, sliced
 # [PXL] TLX_PXL=1: load_word_rows (the pool's xin) loads its words straight into LDS (direct-to-LDS
 # buffer loads) instead of into VGPRs and then a ds_write pass. The same words in the same LDS places: bit-exact.
 PXL = tl.constexpr(os.environ.get("TLX_PXL", "0") == "1")
+# [UPX4] TLX_UPX4=1: load_rows_zs' two-group round trip (rows 16, CMB1) as 4 consecutive words a thread, loaded past
+# the caches (global_load_dwordx4 sc0 sc1, one a quad) in one zero-sentinel spin: a lane re-loads only its quads with a
+# word still 0 (no CTA reduce, no barrier; the same words, the same decode: bit-exact). Off: the same IR as before.
+UPX4 = tl.constexpr(os.environ.get("TLX_UPX4", "0") == "1")
 
 KITER = tl.constexpr(32)  # K values per MFMA
 
@@ -319,7 +323,18 @@ def load_rows_zs(mb, region: tl.constexpr, at0, ROW_WORDS: tl.constexpr, KS: tl.
     pair = tl.minimum(at, KS // 2 - 1)
     words = _word_rows_smem(RP, KP)
     row = tl.minimum(p // (KP * 16), R - 1)
-    if JOIN2 and RP // G == 2:
+    if UPX4 and JOIN2 and RP // G == 2 and KS // 2 == KP * 16:
+        # [UPX4] Both groups in one round trip, 4 consecutive words a thread, one dwordx4 a quad; a lane re-loads
+        # only its quads with a word still 0 (every word of a row exists: no clamp).
+        tl.static_assert(R == RP)
+        tl.static_assert(ROW_WORDS % 4 == 0)
+        L4: tl.constexpr = blocked([4], [64], [tlx.num_warps()], [0])
+        p4 = pin(tl.arange(0, G * KP * 16), L4)
+        i0 = pin(tl.multiple_of(at0, 4) + (p4 // (KP * 16)) * ROW_WORDS + p4 % (KP * 16), L4)
+        got, more = mb.zs_poll2_rows_x4(region, i0, G * ROW_WORDS, L4)
+        _store_word_rows(words, got, 0, G, RP, KP)
+        _store_word_rows(words, more, 1, G, RP, KP)
+    elif JOIN2 and RP // G == 2:
         # As load_rows' [CMB1] path: group 1's words are group 0's plus G rows, from a second uniform base.
         tl.static_assert(R == RP)
         got, more = mb.zs_poll2_rows(region, at0 + row * ROW_WORDS + pair, G * ROW_WORDS, LANES)

@@ -35,7 +35,7 @@ from triton.experimental.gluon.language.amd.cdna4 import get_mfma_scale_layout
 from .. import mx, schedule
 from .._tlx import asm_multi, barrier, in_layout_of, lanes, shared, utlx, where_in_layout
 from ..glayouts import G, local_load, pin
-from .dims import ro3
+from .dims import ro3, ro3d
 
 TOP_K = tl.constexpr(8)
 EXPERTS = tl.constexpr(256)
@@ -1780,7 +1780,9 @@ def _ex2_compute_picked(mb, task, loads, a, picks_smem, k: tl.constexpr, RANK: t
     even, odd = tl.split(pin(tl.reshape(word, [M_DUP, BLOCK_N // 4, 2]), L_EP3))
     # [ex2bc] (c) The slot's row picks loaded from LDS straight into [M_DUP, 1] of the store layout (a transposed
     # view), not loaded as a row and converted.
-    if ro3(schedule.rows(mb.plan)):
+    if ro3d(schedule.rows(mb.plan)):
+        _ex2_put_ro3d(mb, blk, even, odd, picks_smem, k, RANK)
+    elif ro3(schedule.rows(mb.plan)):
         _ex2_put_ro3(mb, blk, even, odd, picks_smem, k, RANK)
     else:
         pick2 = local_load(tlx.local_trans(tlx.local_slice(picks_smem, [k, 0], [1, M_DUP]), (1, 0)), L_EP2)
@@ -1790,6 +1792,23 @@ def _ex2_compute_picked(mb, task, loads, a, picks_smem, k: tl.constexpr, RANK: t
                2 * p2)
         mask2 = pin(tl.broadcast_to((pick2 >= 0) & (p2 >= 0), [M_DUP, BLOCK_N // 4]), L_EP2)
         mb.zs_put2_peer_pinned("rz", owner, pin(at2, L_EP2), pin(even, L_EP2), pin(odd, L_EP2), L_EP2, mask=mask2)
+
+
+@triton.jit
+def _ex2_put_ro3d(mb, blk, even, odd, picks_smem, k: tl.constexpr, RANK: tl.constexpr):
+    """[RO3D] :func:`_ex2_put_ro3` without the re-layout: the pairs stay in L_EP2 (a wave's lanes hold all 16 rows),
+    and each lane puts its one dwordx2 to its own row's owner (``zs_put2_lanes_pinned``: per-lane peers). Same words,
+    same ``rz`` addresses."""
+    R: tl.constexpr = schedule.rows(mb.plan)
+    RPO: tl.constexpr = R // 8
+    pick = local_load(tlx.local_trans(tlx.local_slice(picks_smem, [k, 0], [1, M_DUP]), (1, 0)), L_EP2)
+    mm = ar(M_DUP, _sl(1, L_EP2))[:, None]
+    p = ar(BLOCK_N // 4, _sl(0, L_EP2))[None, :]
+    row = tl.minimum(mm, R - 1)
+    owner = pin(tl.broadcast_to(row // RPO, [M_DUP, BLOCK_N // 4]), L_EP2)
+    at = pin((row % RPO) * RZ_SLOT_WORDS + ((RANK * TOP_K + pick) * POOLED + blk * BLOCK_N) // 2 + 2 * p, L_EP2)
+    mask = pin(tl.broadcast_to((pick >= 0) & (p >= 0), [M_DUP, BLOCK_N // 4]), L_EP2)
+    mb.zs_put2_lanes_pinned("rz", owner, at, pin(even, L_EP2), pin(odd, L_EP2), L_EP2, mask=mask)
 
 
 @triton.jit

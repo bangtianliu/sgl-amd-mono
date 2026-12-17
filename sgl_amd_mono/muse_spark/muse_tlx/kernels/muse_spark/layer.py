@@ -117,6 +117,10 @@ KVW = os.environ.get("TLX_KVW", "1") == "1"
 CMV = os.environ.get("TLX_CMV", "0") == "1"
 CMV_BASE = int(os.environ.get("TLX_CMV_BASE", "192"))  # CMV2: 128 (lanes 4 .. 5; lane 4 has ~0.8 us slack in full layers with LS2)
 KVW_HEAD_BASE = {False: 128, True: 64}  # by full
+# [OUTN] TLX_OUTN=1: past 8 rows with qnext, out's 128 tasks on comb's CTAs (192 .. 255, 0 .. 63), not 96 .. 223:
+# there 96 of them follow an unpool task, and out's first poll (vmcnt) waits for that task's 8 system-scope ffz puts.
+# The cost: out now precedes qnext on 128 of qnext's 160 CTAs.
+OUTN = os.environ.get("TLX_OUTN", "0") == "1"
 
 
 def _bases(rows: int, next_qkvg: bool, *names: str) -> dict[str, int]:
@@ -127,6 +131,8 @@ def _bases(rows: int, next_qkvg: bool, *names: str) -> dict[str, int]:
         table = {**table, "comb": CMV_BASE}
     if rows > 8:
         table = {**table, **WIDE}
+        if next_qkvg and OUTN:
+            table = {**table, "out": 192}
         if next_qkvg and QN_WIDE:
             table = {**table, "exr": WIDE_NEXT_EXR[0]}
     return {name: table[name] for name in names}

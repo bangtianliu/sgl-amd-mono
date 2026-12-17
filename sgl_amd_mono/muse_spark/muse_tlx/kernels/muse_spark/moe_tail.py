@@ -29,6 +29,8 @@ Notes:
 
 from __future__ import annotations
 
+import os
+
 import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
@@ -38,8 +40,11 @@ from .._tlx import asm_void, barrier, fma_in_layout, next_pow2, utlx
 from ..glayouts import blocked, convert, pin, sliced
 from ..plan import Stage, placement
 from .attn_tail import OWNED, TAIL_COLS, TAIL_TASKS
-from .dims import HIDDEN, RO3, WORLD, ro3
+from .dims import HIDDEN, RO3, RO3B, RW16, WORLD, ro3
 from .moe_pool import POOLED, pairs_layout
+
+# [CMB1] TLX_CMB1=1: unpool polls its two cmb row groups (16 rows: 8 a task, 4 a group) in one asm, one round trip.
+CMB1 = tl.constexpr(os.environ.get("TLX_CMB1", "0") == "1")
 
 EP_LOCAL_EXPERTS = tl.constexpr(32)  # BF16 EP experts (moe_ep): expert e runs on rank e // 32
 
@@ -164,6 +169,12 @@ def comb_stages(mb, task, pen_gain, RANK: tl.constexpr, EP: tl.constexpr = False
         c += RANK * OWNED_OUT  # [RO3] pen_gain holds all pooled columns
     gain_lo = tl.load(pen_gain + c)
     gain_hi = tl.load(pen_gain + c + 1)
+    # [RW16] the same hoist on the column-owner path past 8 rows (not EP).
+    HOIST: tl.constexpr = (RO and RO3B) or (RW16 and (not RO) and (not EP) and schedule.rows(mb.plan) > 8)
+    if HOIST:
+        # [RO3b] The route weights (published before the MoE stages) polled now: the round trip overlaps the rz wait.
+        LW: tl.constexpr = blocked([1], [64], [nw], [0])
+        got_w = mb.poll_scoped("route", pin(TOP_K + tl.arange(0, TOP_K), LW), "system", LW)
     if not RO:
         # [RO3] topk re-arms the row's sums instead (moe_route.topk_stage): a rank no longer combines every row.
         _rearm_sums(launch_mb, row, task)
@@ -215,7 +226,8 @@ def comb_stages(mb, task, pen_gain, RANK: tl.constexpr, EP: tl.constexpr = False
     LANES: tl.constexpr = blocked([1], [64], [nw], [0])
     # Two polls at system scope (``ss3`` is a peer region; their layouts differ). The route weights (published
     # before the launch's MoE stages) go first, so the second round trip is not after the wait for the peers' sums.
-    got_w = mb.poll_scoped("route", pin(TOP_K + tl.arange(0, TOP_K), LANES), "system", LANES)
+    if not HOIST:
+        got_w = mb.poll_scoped("route", pin(TOP_K + tl.arange(0, TOP_K), LANES), "system", LANES)
     got_s = mb.poll_scoped("ss3", pin(rt * TOP_K + kt, tl_), "system", tl_)
     total = tl.sum(got_s.to(tl.float32, bitcast=True), axis=0)  # [8 routes]
     inv = tl.rsqrt(total / POOLED + POST_EPS)
@@ -444,7 +456,7 @@ def unpool_stages(mb, task, w, post_gain, alpha, beta, RANK: tl.constexpr):
     if R > 1:
         # Past one row every wave of many CTAs polls several whole rows: one wave spins on hints first.
         mb.row(R - 1).pre_poll_spread("cmb", POOLED // 2)
-    x_smem = bf16.load_rows(mb, "cmb", 0, POOLED, R)
+    x_smem = bf16.load_rows(mb, "cmb", 0, POOLED, R, CMB1)
     out = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)  # [RP, 16]
     RP: tl.constexpr = out.shape[0]
     # split needs a pair's two values in one thread.

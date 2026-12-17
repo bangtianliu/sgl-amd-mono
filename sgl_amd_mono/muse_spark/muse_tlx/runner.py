@@ -181,6 +181,9 @@ PROJ_WORDS = 2560
 # F1a: a step's row lengths, write slots, multi-request page tables and the first launch's
 # owned columns in one kernel (``step_prep``), not 9 to 11 torch kernels; the same integers
 STEP_PREP = True
+# [TLF] tail-local formation (kernels/muse_spark/attn_tail.TLF): whole residual rows between launches
+TLF = os.environ.get("TLX_TLF", "0") == "1"
+TLF_ROWS = 8  # [TLF8] as kernels/muse_spark/attn_tail.TLF_ROWS: launches of more rows keep owned columns
 # F2: the last launch's own normed output (its ``a_out``: the final norm, fp32 residual,
 # the norm's gain and eps as an inner layer's) is the final hidden state, not SGLang's
 # torch norm of the residual rounded to bf16 first (``_final_norm``). Not bit-exact with it.
@@ -437,6 +440,8 @@ class MuseTlxRunner:
             f32, bf16, dev = torch.float32, torch.bfloat16, self.device
             # ping-pong by layer parity: a launch's outputs never alias its inputs
             self._own = torch.zeros(2, CHAIN_ROWS, OWNED, dtype=f32, device=dev)
+            # [TLF] whole residual rows between kernel launches (every rank forms u itself, attn_tail.TLF)
+            self._whole = torch.zeros(2, CHAIN_ROWS, HIDDEN, dtype=f32, device=dev) if TLF else None
             self._attn = torch.zeros(2, CHAIN_ROWS, HIDDEN, dtype=bf16, device=dev)
             from sgl_amd_mono.common.peer import PeerBuffer
 
@@ -737,7 +742,7 @@ class MuseTlxRunner:
             h=stand_in(torch.float32), a=stand_in(torch.bfloat16), seq_len=stand_in(torch.int32),
             slot=stand_in(torch.int32), page_table=stand_in(torch.int32), table_stride=stride,
             k_cache=k_cache, v_cache=v_cache, h_out=stand_in(torch.float32),
-            a_out=stand_in(torch.bfloat16), experts=experts,
+            a_out=stand_in(torch.bfloat16), experts=experts, tlf=TLF and rows <= TLF_ROWS,
         )  # fmt: skip
         # the tap's stand-in: bf16, a row stride and a slot column that are multiples of 16 like
         # the served aux's (captures x HIDDEN, slot x HIDDEN)
@@ -772,7 +777,7 @@ class MuseTlxRunner:
         if self.fault_skip():
             return
         w = self.layers[i]
-        self._call(i, full=w.full, rows=rows, chain=chain, whole=whole, ops=w.kernel_args(**operands), compile_only=False, tap=tap, tap_slot=tap_slot, own=own, nxt_qkvg=nq)  # fmt: skip
+        self._call(i, full=w.full, rows=rows, chain=chain, whole=whole, ops=w.kernel_args(**operands, tlf=TLF and rows <= TLF_ROWS), compile_only=False, tap=tap, tap_slot=tap_slot, own=own, nxt_qkvg=nq)  # fmt: skip
 
     def fault_skip(self) -> bool:
         """Count a launch; whether the fail-stop test hook skips it: on the armed rank,
@@ -1023,6 +1028,13 @@ class MuseTlxRunner:
         # first launch ``step_prep`` slices them (``STEP_PREP``)
         h = self._owned if self._owned is not None else self._own[(i + 1) & 1, :rows]
         prep_h = STEP_PREP and self._ops is None and self._owned is None
+        tlf = TLF and rows <= TLF_ROWS
+        if tlf:
+            # [TLF] whole rows in: the previous launch's, the stream itself (a step's first launch), or a copy of
+            # the stream when this launch writes the stream (the outputs never alias the inputs)
+            prep_h = False
+            if self._owned is None:
+                h = self._whole[(i + 1) & 1, :rows] if whole_rows(i, self.kernel_layers, CHECK and not capturing()) else stream
         seq_len, slot_full, slot_swa, (table_full, table_swa, stride) = self._step_ops(
             rows, q_len, forward_batch, stream=stream, h=h if prep_h else None
         )  # fmt: skip
@@ -1036,9 +1048,14 @@ class MuseTlxRunner:
         # a tap on an owned-columns launch is the kernel's (bf16(h'') stored per task); on a
         # whole-rows one (SGLang's successor, check mode) the rows are copied
         tap = aux.unflatten(1, (-1, HIDDEN)) if tapped and not whole else None
-        if self._owned is None and not prep_h:
-            h.copy_(stream[:, owned(self.rank)])
-        h_out = stream if whole else self._own[i & 1, :rows]
+        if tlf:
+            if self._owned is None and h is not stream:
+                h.copy_(stream)
+            h_out = stream if whole else self._whole[i & 1, :rows]
+        else:
+            if self._owned is None and not prep_h:
+                h.copy_(stream[:, owned(self.rank)])
+            h_out = stream if whole else self._own[i & 1, :rows]
         a_out = self._attn[i & 1, :rows]
         self._launch_layer(
             i, rows=rows, chain=q_len, whole=whole, h=h, a=attn_input, h_out=h_out, a_out=a_out,

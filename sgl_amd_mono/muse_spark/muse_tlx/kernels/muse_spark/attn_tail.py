@@ -25,6 +25,8 @@ the polls of replicated index tensors pack the layout's registers per thread (``
 
 from __future__ import annotations
 
+import os
+
 import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
@@ -44,7 +46,44 @@ SUMS = tl.constexpr(4)  # partial sums a tail task puts (see tail_stages)
 POST_EPS = tl.constexpr(1e-8)
 PRE_EPS = tl.constexpr(1e-5)
 
-PEERS = ("red", "ss1", "xin", "xflag")
+# [TLF] TLX_TLF=1, tail-local formation: tail1 also puts its 128 columns of b (bf16 pairs) into every rank's ``bx``,
+# in the ss1 round; the residual is whole rows on every rank (``WHOLE_ROWS`` on every launch, the runner), so tail2
+# task ``t`` of every rank forms u for source rank ``t``'s 1024 columns itself (tail2's expressions: bit-exact) into
+# the rank's own ``xin`` and raises its 8 local ``xflag``s. The cross-rank xin round goes; ss1 stays.
+TLF = os.environ.get("TLX_TLF", "0") == "1"
+# [TLF8] only launches of up to TLF_ROWS rows run TLF (at U = 64: +0.36 at 16 rows, -0.6..-0.8 at 8); past that every
+# plan, region and stage is PXL's, so the 16-row forms compile to PXL's code.
+TLF_ROWS = 8
+
+
+def tlf_rows(rows: int) -> bool:
+    """Whether a launch of ``rows`` rows runs TLF (``TLX_TLF=1`` and ``rows <= TLF_ROWS``); host side."""
+    return TLF and rows <= TLF_ROWS
+
+
+# The kernel's copies (a constexpr_function may reference constexpr globals only, no Python helper).
+TLF_K = tl.constexpr(TLF)
+TLF_ROWS_K = tl.constexpr(TLF_ROWS)
+
+
+@triton.constexpr_function
+def tlf_on(rows):
+    """:func:`tlf_rows` in a kernel."""
+    return TLF_K.value and rows <= TLF_ROWS_K.value
+
+
+@triton.constexpr_function
+def h_row(rows):
+    """The residual's row stride in a launch of ``rows`` rows: whole rows with TLF (the rank's columns at ``RANK *
+    OWNED``), else the rank's owned columns."""
+    return 8192 if (TLF_K.value and rows <= TLF_ROWS_K.value) else 1024
+
+
+def peers(rows: int) -> tuple[str, ...]:
+    return ("red", "ss1", "bx") if tlf_rows(rows) else ("red", "ss1", "xin", "xflag")
+
+
+PEERS = peers(1 << 30)  # PXL's (a launch's own: :func:`peers`)
 # ``red`` is a fixed region (``Plan.fixed``): zero-sentinel words of every row a launch may serve, [row][source
 # rank][owned column pair], whatever the plan's rows.
 FIXED = ("red", )
@@ -52,7 +91,7 @@ RED_ROWS = tl.constexpr(16)  # rows a launch serves at most (layer.MAX_ROWS)
 RED_ROW_WORDS = tl.constexpr(WORLD * OWNED // 2)
 
 
-def regions() -> tuple[tuple[str, int], ...]:
+def regions(rows: int = 1 << 30) -> tuple[tuple[str, int], ...]:
     world, owned, tasks = int(WORLD), int(OWNED), int(TAIL_TASKS)
     return (
         ("red", int(RED_ROWS) * world * owned // 4),  # zero-sentinel words of BF16 pairs, 2 a pair (see FIXED)
@@ -62,7 +101,7 @@ def regions() -> tuple[tuple[str, int], ...]:
         # task: [rank][task].
         ("xin", world * owned // 4),
         ("xflag", world * tasks),
-    )
+    ) + ((("bx", world * owned // 2), ) if tlf_rows(rows) else ())  # [TLF] tagged words of b's BF16 pairs, rank-major
 
 
 def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
@@ -71,8 +110,8 @@ def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
     tasks = int(TAIL_TASKS) * rows
     return (
         Stage("oproj", int(OPROJ_TASKS), oproj, reads=("z", ), writes=("red", )),
-        Stage("tail1", tasks, tail, reads=("red", ), writes=("ss1", )),
-        Stage("tail2", tasks, tail, reads=("ss1", ), writes=("hp", "xin", "xflag", "ffz")),
+        Stage("tail1", tasks, tail, reads=("red", ), writes=("ss1", "bx") if tlf_rows(rows) else ("ss1", )),
+        Stage("tail2", tasks, tail, reads=("ss1", "bx") if tlf_rows(rows) else ("ss1", ), writes=("hp", "xin", "xflag", "ffz")),
     )
 
 
@@ -172,7 +211,8 @@ def norm_scales(got):
 
 
 @triton.jit
-def tail_stages(mb, task, h, alpha, beta, pre_gain, alpha2, RANK: tl.constexpr):
+def tail_stages(mb, task, h, alpha, beta, pre_gain, alpha2, RANK: tl.constexpr, h_w=None, alpha_w=None, beta_w=None,
+                gain_w=None):
     """Tail tasks ``task`` of tail1 and tail2: owned columns ``128 (task % 8) ..`` (of the rank's 1024) of row ``task
     // 8``.
 
@@ -181,6 +221,8 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, alpha2, RANK: tl.constexpr):
         alpha, beta: FP32 residual-gate coefficients of the owned columns.
         pre_gain: FP32 ``bf16(w + 1)`` of the pre-FFN norm, owned columns.
         alpha2: FP32 residual-gate coefficients of the FFN (the MoE tail's), owned columns.
+        h_w, alpha_w, beta_w, gain_w: [TLF] whole rows of the residual and all 8192 columns of alpha, beta, pre_gain
+            (``h``, ``alpha``, ``beta``, ``pre_gain`` are then views at the rank's columns).
 
     Returns:
         ``alpha2 h'`` of the task's columns (lo, hi), the words the MoE tail's out reads (``moe_tail.ah_put``).
@@ -188,7 +230,8 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, alpha2, RANK: tl.constexpr):
     row, task, _ = schedule.row_task(mb.plan, task, TAIL_TASKS)
     launch_mb = mb  # red's words are addressed from the launch's mailbox (a fixed region)
     mb = mb.row(row)
-    h = h + row * OWNED
+    ON: tl.constexpr = tlf_on(schedule.rows(mb.plan))
+    h = h + row * h_row(schedule.rows(mb.plan))
     nw: tl.constexpr = tlx.num_warps()
     rl: tl.constexpr = blocked([1, 1], [1, 64], [1, nw], [1, 0])
     cl: tl.constexpr = sliced(0, rl)
@@ -237,8 +280,27 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, alpha2, RANK: tl.constexpr):
         ),
     )
     word = pin(sums, lanes).to(tl.int32, bitcast=True)
+    if ON:
+        # [TLF] b's BF16 pairs of the task's columns into every rank's bx, ahead of the sums (the same round).
+        bw = (lo.to(tl.bfloat16).to(tl.int16, bitcast=True).to(tl.int32) & 0xFFFF) | (
+            hi.to(tl.bfloat16).to(tl.int16, bitcast=True).to(tl.int32) << 16)
+        for p in tl.static_range(WORLD):
+            mb.put_peer_pinned("bx", p, RANK * (OWNED // 2) + c // 2, bw, cl)
     for p in tl.static_range(WORLD):
         mb.put_peer_pinned("ss1", p, (RANK * TAIL_TASKS + task) * SUMS + q, word, lanes)
+    if ON:
+        # [TLF] source rank ``task``'s 1024 columns, a pair a thread: the formation's operands, after the red poll
+        # (the loads queue behind no earlier poll) and before the ss1 poll, whose round they overlap.
+        WL: tl.constexpr = blocked([1], [64], [nw], [0])
+        w = pin(tl.arange(0, OWNED // 2), WL)
+        gc = task * OWNED + 2 * w
+        hw = h_w + row * HIDDEN
+        fb_lo = tl.load(beta_w + gc)
+        fb_hi = tl.load(beta_w + gc + 1)
+        fah_lo = tl.load(alpha_w + gc) * tl.load(hw + gc)
+        fah_hi = tl.load(alpha_w + gc + 1) * tl.load(hw + gc + 1)
+        fg_lo = tl.load(gain_w + gc)
+        fg_hi = tl.load(gain_w + gc + 1)
 
     got = mb.poll_pinned("ss1", sums_index(nw), sums_layout(nw))
     inv, inv2 = norm_scales(got)
@@ -249,10 +311,25 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, alpha2, RANK: tl.constexpr):
     mb.put_pinned("hp", c + 1, hp_hi.to(tl.int32, bitcast=True), cl)
     u_lo = hp_lo * inv2 * gain_lo
     u_hi = hp_hi * inv2 * gain_hi
-    word = (u_lo.to(tl.bfloat16).to(tl.int16, bitcast=True).to(tl.int32) & 0xFFFF) | (
-        u_hi.to(tl.bfloat16).to(tl.int16, bitcast=True).to(tl.int32) << 16)
-    for p in tl.static_range(WORLD):
-        mb.store_words_peer_pinned("xin", p, RANK * (OWNED // 2) + c // 2, word, cl)
-    mb.raise_flag_peers("xflag", RANK * TAIL_TASKS + task)
+    if ON:
+        # [TLF] source rank ``task``'s b (its 8 tail tasks' bx words), u with tail2's expressions (above), into this
+        # rank's own xin; flags ``8 task ..`` stand for that rank's 8 tail tasks (the pool polls all 64 as before).
+        fw = mb.poll_pinned("bx", task * (OWNED // 2) + w, WL)
+        flo = (fw << 16).to(tl.float32, bitcast=True)
+        fhi = (fw & -65536).to(tl.float32, bitcast=True)
+        fhp_lo = fma_in_layout(fb_lo, flo * inv, fah_lo)
+        fhp_hi = fma_in_layout(fb_hi, fhi * inv, fah_hi)
+        fu_lo = fhp_lo * inv2 * fg_lo
+        fu_hi = fhp_hi * inv2 * fg_hi
+        fword = (fu_lo.to(tl.bfloat16).to(tl.int16, bitcast=True).to(tl.int32) & 0xFFFF) | (
+            fu_hi.to(tl.bfloat16).to(tl.int16, bitcast=True).to(tl.int32) << 16)
+        mb.store_words_pinned("xin", task * (OWNED // 2) + w, fword, None, WL, True)
+        mb.raise_flags("xflag", task * TAIL_TASKS, TAIL_TASKS)
+    else:
+        word = (u_lo.to(tl.bfloat16).to(tl.int16, bitcast=True).to(tl.int32) & 0xFFFF) | (
+            u_hi.to(tl.bfloat16).to(tl.int16, bitcast=True).to(tl.int32) << 16)
+        for p in tl.static_range(WORLD):
+            mb.store_words_peer_pinned("xin", p, RANK * (OWNED // 2) + c // 2, word, cl)
+        mb.raise_flag_peers("xflag", RANK * TAIL_TASKS + task)
     # [TR1a] unpool's product (``ah = a2 * hp``), formed here: its puts leave the MoE tail's boundary exchange.
     return a2_lo * hp_lo, a2_hi * hp_hi

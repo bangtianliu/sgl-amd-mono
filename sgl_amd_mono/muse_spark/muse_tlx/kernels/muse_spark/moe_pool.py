@@ -11,6 +11,8 @@ The layouts are pinned (``glayouts``); the puts of the BF16 words store in place
 
 from __future__ import annotations
 
+import os
+
 import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
@@ -25,6 +27,10 @@ from .dims import HIDDEN, WORLD
 POOLED = tl.constexpr(4096)
 POOL_ROWS = tl.constexpr(512)  # pooled columns a rank computes: POOLED / WORLD
 POOL_TASKS = tl.constexpr(32)
+# [CWP] TLX_CWP=1: the pool's one-wave throttle on the last row's xin flags (pre_poll, a vector poll) becomes a scalar
+# poll by every wave (mailbox.poll_flags_scalar). The vector poll's vmcnt(0) waited for the pool weights issued before
+# it, so the full flag poll and the xin loads only issued once the weights had landed.
+CWP = tl.constexpr(os.environ.get("TLX_CWP", "0") == "1")
 
 PEERS = ("cg", )
 
@@ -115,13 +121,21 @@ def pool_stage(mb, task, w, RANK: tl.constexpr):
     # One wave spins on the group's last row's flags first: the attention tail publishes every row at about the same
     # time.
     if R > 8:
-        mb.row(tl.minimum(8 * group + 7, R - 1)).pre_poll("xflag", lanes() % (WORLD * TAIL_TASKS))
+        if CWP:
+            mb.row(tl.minimum(8 * group + 7, R - 1)).poll_flags_scalar("xflag", 0, WORLD * TAIL_TASKS, PEER=True)
+            tl.debug_barrier()
+        else:
+            mb.row(tl.minimum(8 * group + 7, R - 1)).pre_poll("xflag", lanes() % (WORLD * TAIL_TASKS))
         if group == 0:
             _pool_pass(mb, tiles, 0, 8, task, RANK)
         else:
             _pool_pass(mb, tiles, 8, R - 8, task, RANK)
     else:
-        mb.row(R - 1).pre_poll("xflag", lanes() % (WORLD * TAIL_TASKS))
+        if CWP:
+            mb.row(R - 1).poll_flags_scalar("xflag", 0, WORLD * TAIL_TASKS, PEER=True)
+            tl.debug_barrier()
+        else:
+            mb.row(R - 1).pre_poll("xflag", lanes() % (WORLD * TAIL_TASKS))
         _pool_pass(mb, tiles, 0, R, task, RANK)
 
 

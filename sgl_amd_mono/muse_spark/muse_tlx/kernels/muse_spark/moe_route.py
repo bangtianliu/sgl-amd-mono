@@ -28,6 +28,7 @@ from .. import schedule
 from .._tlx import asm_multi, barrier, fma_in_layout
 from ..glayouts import blocked, pin, sliced
 from ..plan import Stage, placement
+from .attn_tail import h_row
 
 WORLD = tl.constexpr(8)
 HIDDEN = tl.constexpr(8192)
@@ -213,7 +214,7 @@ def _router_rows(mb, task, w, pre_gain, h, alpha, beta, RANK: tl.constexpr, LG2:
     if LG2:
         lg2 = pin(tl.zeros([ROUTER_ROWS, RP], tl.float32), wl)
         for r in tl.static_range(RP):
-            ahg = pin(ag * _ld(h, tl.minimum(first + r, R - 1) * OWNED + k, S), S)
+            ahg = pin(ag * _ld(h, tl.minimum(first + r, R - 1) * h_row(R) + k, S), S)
             lg2 = pin(tl.where(pin(tl.broadcast_to(col == r, [ROUTER_ROWS, RP]), wl), pin(tl.sum(pin(weights * ahg[None, :], wl), axis=1)[:, None], wl), lg2), wl)
         word2 = pin(tlx.release_layout(lg2.to(tl.int32, bitcast=True)), cl)
         for p in tl.static_range(WORLD):

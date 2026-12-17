@@ -20,18 +20,28 @@ wrote, and publishes its 16 FP32 partial sums per row. A consumer adds the two h
 
 from __future__ import annotations
 
+import os
+
 import triton
 import triton.experimental.gluon.language as gl  # layout specs only (glayout)
 import triton.language as tl
 import triton.language.extra.tlx as tlx
 
-from .. import bf16, mailbox, schedule
-from .._tlx import barrier, glayout, lanes
+from .. import bf16, mailbox, mx, schedule
+from .._tlx import UTLX_BUFFER_ACCESSES, barrier, glayout, lanes, next_pow2, shared
 from ..glayouts import blocked, pin
 from ..plan import Stage, placement
 from .dims import GATE_ROW, HIDDEN, QKVG
 
 KSPLIT = tl.constexpr(2)
+# [QST] TLX_QST=1: at rows <= 8 a qnext task consumes its K half out task by out task (poll that task's flags, load its
+# columns, run the chain steps they feed), so only the last out task's share follows out; same steps, same order
+# (exact). TLX_QST=2: also 16 out tasks a row with qnext at rows <= 8 (layer.layer_plan).
+QST = int(os.environ.get("TLX_QST", "0"))
+QST_K = tl.constexpr(QST)
+# [CWQ] TLX_CWQ=1: qnext's anxf flags polled on the scalar path (mailbox.poll_rows_flags_scalar). The vector poll's
+# vmcnt(0) waited for the qnext weights issued before it, so the anx loads only issued once the weights had landed.
+CWQ = tl.constexpr(os.environ.get("TLX_CWQ", "0") == "1")
 QKV_BLOCKS = tl.constexpr(GATE_ROW // 16)  # 80
 GATE_BLOCKS = tl.constexpr((QKVG - GATE_ROW) // 16)  # 64
 
@@ -185,6 +195,51 @@ def qkvg_stage_entry(scratch, step, layer, bases, w, a, a_stride, PLAN: tl.const
 
 
 @triton.jit
+def qkvg_gate_entry(scratch, step, layer, bases, w, a, a_stride, PLAN: tl.constexpr, RANK: tl.constexpr,
+                    WORLD: tl.constexpr, task, g_task, g_active):
+    """[XL] :func:`qkvg_stage_entry`, then (``g_active``) the CTA's gate task ``g_task`` on the x rows already in LDS
+    instead of loading them again. The caller guarantees ``g_task == task`` (both stages from one base), so the K half
+    is the same. Returns the peers' deltas and the tag."""
+    R: tl.constexpr = schedule.rows(PLAN)
+    blk = task // KSPLIT
+    half = task % KSPLIT
+    KITS: tl.constexpr = HIDDEN // 32 // KSPLIT
+    tiles = bf16.load_weight_tiles(
+        w,
+        nb0=blk,
+        K=HIDDEN,
+        kit0=half * KITS,
+        KITS=KITS,
+        SPLIT=8,
+        NW=1,
+        GROUP=1,
+        GROUP_STRIDE=0,
+    )
+    x_smem = bf16.load_global_rows(a, a_stride, half * (HIDDEN // KSPLIT), HIDDEN // KSPLIT, R)
+    deltas = mailbox.load_peers(bases, RANK, layer & 1, WORLD).deltas
+    tag = mailbox.launch_tag(step, layer)
+    out = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)  # FP32 [RP, 16]
+    mb = mailbox.Mailbox(scratch, tag, PLAN, mailbox.Peers(deltas, RANK, layer & 1))
+    _put_rows(mb, "qkvg", out, half * GATE_ROW + blk * 16)
+    if g_active:
+        g_blk = g_task // KSPLIT
+        g_tiles = bf16.load_weight_tiles(
+            w,
+            nb0=QKV_BLOCKS + g_blk,
+            K=HIDDEN,
+            kit0=half * KITS,
+            KITS=KITS,
+            SPLIT=8,
+            NW=1,
+            GROUP=1,
+            GROUP_STRIDE=0,
+        )
+        g_out = bf16.gemv(x_smem, g_tiles, FIRST=0, ROWS=R)  # FP32 [RP, 16]
+        _put_rows(mb, "gate", g_out, half * (QKVG - GATE_ROW) + g_blk * 16)
+    return deltas, tag
+
+
+@triton.jit
 def gate_stage(mb, task, w, a, a_stride):
     """Gate task ``task``: half ``task % 2`` of K of gate rows ``16 (task // 2) ..`` (rows ``1280 + 16 (task // 2)
     ..`` of ``w``), as :func:`qkvg_stage`."""
@@ -207,7 +262,10 @@ def qnext_stage(mb, task, w, proj, OUT_PER_ROW: tl.constexpr):
             ``task`` of ``anxf``.
     """
     tiles = qnext_tiles(w, task)
-    qnext_finish(mb, task, tiles, proj, OUT_PER_ROW)
+    if QST_K > 0 and schedule.rows(mb.plan) <= 8:
+        qnext_finish_stream(mb, task, tiles, proj, OUT_PER_ROW)
+    else:
+        qnext_finish(mb, task, tiles, proj, OUT_PER_ROW)
 
 
 @triton.jit
@@ -238,7 +296,10 @@ def qnext_finish(mb, task, tiles, proj, OUT_PER_ROW: tl.constexpr):
     # One flag a thread, pinned to one blocked layout (as bf16.load_local_word_rows; uTLX).
     LANES: tl.constexpr = blocked([1], [64], [tlx.num_warps()], [0])
     n = pin(tl.arange(0, 64 * tlx.num_warps()), LANES)
-    mb.poll_many_pinned(("anxf", ), (mb.row_offset(tl.minimum(n // F, R - 1)) + half * F + n % F, ), LANES)
+    if CWQ:
+        mb.poll_rows_flags_scalar("anxf", half * F, F, R)
+    else:
+        mb.poll_many_pinned(("anxf", ), (mb.row_offset(tl.minimum(n // F, R - 1)) + half * F + n % F, ), LANES)
     barrier()
     x_smem = bf16.load_local_word_rows(mb, "anx", half * (HIDDEN // KSPLIT), HIDDEN // KSPLIT, R)
     out = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)  # FP32 [RP, 16]
@@ -250,6 +311,68 @@ def qnext_finish(mb, task, tiles, proj, OUT_PER_ROW: tl.constexpr):
     i = tl.arange(0, 16)[None, :]
     at = tlx.require_layout(r * PROJ_WORDS + half * GATE_ROW + blk * 16 + i, cl)
     tl.store(proj + at, v.to(tl.int32, bitcast=True), mask=tlx.require_layout((r < R) & (i >= 0), cl))
+
+
+@triton.jit
+def qnext_finish_stream(mb, task, tiles, proj, OUT_PER_ROW: tl.constexpr):
+    """[QST] :func:`qnext_finish`, out task by out task: for each out task ``c`` of this K half (in order), poll its
+    flag in every row, load its columns of every row into their slice of the LDS rows, and issue the chain steps
+    they feed (out task ``c`` holds kits ``KPC c ..``: chain steps ``SPC c ..``). The accumulator, the steps' order,
+    the tiles and the A values are :func:`qnext_finish`'s (``bf16.gemv``), so the partial sums are the same."""
+    R: tl.constexpr = schedule.rows(mb.plan)
+    blk = task // KSPLIT
+    half = task % KSPLIT
+    F: tl.constexpr = OUT_PER_ROW // KSPLIT  # out tasks of a K half in a row: the chunks
+    KS: tl.constexpr = HIDDEN // KSPLIT
+    CV: tl.constexpr = KS // F  # values a chunk
+    KI: tl.constexpr = KS // 32
+    KP: tl.constexpr = next_pow2(KI)
+    RP: tl.constexpr = next_pow2(R)
+    KPC: tl.constexpr = CV // 32  # kits a chunk
+    SPLIT: tl.constexpr = tiles[0].shape[0]
+    NW: tl.constexpr = tiles[0].shape[2] // 16
+    SPC: tl.constexpr = KPC // SPLIT  # chain steps a chunk
+    tl.static_assert(KP == KI and KPC % SPLIT == 0 and len(tiles) == F * SPC and RP <= 8)
+    nw: tl.constexpr = tlx.num_warps()
+    LANES: tl.constexpr = blocked([1], [64], [nw], [0])
+    n = pin(tl.arange(0, 64 * nw), LANES)
+    # bf16.load_local_word_rows' buffer and view
+    words = shared([RP, KP, 16], tl.int32, mx._padded_rows([RP, KP, 16], KP * 16, 8))
+    x_smem = tlx.local_reinterpret(words, tl.bfloat16, [RP, KP, 32], layout=mx._padded_rows([RP, KP, 32], KP * 32, 16))
+    ml: tl.constexpr = bf16.mfma_layout(SPLIT, NW)
+    acc = tlx.require_layout(tl.zeros([SPLIT, 16, 16 * NW], tl.float32), ml)
+    NC: tl.constexpr = RP * KPC * 16  # words a chunk
+    L: tl.constexpr = bf16._blocked_1d(NC, nw)
+    LB: tl.constexpr = blocked([1], [64], [nw], [0])
+    for c in tl.static_range(F):
+        mb.poll_many_pinned(("anxf", ), (mb.row_offset(tl.minimum(n, R - 1)) + half * F + c, ), LANES)
+        barrier()
+        p = tlx.require_layout(tl.arange(0, NC), L)
+        row = tlx.require_layout(tl.minimum(p // (KPC * 16), R - 1), L)
+        at = tlx.require_layout(2 * mb.row_offset(row) + (half * KS + c * CV) // 2 + p % (KPC * 16), L)
+        if UTLX_BUFFER_ACCESSES:
+            got = tlx.require_layout(mb.load_words("anx", at), L)
+        else:
+            got = tlx.require_layout(mb.load_words("anx", pin(at, LB), LB), L)
+        tlx.local_store(tlx.local_slice(words, [0, c * KPC, 0], [RP, KPC, 16]), tl.reshape(got, [RP, KPC, 16]))
+        barrier()
+        for s in tl.static_range(SPC):
+            a = bf16._a_tile(x_smem, (c * SPC + s) * SPLIT, 0, RP, SPLIT, NW)
+            acc = tlx.require_layout(tl.dot(a, tiles[c * SPC + s], acc), ml)
+        if c < F - 1:
+            # A side-effect asm that reads (and ties) acc: the chunk's MFMAs stay ahead of the next chunk's poll
+            # (also a side-effect asm). Without it the scheduler sinks all 16 steps past the last poll.
+            acc = tlx.require_layout(
+                tl.inline_asm_elementwise("; qst chunk fence", "=v,0", [acc], dtype=tl.float32, is_pure=False,
+                                          pack=1), ml)
+    out = mx.gemv_result(acc, RP)  # FP32 [RP, 16]
+    # As qnext_finish.
+    cl: tl.constexpr = _rows_put_layout(tlx.num_warps(), RP)
+    v = tlx.require_layout(out + 0.0, cl)
+    r = tl.arange(0, RP)[:, None]
+    i = tl.arange(0, 16)[None, :]
+    at_p = tlx.require_layout(r * PROJ_WORDS + half * GATE_ROW + blk * 16 + i, cl)
+    tl.store(proj + at_p, v.to(tl.int32, bitcast=True), mask=tlx.require_layout((r < R) & (i >= 0), cl))
 
 
 @triton.jit

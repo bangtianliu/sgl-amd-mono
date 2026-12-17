@@ -18,6 +18,8 @@ and the padded LDS rows.
 
 from __future__ import annotations
 
+import os
+
 import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
@@ -25,7 +27,11 @@ import triton.language.extra.tlx as tlx
 from . import mx
 from . import schedule
 from ._tlx import UTLX_BUFFER_ACCESSES, barrier, dot_operand, linear_layout, mfma, next_pow2, shared, slice_of
-from .glayouts import blocked, pin
+from .glayouts import blocked, pin, sliced
+
+# [PXL] TLX_PXL=1: load_word_rows (the pool's xin) loads its words straight into LDS (direct-to-LDS
+# buffer loads) instead of into VGPRs and then a ds_write pass. The same words in the same LDS places: bit-exact.
+PXL = tl.constexpr(os.environ.get("TLX_PXL", "0") == "1")
 
 KITER = tl.constexpr(32)  # K values per MFMA
 
@@ -338,9 +344,22 @@ def load_word_rows(mb, region: tl.constexpr, flags: tl.constexpr, FLAGS: tl.cons
     word = tl.minimum(at, KS // 2 - 1)
     stride: tl.constexpr = schedule.row_pairs(mb.plan)
     words = _word_rows_smem(RP, KP)
-    for g in tl.static_range(RP // G):
-        row = tl.minimum(g * G + p // (KP * 16), R - 1)
-        got = mb.load_words(region, 2 * row * stride + word)
-        _store_word_rows(words, tl.where(at < KS // 2, got, 0), g, G, RP, KP)
+    if PXL and KS // 2 == KP * 16:
+        # [PXL] a group's [G, KP * 16] words straight into its LDS rows: lanes along a row, so each wave's load writes
+        # 64 consecutive words (256 bytes, inside one row: a row's padding follows its KP * 16 words). All groups issue
+        # back to back as before, then one wait.
+        OL: tl.constexpr = blocked([1, 1], [1, 64], [1, tlx.num_warps()], [1, 0])
+        col = pin(tl.arange(0, KP * 16), sliced(0, OL))[None, :]
+        for g in tl.static_range(RP // G):
+            r = pin(tl.minimum(g * G + tl.arange(0, G), R - 1), sliced(1, OL))[:, None]
+            dest = words if G == RP else tlx.local_slice(words, [g * G, 0], [G, KP * 16])
+            mb.load_words_to_local(dest, region, pin(2 * r * stride + col, OL))
+        tlx.async_load_commit_group()
+        tlx.async_load_wait_group(0)
+    else:
+        for g in tl.static_range(RP // G):
+            row = tl.minimum(g * G + p // (KP * 16), R - 1)
+            got = mb.load_words(region, 2 * row * stride + word)
+            _store_word_rows(words, tl.where(at < KS // 2, got, 0), g, G, RP, KP)
     barrier()
     return _bf16_rows_view(words, RP, KP)

@@ -17,6 +17,7 @@ them first) into the operands ``LayerWeights.kernel_args`` hands the launch:
 from __future__ import annotations
 
 import dataclasses
+import os
 
 import torch
 
@@ -28,6 +29,7 @@ HIDDEN = 8192
 OWNED = HIDDEN // WORLD
 POOLED = 4096
 POOL_OWNED = POOLED // WORLD
+TLF = os.environ.get("TLX_TLF", "0") == "1"  # [TLF] as kernels/muse_spark/attn_tail.TLF
 
 
 @dataclasses.dataclass(frozen=True)
@@ -55,15 +57,18 @@ class LayerWeights:
     # (w13, w13 scales, w2, w2 scales): experts.prepare's (a BF16 EP layer's: its tiles and
     # stand-in scales), from the first bind
     experts: tuple | None = None
+    # [TLF8] alpha1, beta1, pre_gain over all HIDDEN columns (TLX_TLF=1): a launch of up to 8 rows reads these
+    # (kernel_args(tlf=True)), and the kernel views the rank's columns itself
+    whole1: tuple | None = None
 
-    def kernel_args(self, *, h, a, seq_len, slot, page_table, table_stride, k_cache, v_cache, h_out, a_out, experts=None):  # fmt: skip
+    def kernel_args(self, *, h, a, seq_len, slot, page_table, table_stride, k_cache, v_cache, h_out, a_out, experts=None, tlf=False):  # fmt: skip
         """The launch's ``(attn_ops, moe_ops)`` (the experts: MXFP4 slices, or a BF16 EP
         layer's tiles, ``runner.bf16_expert_tiles``).
         ``experts`` overrides ``self.experts`` (the build compiles on stand-ins)."""
         w13, w13s, w2, w2s = experts if experts is not None else self.experts
         attn_ops = (
             self.qkvg, a, seq_len, slot, page_table, table_stride, k_cache, v_cache,
-            self.cos_sin, self.o, h, self.alpha1, self.beta1, self.pre_gain,
+            self.cos_sin, self.o, h, *(self.whole1 if tlf else (self.alpha1, self.beta1, self.pre_gain)),
         )  # fmt: skip
         moe_ops = (
             self.router, self.router_bias, self.pool, w13, w13s, w13.stride(0), *w13s.stride(),
@@ -108,6 +113,7 @@ def pack_layer(
     alpha1, beta1 = _gate_coefficients(layer.post_attention_residual_gate, i, "post_attention", copies)  # fmt: skip
     alpha2, beta2 = _gate_coefficients(layer.post_feedforward_residual_gate, i, "post_feedforward", copies)  # fmt: skip
     with torch.no_grad():
+        gain1 = _gain(layer.pre_feedforward_layernorm, i, "pre_feedforward_layernorm", copies)  # fmt: skip
         return LayerWeights(
             rank=rank,
             full=attn.attn.sliding_window_size in (None, -1, 0),
@@ -115,9 +121,8 @@ def pack_layer(
             o=bf16_tiles(attn.o_proj.weight.data),
             alpha1=alpha1[own],
             beta1=beta1[own],
-            pre_gain=_gain(
-                layer.pre_feedforward_layernorm, i, "pre_feedforward_layernorm", copies
-            )[own].contiguous(),  # fmt: skip
+            pre_gain=gain1[own].contiguous(),
+            whole1=(alpha1.contiguous(), beta1.contiguous(), gain1.contiguous()) if TLF else None,
             router=moe.router.weight.data[own].t().contiguous(),
             router_bias=moe.expert_bias.data.contiguous(),
             pool=bf16_tiles(moe.pre_expert_proj.weight.data[pool_own]),

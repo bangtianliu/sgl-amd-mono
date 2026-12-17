@@ -94,6 +94,11 @@ MWG_MIN = tl.constexpr(64)
 # and before out: they idle there (U = 64: comb1 end ~86 / 89 us, out ~94.5). Past MWG_MIN it stays where it is (hidden
 # behind the second ex2 batch on CTAs 0 .. 63, which are then the late ones). Warm loads only, so exact either way.
 MWR_K = tl.constexpr(os.environ.get("TLX_MWR", "0") == "1")
+# [XL] TLX_XL=1: a CTA that runs a qkvg task and then a gate task (CTAs 0 .. 127: both stages from base
+# 0, so the two tasks have the same index and K half) loaded the same x rows into LDS twice (64 KiB at 8 rows, 128 KiB
+# at 16). With XL the gate task follows the qkvg entry task at once and reuses its x in LDS
+# (qkvg.qkvg_gate_entry). Same values, weights and GEMV: exact.
+XL_K = tl.constexpr(os.environ.get("TLX_XL", "0") == "1")
 WIDE_NEXT_EXR = (0, 4)
 # KVW: past 8 rows a launch that reads a handed-on projection (qnext, not own) runs its head tasks at entry, on
 # CTAs whose first task is not attention (a sliding layer: the idle CTAs 128 ..; a full layer: 64 .., ahead of their
@@ -227,7 +232,7 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
     # One region layout for both kinds of layer: attention's regions sized for the full layer's splits.
     kvw = KVW and next_qkvg and not own_qkvg and rows > 8
     regions = (qkvg.REGIONS + attention.regions(FULL_SPLITS) + (attention.kvw_regions() if kvw else ()) +
-               attn_tail.regions() + moe_route.regions() +
+               attn_tail.regions(rows) + moe_route.regions() +
                moe_pool.regions() + (moe_ep.regions(rows) if bf16_experts else moe_experts.regions(rows)) +
                moe_tail.regions())
     nq = next_qkvg
@@ -287,10 +292,10 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
               (moe_ep.stages(_bases(rows, nq, "slt", "xb", "ug", "dn"), rows) if bf16_experts else
                moe_experts.stages(_bases(rows, nq, *_expert_stages(rows)), rows, _exr_parts(rows, next_qkvg),
                                   bf16_experts)) + mw +
-              moe_tail.stages(_bases(rows, nq, "comb", "unpool", "out"), rows, 8 if next_qkvg else 16, next_qkvg,
+              moe_tail.stages(_bases(rows, nq, "comb", "unpool", "out"), rows, 8 if next_qkvg and not (qkvg.QST == 2 and rows <= 8) else 16, next_qkvg,
                               bf16_experts) +
               (qkvg.next_stages(_bases(rows, nq, "qnext")) if next_qkvg else ()))
-    peers = (attention.PEERS + attn_tail.PEERS + moe_route.PEERS + moe_pool.PEERS + moe_experts.PEERS +
+    peers = (attention.PEERS + attn_tail.peers(rows) + moe_route.PEERS + moe_pool.PEERS + moe_experts.PEERS +
              moe_tail.PEERS)
     return Plan(grid=256, stages=stages, regions=regions, rows=rows, chain=chain, world=int(WORLD), peers=peers,
                 fixed=attention.FIXED + attn_tail.FIXED + moe_experts.FIXED + moe_tail.FIXED)
@@ -306,6 +311,17 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
     """One decode step of one layer on rank ``RANK``: every stage of ``PLAN`` in plan order."""
     (w_qkvg, a_in, seq_len, slot, page_table, table_stride, k_cache, v_cache, cos_sin, w_o, h_in, alpha1, beta1,
      pre_gain) = attn_ops
+    # [TLF] whole residual rows and all 8192 columns of alpha1, beta1, pre_gain (pack.py); the owned-column readers
+    # (router, tail1) take views at the rank's columns, tail2's formation the whole ones.
+    h_w = h_in
+    alpha1_w = alpha1
+    beta1_w = beta1
+    gain_w = pre_gain
+    if attn_tail.tlf_on(schedule.rows(PLAN)):
+        h_in = h_in + RANK * attn_tail.OWNED
+        alpha1 = alpha1 + RANK * attn_tail.OWNED
+        beta1 = beta1 + RANK * attn_tail.OWNED
+        pre_gain = pre_gain + RANK * attn_tail.OWNED
     # AOG: the attn task's first KV steps go out at entry, ahead of the CTA's gate task and the q poll, where the ring
     # fits beside the qkvg and gate stages' LDS (up to 8 rows: their x rows take 64 KB); past 8 rows (128 KB) they go
     # out after the gate task.
@@ -323,9 +339,20 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
             we = active and not a_active
         else:
             we = active
+        # [XL] only where the gate is one stage from the qkvg stage's base (same task index, same K half)
+        XL: tl.constexpr = XL_K and schedule.has_stage(PLAN, "gate") and not schedule.has_stage(PLAN, "gate2") and (
+            schedule._stage_base(PLAN, "gate") == schedule._stage_base(PLAN, "qkvg"))
+        if XL:
+            xl_done = tl.program_id(0) < 0
         if we:
-            deltas, tag = qkvg.qkvg_stage_entry(scratch, step, layer, bases, w_qkvg, a_in, HIDDEN, PLAN, RANK, WORLD,
-                                                task)
+            if XL:
+                g_task, g_active = schedule.stage_task(PLAN, "gate")
+                deltas, tag = qkvg.qkvg_gate_entry(scratch, step, layer, bases, w_qkvg, a_in, HIDDEN, PLAN, RANK, WORLD,
+                                                   task, g_task, g_active)
+                xl_done = g_active
+            else:
+                deltas, tag = qkvg.qkvg_stage_entry(scratch, step, layer, bases, w_qkvg, a_in, HIDDEN, PLAN, RANK,
+                                                    WORLD, task)
         else:
             deltas = mailbox.load_peers(bases, RANK, layer & 1, WORLD).deltas
             tag = mailbox.launch_tag(step, layer)
@@ -359,9 +386,16 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
             q_task, q_active = schedule.stage_task(PLAN, "qkvg")
             if q_active and active:
                 qkvg.qkvg_stage(mb, q_task, w_qkvg, a_in, HIDDEN)
-    task, active = schedule.stage_task(PLAN, "gate")
-    if active:
-        qkvg.gate_stage(mb, task, w_qkvg, a_in, HIDDEN)
+    XLS: tl.constexpr = OWN and XL_K and schedule.has_stage(PLAN, "gate") and not schedule.has_stage(PLAN, "gate2") and (
+        schedule._stage_base(PLAN, "gate") == schedule._stage_base(PLAN, "qkvg"))
+    if XLS:
+        task, active = schedule.stage_task(PLAN, "gate")
+        if active & (xl_done == 0):
+            qkvg.gate_stage(mb, task, w_qkvg, a_in, HIDDEN)
+    else:
+        task, active = schedule.stage_task(PLAN, "gate")
+        if active:
+            qkvg.gate_stage(mb, task, w_qkvg, a_in, HIDDEN)
     if schedule.has_stage(PLAN, "gate2"):
         GT1: tl.constexpr = schedule.stage_tasks(PLAN, "gate")
         GT2: tl.constexpr = schedule.stage_tasks(PLAN, "gate2")
@@ -433,7 +467,8 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
         attn_tail.oproj_stage(mb, task, w_o, RANK)
     task, active = schedule.stage_task(PLAN, "tail1")
     if active:
-        ah_lo, ah_hi = attn_tail.tail_stages(mb, task, h_in, alpha1, beta1, pre_gain, alpha2, RANK)
+        ah_lo, ah_hi = attn_tail.tail_stages(mb, task, h_in, alpha1, beta1, pre_gain, alpha2, RANK, h_w,
+                                               alpha1_w, beta1_w, gain_w)
         # [TR1a] out's alpha2 h' words into every rank's ffz now, fire-and-forget (the CTA's next wait is ex1's slot
         # table), not in unpool's boundary put.
         moe_tail.ah_put(mb, task, ah_lo, ah_hi, RANK)
@@ -577,6 +612,8 @@ def launch_layer(scratch, step, layer, bases, attn_ops, moe_ops, tap, tap_slot, 
     ``warm_next``: the next kernel layer's fused weight, warmed into the MALL by a verify launch (MWT), or None."""
     if multi_req is None:
         multi_req = served_multi_req(full, rows, chain)
+    # [TLF] every launch writes whole residual rows (the next launch's tail2 forms u from them)
+    whole_rows = whole_rows or attn_tail.tlf_rows(rows)
     if kv_page not in (64, 16) or (kv_page == 16 and attn_ops[6].dtype != torch.float8_e4m3fn):
         raise ValueError("kv_page: 64, or 16 with an FP8 e4m3 cache")
     plan = layer_plan(full, rows, chain, proj_in is None, proj_out is not None, bf16_experts, multi_req, kv_page,

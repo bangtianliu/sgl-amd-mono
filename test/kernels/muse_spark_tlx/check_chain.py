@@ -81,7 +81,7 @@ def compare(got, want, rank, what, fails):
     for bit: a layer handing on owned columns against those columns of the whole rows."""
     own = R.owned(rank)
     for i, ((h, a, whole), (hw, aw, _)) in enumerate(zip(got, want)):
-        h_want = hw if whole else hw[:, own]
+        h_want = hw if whole or h.shape[1] == hw.shape[1] else hw[:, own]  # TLF whole rows (rows <= 8) handed on
         if not torch.equal(h, h_want):
             fails.append(f"{what} layer {i}: residual {'rows' if whole else 'owned columns'} differ from the whole-rows launch's ({(h != h_want).sum().item()} values)")  # fmt: skip
         if not torch.equal(a, aw):
@@ -178,9 +178,16 @@ def main():
         place(case, 1000 + c + 101 * args.seed, dev)
         fill(model, case, 2000 + c + 101 * args.seed)
         if not args.no_ref:
+            prev = None
             for i in range(LAYERS):
                 CL.OPTS.sentinel = args.sentinel and i in runner.bf16_layers
-                CL.cell(runner, model, cpu, case, i, 3000 + 10 * c + i + 101 * args.seed, fails, alone=False)  # fmt: skip
+                # a launch that reads the previous launch's qnext projection: its reference inputs are that launch's
+                # outputs (as check_layer's ``chained``), not a fresh draw
+                chained = None
+                if prev is not None and not runner._plan_of(i, case.rows, case.q_len)[0]:
+                    chained = (prev[0]["h"].clone(), prev[0]["a"].clone())
+                prev = CL.cell(runner, model, cpu, case, i, 3000 + 10 * c + i + 101 * args.seed, fails, alone=False,
+                               chained=chained)  # fmt: skip
             CL.OPTS.sentinel = False
         h, a = inputs(case, 4000 + c + 101 * args.seed, dev)
         want = chain(runner, case, h, a, whole=True)

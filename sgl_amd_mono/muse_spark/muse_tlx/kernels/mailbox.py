@@ -1141,18 +1141,27 @@ class Peers:
     deltas: tl.tensor
     rank: tl.constexpr
     parity: tl.tensor
+    BOU: tl.constexpr  # [BOU] 0: ``deltas`` holds the deltas; W > 0: ``deltas`` is the group's int64 [W] bases pointer
 
     @triton.constexpr_function
-    def __init__(self, deltas, rank, parity):
+    def __init__(self, deltas, rank, parity, BOU=0):
         self.deltas = deltas
         self.rank = tl.constexpr(rank)
         self.parity = parity
+        self.BOU = tl.constexpr(BOU)
 
     @triton.jit
     def _delta(self, peer):
-        W: tl.constexpr = self.deltas.shape[0]
-        i = pin(tl.arange(0, W), _peer_layout(W, tlx.num_warps()))
-        return tl.sum(tl.where(i == peer, self.deltas, 0), axis=0)
+        if self.BOU:
+            W1: tl.constexpr = self.BOU
+            d = bou_deltas(self.deltas, self.rank, W1)
+            i1 = pin(tl.arange(0, W1), _peer_layout(W1, tlx.num_warps()))
+            out = tl.sum(tl.where(i1 == peer, d, 0), axis=0)
+        else:
+            W: tl.constexpr = self.deltas.shape[0]
+            i = pin(tl.arange(0, W), _peer_layout(W, tlx.num_warps()))
+            out = tl.sum(tl.where(i == peer, self.deltas, 0), axis=0)
+        return out
 
     @triton.jit
     def translate(self, ptrs, peer):
@@ -1163,25 +1172,73 @@ class Peers:
     def translate_lanes(self, ptrs, peers):
         """``ptrs`` (on this rank's heap), each as seen on the rank in ``peers`` (a tensor like ``ptrs``; values past
         the group map to the last rank)."""
-        W: tl.constexpr = self.deltas.shape[0]
-        delta = tl.zeros(ptrs.shape, tl.int64)
-        for p in tl.static_range(W):
-            delta = where_in_layout(tl.minimum(peers, W - 1) == p, self._delta(p), delta)
-        return (ptrs.to(tl.int64) + delta).to(ptrs.dtype)
+        if self.BOU:
+            # [BOU] one load of the W bases for the W deltas
+            W1: tl.constexpr = self.BOU
+            d = bou_deltas(self.deltas, self.rank, W1)
+            i1 = pin(tl.arange(0, W1), _peer_layout(W1, tlx.num_warps()))
+            delta1 = tl.zeros(ptrs.shape, tl.int64)
+            for p1 in tl.static_range(W1):
+                delta1 = where_in_layout(tl.minimum(peers, W1 - 1) == p1, tl.sum(tl.where(i1 == p1, d, 0), axis=0),
+                                         delta1)
+            out = (ptrs.to(tl.int64) + delta1).to(ptrs.dtype)
+        else:
+            W: tl.constexpr = self.deltas.shape[0]
+            delta = tl.zeros(ptrs.shape, tl.int64)
+            for p in tl.static_range(W):
+                delta = where_in_layout(tl.minimum(peers, W - 1) == p, self._delta(p), delta)
+            out = (ptrs.to(tl.int64) + delta).to(ptrs.dtype)
+        return out
+
+
+# [BOU] TLX_BOU=1: past 8 rows on a sliding layer the entry's 16 SGPRs of bases spilled (16 slots, read
+# once each where a stage translates a peer address). With BOU the Peers hold the bases pointer, and each translation
+# loads the W bases at its use (one non-pure asm: W s_load_dwordx2 through the scalar cache, one lgkmcnt wait), then
+# forms the same deltas (b - b[rank]) as load_peers. Same values: exact.
+@triton.constexpr_function
+def _bou_asm(W):
+    W = int(W)
+    return "\n".join([f"s_load_dwordx2 ${k}, ${W}, {8 * k}" for k in range(W)] + ["s_waitcnt lgkmcnt(0)"])
+
+
+@triton.constexpr_function
+def _bou_constraints(W):
+    return ",".join(["=&s"] * int(W) + ["s"])
+
+
+@triton.constexpr_function
+def _bou_dtypes(W):
+    return (tl.int64, ) * int(W)
 
 
 @triton.jit
-def load_peers(bases, rank: tl.constexpr, parity, WORLD: tl.constexpr):
-    """:class:`Peers` from the ``int64 [WORLD]`` heap bases of the group."""
+def bou_deltas(bases, rank: tl.constexpr, W: tl.constexpr):
+    """[BOU] load_peers' deltas from the bases, loaded here."""
+    v = tl.inline_asm_elementwise(_bou_asm(W), _bou_constraints(W), [bases.to(tl.int64)], dtype=_bou_dtypes(W),
+                                  is_pure=False, pack=1)
+    i = pin(tl.arange(0, W), _peer_layout(W, tlx.num_warps()))
+    b = tl.zeros([W], tl.int64)
+    for k in tl.static_range(W):
+        b = where_in_layout(i == k, v[k], b)
+    return b - v[rank]
+
+
+@triton.jit
+def load_peers(bases, rank: tl.constexpr, parity, WORLD: tl.constexpr, BOU: tl.constexpr = False):
+    """:class:`Peers` from the ``int64 [WORLD]`` heap bases of the group (``BOU``: loaded at each use)."""
     # Every thread holds all WORLD bases, loaded as scalars. The buffer-op conversion would turn a tensor load of the
     # bases into per-lane buffer loads, the translated pointers would then live in VGPRs, and every buffer store to a
     # peer would need a readfirstlane loop over the lanes' bases. The scalar loads keep the deltas, and the translated
     # bases, in SGPRs.
-    i = pin(tl.arange(0, WORLD), _peer_layout(WORLD, tlx.num_warps()))
-    b = tl.zeros([WORLD], tl.int64)
-    for k in tl.static_range(WORLD):
-        b = where_in_layout(i == k, tl.load(bases + k), b)
-    return Peers(b - tl.load(bases + rank), rank, parity)
+    if BOU:
+        out = Peers(bases, rank, parity, WORLD)
+    else:
+        i = pin(tl.arange(0, WORLD), _peer_layout(WORLD, tlx.num_warps()))
+        b = tl.zeros([WORLD], tl.int64)
+        for k in tl.static_range(WORLD):
+            b = where_in_layout(i == k, tl.load(bases + k), b)
+        out = Peers(b - tl.load(bases + rank), rank, parity)
+    return out
 
 
 @triton.constexpr_function

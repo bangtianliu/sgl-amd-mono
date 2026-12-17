@@ -121,6 +121,51 @@ KVW_HEAD_BASE = {False: 128, True: 64}  # by full
 # there 96 of them follow an unpool task, and out's first poll (vmcnt) waits for that task's 8 system-scope ffz puts.
 # The cost: out now precedes qnext on 128 of qnext's 160 CTAs.
 OUTN = os.environ.get("TLX_OUTN", "0") == "1"
+# [KTAB] TLX_KTAB=1: past 8 rows ten pointers read only in the tail (moe_ops 16 .. 23: pen_gain, w_post,
+# post_gain, alpha2, beta2, in_gain, h_next, a_out; proj_out, w_next) took 20 SGPR spill slots on every _mid: LLVM
+# loads the kernargs mid-kernel and holds them to the tail. With KTAB the host passes them once more in an int64 [10]
+# table (``ktab``, owned by ``_KTAB_CACHE``: one tensor a distinct pointer tuple, built before graph capture, never
+# freed or rewritten, so a captured graph replays the same table), and each use site loads its pointer there (one
+# non-pure s_load_dwordx2 through the scalar cache). Same pointers: exact.
+KTAB = os.environ.get("TLX_KTAB", "0") == "1"
+# [BOU] (mailbox.bou_deltas): past 8 rows on sliding layers, the peers' bases loaded at each use, not held.
+BOU_K = tl.constexpr(os.environ.get("TLX_BOU", "0") == "1")
+KTAB_N = 10
+_KTAB_CACHE: dict = {}
+
+
+def ktab_on(rows: int, plain: bool) -> bool:
+    """[KTAB] past 8 rows, not on a plain launch (own projection, no qnext; there, in the ISA, the freed slots went to
+    the peers' deltas, read in the poll loops)."""
+    return KTAB and rows > 8 and not plain
+
+
+def ktab_table(moe_ops, proj_out, w_next):
+    """[KTAB] The launch's int64 [10] pointer table (moe_ops 16 .. 23, proj_out, w_next), cached by the pointers."""
+    ts = tuple(moe_ops[16:24]) + (proj_out, w_next)
+    key = (ts[0].device, ) + tuple(t.data_ptr() for t in ts)
+    tab = _KTAB_CACHE.get(key)
+    if tab is None:
+        if ts[0].is_cuda:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("KTAB: the pointer table must be built before graph capture")
+            if any(p % 16 for p in key[1:]):
+                raise ValueError("KTAB: pointers must be 16-byte aligned (the kernel asserts multiple_of 16)")
+        tab = torch.tensor(key[1:], dtype=torch.int64, device=ts[0].device)
+        _KTAB_CACHE[key] = tab
+    return tab
+
+
+@triton.constexpr_function
+def _ktab_asm(i):
+    return f"s_load_dwordx2 $0, $1, {8 * int(i)}\ns_waitcnt lgkmcnt(0)"
+
+
+@triton.jit
+def _kp(ktab, I: tl.constexpr, like):
+    """[KTAB] pointer ``I`` of the table, typed as ``like`` (the kernel argument it stands for)."""
+    v = tl.inline_asm_elementwise(_ktab_asm(I), "=s,s", [ktab.to(tl.int64)], dtype=tl.int64, is_pure=False, pack=1)
+    return tl.multiple_of(v.to(like.dtype, bitcast=True), 16)
 
 
 def _bases(rows: int, next_qkvg: bool, *names: str) -> dict[str, int]:
@@ -191,6 +236,17 @@ OWN8_BASE = {8: 160, 16: 226}
 # and code on CTAs 192 .. would run ahead of the sliding attention tasks on CTAs 192 .. 193. There the code stage runs
 # on CTAs 0 .. 63 (as Gluon's), ahead of their gate task, which merge waits for only after attention.
 QN_CODE0 = os.environ.get("TLX_QN_CODE0", "1") == "1"
+# [CWG] (c=2 attention phase): past 8 rows in a launch that reads a handed-on projection, the code
+# warm on CTAs 0 .. 63 ran ahead of their gate task (MI355X, U = 64: gate end 8.85 us on CTAs 0 .. 63 against 7.21
+# on CTAs 64 .. 127), and the sliding merge waits for the gate (attention tasks end at 6.7). TLX_CWG=1: the code warm
+# runs after the CTA's gate task (same CTAs, same tasks). TLX_CWG=2: a sliding launch (KVW) runs it as 32 tasks on the
+# head CTAs 128 .. 159 after their head task (idle until merge); a full launch as before (its merge waits for the last
+# attention split, 10.6 us, not the gate, 8.8). Warm loads only: exact.
+CWG = int(os.environ.get("TLX_CWG", "0"))
+CWG_K = tl.constexpr(CWG)
+CWG_HEAD_BASE = 128
+CWG_HEAD_BASE_K = tl.constexpr(CWG_HEAD_BASE)
+CWG_HEAD_TASKS = 32
 # The full layer's gate runs on CTAs 160 .. 31 (wrapping), off most of the CTAs that run qkvg: an attention task
 # waits for its CTA's earlier qkvg and gate tasks. Not with qnext: without qkvg the attention inputs are ready at
 # once, and every CTA holds an attention task.
@@ -204,6 +260,11 @@ GATE_BASE_FULL = 160
 AOG_GATE2_BASE = 160
 # OP: past 8 rows, merge's tasks of each half of the rows (8 rows x MERGE_TASKS) on CTAs 128 .. 255.
 MERGE_HALF = 128
+# [MG2] (stamps: merge ends 4.5 us (sliding) / 6.1 us (full) after its last input at U = 64, as two
+# sequential halves on CTAs 128 .. 255). TLX_MG2=1: in a launch that reads a handed-on projection, merge2 (rows 8 .. 15)
+# on CTAs 0 .. 127, after their gate task, in parallel with merge on 128 .. 255. The cost OP avoided: oproj's w_o
+# stream on CTAs 0 .. 127 starts after their merge2 task. The same tasks on other CTAs: exact.
+MG2 = os.environ.get("TLX_MG2", "0") == "1"
 
 
 # QN-A: AOG on the launches that read or hand on a projection too (qnext). Without it a qnext consumer's
@@ -293,7 +354,8 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
         m = attn[-1]
         assert m.name == "merge" and m.base == MERGE_HALF, m
         attn = attn[:-1] + (Stage("merge", MERGE_HALF, m.base, reads=m.reads, writes=m.writes),
-                            Stage("merge2", MERGE_HALF, m.base, reads=m.reads, writes=m.writes))
+                            Stage("merge2", MERGE_HALF, 0 if (MG2 and not own_qkvg) else m.base, reads=m.reads,
+                                  writes=m.writes))
     l2 = LS8_L2 and not full and rows == 8 and chain == 8 and own_qkvg and not nq and not multi_req
     o17 = OWN17 and not full and rows in OWN8_BASE and chain == 8 and not multi_req and ag == 1
     if (l2 and LS8_L4) or o17:
@@ -304,6 +366,8 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
                                   writes=("part", "lse")), ) + attn[ai:]
     code = (Stage("code", 56, 200) if l2 else
             Stage("code", CODE_TASKS, 0 if (QN_CODE0 and not own_qkvg) else CODE_BASE))
+    if CWG == 2 and kvw and not full and abases["head"] == CWG_HEAD_BASE:
+        code = Stage("code", CWG_HEAD_TASKS, CWG_HEAD_BASE)  # [CWG] on the head CTAs, after their head task
     stages = ((code, ) + front + attn + moe_route.pre_stages(rows) +
               attn_tail.stages(_bases(rows, nq, "oproj", "tail"), rows) +
               moe_route.stages(_route_bases(rows, nq), rows) +
@@ -350,7 +414,7 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
                                 SPLITS: tl.constexpr, WIN: tl.constexpr, ROPE: tl.constexpr, TAP: tl.constexpr,
                                 WHOLE_ROWS: tl.constexpr, BF16_EXPERTS: tl.constexpr,
                                 KV_PAGE: tl.constexpr = attention.PAGE, MULTI: tl.constexpr = False,
-                                AG: tl.constexpr = 1):
+                                AG: tl.constexpr = 1, ktab=None):
     """One decode step of one layer on rank ``RANK``: every stage of ``PLAN`` in plan order."""
     (w_qkvg, a_in, seq_len, slot, page_table, table_stride, k_cache, v_cache, cos_sin, w_o, h_in, alpha1, beta1,
      pre_gain) = attn_ops
@@ -369,6 +433,10 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
     # fits beside the qkvg and gate stages' LDS (up to 8 rows: their x rows take 64 KB); past 8 rows (128 KB) they go
     # out after the gate task.
     AOG_EARLY: tl.constexpr = AG > 1 and schedule.rows(PLAN) <= 8
+    # [BOU] not on a plain launch (own projection, no qnext): there it moved spills into the peer polls (ISA)
+    BOU_L: tl.constexpr = BOU_K and schedule.rows(PLAN) > 8 and WIN > 0 and not (
+        schedule.has_stage(PLAN, "qkvg") and not schedule.has_stage(PLAN, "qnext"))
+    KT: tl.constexpr = ktab is not None
     # WE: on a qkvg CTA the task runs first, and its weight loads go out before the peers' bases and the launch tag
     # are loaded (scalar loads: their wait, lgkmcnt(0), would hold back the stream; qkvg.qkvg_stage_entry). Every
     # other CTA loads them at entry, as before. Both arms yield them, so each is loaded once, before any store (the
@@ -390,23 +458,45 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
         if we:
             if XL:
                 g_task, g_active = schedule.stage_task(PLAN, "gate")
-                deltas, tag = qkvg.qkvg_gate_entry(scratch, step, layer, bases, w_qkvg, a_in, HIDDEN, PLAN, RANK, WORLD,
-                                                   task, g_task, g_active)
+                if BOU_L:
+                    deltas, tag = qkvg.qkvg_gate_entry(scratch, step, layer, bases, w_qkvg, a_in, HIDDEN, PLAN, RANK,
+                                                       WORLD, task, g_task, g_active, True)
+                else:
+                    deltas, tag = qkvg.qkvg_gate_entry(scratch, step, layer, bases, w_qkvg, a_in, HIDDEN, PLAN, RANK, WORLD,
+                                                       task, g_task, g_active)
                 xl_done = g_active
             else:
-                deltas, tag = qkvg.qkvg_stage_entry(scratch, step, layer, bases, w_qkvg, a_in, HIDDEN, PLAN, RANK,
-                                                    WORLD, task)
+                if BOU_L:
+                    deltas, tag = qkvg.qkvg_stage_entry(scratch, step, layer, bases, w_qkvg, a_in, HIDDEN, PLAN, RANK,
+                                                        WORLD, task, True)
+                else:
+                    deltas, tag = qkvg.qkvg_stage_entry(scratch, step, layer, bases, w_qkvg, a_in, HIDDEN, PLAN, RANK,
+                                                        WORLD, task)
         else:
-            deltas = mailbox.load_peers(bases, RANK, layer & 1, WORLD).deltas
+            if BOU_L:
+                deltas = bases
+            else:
+                deltas = mailbox.load_peers(bases, RANK, layer & 1, WORLD).deltas
             tag = mailbox.launch_tag(step, layer)
-        peers = mailbox.Peers(deltas, RANK, layer & 1)
+        if BOU_L:
+            peers = mailbox.Peers(deltas, RANK, layer & 1, WORLD)
+        else:
+            peers = mailbox.Peers(deltas, RANK, layer & 1)
     else:
-        peers = mailbox.load_peers(bases, RANK, layer & 1, WORLD)
+        if BOU_L:
+            peers = mailbox.load_peers(bases, RANK, layer & 1, WORLD, True)
+        else:
+            peers = mailbox.load_peers(bases, RANK, layer & 1, WORLD)
         tag = mailbox.launch_tag(step, layer)
     mb = mailbox.Mailbox(scratch, tag, PLAN, peers)
-    task, active = schedule.stage_task(PLAN, "code")
-    if active:
-        code_warm.code_warm_stage(task, schedule.stage_tasks(PLAN, "code"), scratch, code_offset, code_quads)
+    # [CWG] past 8 rows without own qkvg: the code warm after the CTA's head task (on the head CTAs) or gate task.
+    CW_HEAD: tl.constexpr = CWG_K == 2 and not OWN and schedule.rows(PLAN) > 8 and (
+        schedule._stage_base(PLAN, "code") == CWG_HEAD_BASE_K)
+    CW_LATE: tl.constexpr = (CWG_K == 1 and not OWN and schedule.rows(PLAN) > 8) or CW_HEAD
+    if not CW_LATE:
+        task, active = schedule.stage_task(PLAN, "code")
+        if active:
+            code_warm.code_warm_stage(task, schedule.stage_tasks(PLAN, "code"), scratch, code_offset, code_quads)
     # KVW: the head tasks at entry (their input, the handed-on projection, is there at entry; layer_plan).
     KVW_K: tl.constexpr = schedule.has_region(PLAN, "kvw")
     OWN8: tl.constexpr = schedule.has_stage(PLAN, "own8")  # [L4]
@@ -415,6 +505,10 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
         if active:
             attention.head_stage(mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj_in, ROPE, OWN,
                                  KV_PAGE, KVW=True)
+    if CW_HEAD:
+        task, active = schedule.stage_task(PLAN, "code")
+        if active:
+            code_warm.code_warm_stage(task, schedule.stage_tasks(PLAN, "code"), scratch, code_offset, code_quads)
     (router_w, router_bias, w_pool, w13, w13s, s13_we, s13_se, s13_lin, s13_nb, w2, w2s, s2_we, s2_se, s2_lin, s2_nb,
      pre_exp_gain, pen_gain, w_post, post_gain, alpha2, beta2, in_gain, h_next, a_out) = moe_ops
 
@@ -448,6 +542,10 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
         task, active = schedule.stage_task(PLAN, "gate3")
         if active:
             qkvg.gate_stage(mb, GT1 + GT2 + task, w_qkvg, a_in, HIDDEN)
+    if CW_LATE and not CW_HEAD:
+        task, active = schedule.stage_task(PLAN, "code")
+        if active:
+            code_warm.code_warm_stage(task, schedule.stage_tasks(PLAN, "code"), scratch, code_offset, code_quads)
     G: tl.constexpr = schedule.grid(PLAN)
     if AG > 1:
         if not AOG_EARLY and not OWN:
@@ -510,8 +608,14 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
         attn_tail.oproj_stage(mb, task, w_o, RANK)
     task, active = schedule.stage_task(PLAN, "tail1")
     if active:
-        ah_lo, ah_hi = attn_tail.tail_stages(mb, task, h_in, alpha1, beta1, pre_gain, alpha2, RANK, h_w,
-                                               alpha1_w, beta1_w, gain_w)
+        # [KTAB] each table pointer is loaded in the branch that uses it, and passed on under its own name (a
+        # reassigned argument would merge with the kernarg after the branch and keep it live).
+        if KT:
+            ah_lo, ah_hi = attn_tail.tail_stages(mb, task, h_in, alpha1, beta1, pre_gain, _kp(ktab, 3, alpha2), RANK,
+                                                   h_w, alpha1_w, beta1_w, gain_w)
+        else:
+            ah_lo, ah_hi = attn_tail.tail_stages(mb, task, h_in, alpha1, beta1, pre_gain, alpha2, RANK, h_w,
+                                                   alpha1_w, beta1_w, gain_w)
         # [TR1a] out's alpha2 h' words into every rank's ffz now, fire-and-forget (the CTA's next wait is ex1's slot
         # table), not in unpool's boundary put.
         moe_tail.ah_put(mb, task, ah_lo, ah_hi, RANK)
@@ -619,14 +723,25 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
         if (MWG_K or MWR_K) and not BF16_EXPERTS:
             active = active & (union[3] > MWG_MIN)
         if active:
-            qkvg.mw_stage(task, w_next, scratch, layer < 0,
-                           qkvg.xmw(schedule.rows(PLAN)), schedule._stage_base(PLAN, "qkvg"))
+            if KT:
+                qkvg.mw_stage(task, _kp(ktab, 9, w_next), scratch, layer < 0,
+                               qkvg.xmw(schedule.rows(PLAN)), schedule._stage_base(PLAN, "qkvg"))
+            else:
+                qkvg.mw_stage(task, w_next, scratch, layer < 0,
+                               qkvg.xmw(schedule.rows(PLAN)), schedule._stage_base(PLAN, "qkvg"))
     task, active = schedule.stage_task(PLAN, "comb1")
     if active:
-        moe_tail.comb_stages(mb, task, pen_gain, RANK, BF16_EXPERTS)
+        if KT:
+            moe_tail.comb_stages(mb, task, _kp(ktab, 0, pen_gain), RANK, BF16_EXPERTS)
+        else:
+            moe_tail.comb_stages(mb, task, pen_gain, RANK, BF16_EXPERTS)
     task, active = schedule.stage_task(PLAN, "unpool")
     if active:
-        moe_tail.unpool_stages(mb, task, w_post, post_gain, alpha2, beta2, RANK, BF16_EXPERTS)
+        if KT:
+            moe_tail.unpool_stages(mb, task, _kp(ktab, 1, w_post), _kp(ktab, 2, post_gain), _kp(ktab, 3, alpha2),
+                                   _kp(ktab, 4, beta2), RANK, BF16_EXPERTS)
+        else:
+            moe_tail.unpool_stages(mb, task, w_post, post_gain, alpha2, beta2, RANK, BF16_EXPERTS)
     if MWR_K and not BF16_EXPERTS:
         if schedule.has_stage(PLAN, "mw"):
             # [MWR] the CTAs past the mw stage's tasks (counted from its base) take its tasks, one each, at <= MWG_MIN
@@ -636,9 +751,22 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
             r_task, r_active = schedule.stage_task(PLAN, "mw")
             r_task = r_task - MWN
             if (r_task >= 0) & (r_task < MWN) & (union[3] <= MWG_MIN):
-                qkvg.mw_stage(r_task, w_next, scratch, layer < 0,
-                               qkvg.xmw(schedule.rows(PLAN)), schedule._stage_base(PLAN, "qkvg"))
+                if KT:
+                    qkvg.mw_stage(r_task, _kp(ktab, 9, w_next), scratch, layer < 0,
+                                   qkvg.xmw(schedule.rows(PLAN)), schedule._stage_base(PLAN, "qkvg"))
+                else:
+                    qkvg.mw_stage(r_task, w_next, scratch, layer < 0,
+                                   qkvg.xmw(schedule.rows(PLAN)), schedule._stage_base(PLAN, "qkvg"))
     task, active = schedule.stage_task(PLAN, "out")
+    if KT:
+        # out / qnext: the last uses, so these rebindings merge with nothing (no kernarg read after them)
+        post_gain = _kp(ktab, 2, post_gain)
+        beta2 = _kp(ktab, 4, beta2)
+        in_gain = _kp(ktab, 5, in_gain)
+        h_next = _kp(ktab, 6, h_next)
+        a_out = _kp(ktab, 7, a_out)
+        proj_out = _kp(ktab, 8, proj_out)
+        w_next = _kp(ktab, 9, w_next)
     OPR: tl.constexpr = schedule.stage_tasks(PLAN, "out") // schedule.rows(PLAN)
     if schedule.has_stage(PLAN, "qnext") and schedule.rows(PLAN) > 8 and QN_WIDE_K:
         # QN-B (as Gluon): past 8 rows out's 128 tasks share CTAs with qnext's 160. Those CTAs issue their qnext
@@ -690,11 +818,13 @@ def launch_layer(scratch, step, layer, bases, attn_ops, moe_ops, tap, tap_slot, 
                  scratch.view(torch.int32) if proj_out is None else proj_out,
                  next_qkvg if next_qkvg is not None else attn_ops[0] if warm_next is None else warm_next)
 
+    ktab = ktab_table(moe_ops, proj_args[1], proj_args[2]) if ktab_on(rows, proj_in is None and proj_out is None) else None
+
     def kernel_args(code):
         return (scratch, step, layer, bases, attn_ops, moe_ops, *tap_args, *code, *proj_args, plan.key, rank,
                 attn_splits(full, rows, multi_req), 0 if full else window, not full, tap is not None, whole_rows,
                 bf16_experts, kv_page, multi_req, aog(full, rows, chain, proj_in is None, proj_out is not None,
-                                                      multi_req, kv_page))
+                                                      multi_req, kv_page), ktab)
 
     # FP fusion is passed explicitly: both compilers fuse by default today, and upstream Triton turns that default
     # off in 3.10, which would change the numerics silently on a Triton bump.

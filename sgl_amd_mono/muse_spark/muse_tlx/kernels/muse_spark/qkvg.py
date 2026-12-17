@@ -187,7 +187,7 @@ def qkvg_stage(mb, task, w, a, a_stride):
 
 @triton.jit
 def qkvg_stage_entry(scratch, step, layer, bases, w, a, a_stride, PLAN: tl.constexpr, RANK: tl.constexpr,
-                     WORLD: tl.constexpr, task):
+                     WORLD: tl.constexpr, task, BOU: tl.constexpr = False):
     """:func:`qkvg_stage` as a CTA's first task (WE): its x and weight loads go out first; the peers' bases and the
     launch tag load after x lands (scalar loads: their wait would otherwise hold back the stream at entry). Returns
     the peers' deltas and the tag (``mailbox.load_peers``, ``mailbox.launch_tag``) for the CTA's later tasks."""
@@ -209,17 +209,17 @@ def qkvg_stage_entry(scratch, step, layer, bases, w, a, a_stride, PLAN: tl.const
     x_smem = bf16.load_global_rows(a, a_stride, half * (HIDDEN // KSPLIT), HIDDEN // KSPLIT, R)
     # After x's barrier: ahead of it, the scheduler hoists these scalar loads above the stream's first loads, and the
     # descriptors' lgkmcnt(0) then waits for them.
-    deltas = mailbox.load_peers(bases, RANK, layer & 1, WORLD).deltas
+    deltas = mailbox.load_peers(bases, RANK, layer & 1, WORLD, BOU).deltas
     tag = mailbox.launch_tag(step, layer)
     out = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)  # FP32 [RP, 16]
-    mb = mailbox.Mailbox(scratch, tag, PLAN, mailbox.Peers(deltas, RANK, layer & 1))
+    mb = mailbox.Mailbox(scratch, tag, PLAN, mailbox.Peers(deltas, RANK, layer & 1, WORLD if BOU else 0))
     _put_rows(mb, "qkvg", out, half * GATE_ROW + blk * 16)
     return deltas, tag
 
 
 @triton.jit
 def qkvg_gate_entry(scratch, step, layer, bases, w, a, a_stride, PLAN: tl.constexpr, RANK: tl.constexpr,
-                    WORLD: tl.constexpr, task, g_task, g_active):
+                    WORLD: tl.constexpr, task, g_task, g_active, BOU: tl.constexpr = False):
     """[XL] :func:`qkvg_stage_entry`, then (``g_active``) the CTA's gate task ``g_task`` on the x rows already in LDS
     instead of loading them again. The caller guarantees ``g_task == task`` (both stages from one base), so the K half
     is the same. Returns the peers' deltas and the tag."""
@@ -239,10 +239,10 @@ def qkvg_gate_entry(scratch, step, layer, bases, w, a, a_stride, PLAN: tl.conste
         GROUP_STRIDE=0,
     )
     x_smem = bf16.load_global_rows(a, a_stride, half * (HIDDEN // KSPLIT), HIDDEN // KSPLIT, R)
-    deltas = mailbox.load_peers(bases, RANK, layer & 1, WORLD).deltas
+    deltas = mailbox.load_peers(bases, RANK, layer & 1, WORLD, BOU).deltas
     tag = mailbox.launch_tag(step, layer)
     out = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)  # FP32 [RP, 16]
-    mb = mailbox.Mailbox(scratch, tag, PLAN, mailbox.Peers(deltas, RANK, layer & 1))
+    mb = mailbox.Mailbox(scratch, tag, PLAN, mailbox.Peers(deltas, RANK, layer & 1, WORLD if BOU else 0))
     _put_rows(mb, "qkvg", out, half * GATE_ROW + blk * 16)
     if g_active:
         g_blk = g_task // KSPLIT

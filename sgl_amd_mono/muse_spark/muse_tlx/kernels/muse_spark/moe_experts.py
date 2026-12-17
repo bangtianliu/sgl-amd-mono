@@ -353,7 +353,10 @@ L_EP = tl.constexpr(G(gl.BlockedLayout([1, 2], [16, 4], [1, NW], [0, 1])))
 # [M_DUP, BLOCK_N // 4] layout of each half: a thread's even / odd word, stored as one dwordx2 (``rz``).
 _EP3 = gl.BlockedLayout([1, 1, 2], [16, 4, 1], [1, NW, 1], [2, 0, 1])
 L_EP3 = tl.constexpr(G(_EP3))
-L_EP2 = tl.constexpr(G(gl.SliceLayout(2, _EP3)))
+# L_EP2 is SliceLayout(2, _EP3) written as the 2-D blocked layout with the same register, lane and warp bases (the
+# slice drops _EP3's in-register dimension 2). fbtriton's TLX verifier (0e44fb48, 6f4f919e) stops at its layout
+# reconciliation iteration limit when the rz puts pin the slice form, past one row.
+L_EP2 = tl.constexpr(G(gl.BlockedLayout([1, 1], [16, 4], [1, NW], [0, 1])))
 # [RO3] ex2's [M_DUP, BLOCK_N // 4] word pairs with rows 2 w, 2 w + 1 in wave w (32 lanes a row): a wave's (or a
 # half-wave's) pairs go to one row owner.
 L_RO3 = tl.constexpr(G(gl.BlockedLayout([1, 1], [2, 32], [NW, 1], [1, 0])))
@@ -727,9 +730,10 @@ def ex2_rpv_union(union):
 @triton.jit
 def _row_vec4(wt, expert):
     """[RPV4] :func:`_row_vec3` from :func:`_rows_t`: ``[M_DUP]`` in ``_sl(1, _twt_layout)`` (``_sl(1, L_W8)``)."""
-    TT: tl.constexpr = _twt_layout(wt.shape[1])
-    hit = pin((wt & 0xFFFF) == expert, TT)
-    return tl.max(pin(tl.where(hit, (wt >> 16) - 1, -1), TT), axis=1)
+    # wt is _rows_t's local_load, already in _twt_layout, and these elementwise ops keep it: no pins. fbtriton's TLX verifier
+    # (0e44fb48, 6f4f919e) stops at its layout reconciliation iteration limit when they re-pin it (rows 16, RPV 4 and 5).
+    hit = (wt & 0xFFFF) == expert
+    return tl.max(tl.where(hit, (wt >> 16) - 1, -1), axis=1)
 
 
 @triton.jit

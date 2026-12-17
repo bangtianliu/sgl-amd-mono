@@ -531,6 +531,8 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
         task1, active1 = schedule.stage_task(PLAN, "ex1")
         task2, active2 = schedule.stage_task(PLAN, "ex2")
         task2 = tl.where(active2, task2, 0)
+        # [PX2] With TP2, not on an AOG launch (AG > 1: a full verify layer, no next qkvg): PX2 + TP2 there spilled 1 VGPR.
+        PX2L: tl.constexpr = moe_experts.px2(schedule.rows(PLAN)) and not (moe_experts.TP2 and AG > 1)
         if schedule.rows(PLAN) <= moe_experts.KSPLIT_ROWS:
             # Up to KSPLIT_ROWS rows a CTA's ex1 and ex2 tasks run in parts: ex1's routes and weights (the first slots'
             # experts come from route alone, so their weights go out before the slot-table wait), the A operand, ex1's
@@ -560,6 +562,9 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
                 union = moe_experts.ex1_union(mb)
             first1 = moe_experts.ex1_first(task1, union, w13, w13s, s13_we, s13_se, s13_lin, s13_nb,
                                            moe_experts.eq2(schedule.rows(PLAN)))
+            if PX2L:
+                # [PX2] past 64 distinct experts: the short second batches' picks and h1 offsets, in the xq wait
+                px2b = moe_experts.ex2_px2_prep(mb, union, task2)
             a1 = moe_experts.ex1_xq(mb)
             if active1:
                 moe_experts.ex1_stage(mb, task1, a1, union, first1, w13, w13s, s13_we, s13_se, s13_lin, s13_nb)
@@ -567,6 +572,9 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
         if active2:
             if moe_experts.PKE and moe_experts.slr(schedule.rows(PLAN)) and schedule.rows(PLAN) > moe_experts.KSPLIT_ROWS:
                 moe_experts.ex2_finish(mb, task2, loads2, e2, union, w2, w2s, s2_we, s2_se, s2_lin, s2_nb, RANK, pkeb)
+            elif PX2L:
+                moe_experts.ex2_finish(mb, task2, loads2, e2, union, w2, w2s, s2_we, s2_se, s2_lin, s2_nb, RANK, None,
+                                       px2b)
             else:
                 moe_experts.ex2_finish(mb, task2, loads2, e2, union, w2, w2s, s2_we, s2_se, s2_lin, s2_nb, RANK)
     # MWT: the next layer's q | k | v rows into the MALL (w_next), on the unpool CTAs between ex2 and unpool.

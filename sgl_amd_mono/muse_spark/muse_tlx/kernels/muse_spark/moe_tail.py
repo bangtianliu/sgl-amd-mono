@@ -488,8 +488,11 @@ def out_stage(
             ``[rows, 1024]``.
         tap, tap_col, tap_row: With ``TAP``, every task also stores its columns of ``bf16(h'')`` at ``tap + row *
             tap_row + tap_col``.
+        WHOLE_ROWS: 2: whole rows, and ``a_out`` is the final norm of bf16(h'') (F2', the last layer; it uses
+            ``anxf``, so not with ``PUBLISH``).
         PUBLISH: Also publish the words in ``anx`` and raise ``anxf`` (the fused next-layer QKV projection).
     """
+    tl.static_assert(not (WHOLE_ROWS == 2 and PUBLISH), "F2' and qnext both use anxf")
     row, task, _ = schedule.row_task(mb.plan, task, PER_ROW)
     launch_mb = mb
     mb = mb.row(row)
@@ -522,7 +525,24 @@ def out_stage(
     y_hi = (pw & -65536).to(tl.float32, bitcast=True) * post_hi
     h_lo = fma_in_layout(b_lo, y_lo * inv, ah_lo.to(tl.float32, bitcast=True))
     h_hi = fma_in_layout(b_hi, y_hi * inv, ah_hi.to(tl.float32, bitcast=True))
-    word = _bf16_word(h_lo * inv2 * in_lo, h_hi * inv2 * in_hi)
+    if WHOLE_ROWS == 2:
+        # F2' (the last layer, WHOLE_ROWS 2): ``a_out`` is the model's final norm of bf16(h''), SGLang's
+        # ``pre_norm(h.to(bf16))``, not the inner layers' norm of the fp32 h''. Its sum of squares spans the row's
+        # PER_ROW out tasks, one a CTA: each puts its part as the payload of ``anxf`` pair ``task``, then polls the
+        # row's PER_ROW pairs and sums them in one order (every task the same). An exchange within the stage: out
+        # runs in one round (``stage_task``), so every task of the row is resident and puts its part before it polls.
+        hb_lo = h_lo.to(tl.bfloat16).to(tl.float32)
+        hb_hi = h_hi.to(tl.bfloat16).to(tl.float32)
+        part = tl.sum(hb_lo * hb_lo + hb_hi * hb_hi, axis=0)
+        # The row's PER_ROW pairs, in every wave (a replicated layout: one put, and each wave sums them alone).
+        k = pin(tl.arange(0, PER_ROW), LANES)
+        mb.put_pinned("anxf", k * 0 + task, pin(tl.full(k.shape, 0.0, tl.float32) + part, LANES), LANES, mask=k == 0,
+                      EACH=True)
+        got = mb.poll_many_pinned(("anxf", ), (k, ), LANES)[0]
+        inv_f = tl.rsqrt(tl.sum(got.to(tl.float32, bitcast=True), axis=0) / HIDDEN + PRE_EPS)
+        word = _bf16_word(hb_lo * inv_f * in_lo, hb_hi * inv_f * in_hi)
+    else:
+        word = _bf16_word(h_lo * inv2 * in_lo, h_hi * inv2 * in_hi)
     if PUBLISH:
         # First: raise_flag waits for every earlier store of the wave.
         mb.store_words("anx", i, word)

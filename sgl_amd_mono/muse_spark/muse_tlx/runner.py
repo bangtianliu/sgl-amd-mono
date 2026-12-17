@@ -185,6 +185,9 @@ STEP_PREP = True
 # the norm's gain and eps as an inner layer's) is the final hidden state, not SGLang's
 # torch norm of the residual rounded to bf16 first (``_final_norm``). Not bit-exact with it.
 FINAL_NORM_IN_LAUNCH = False
+# F2': the last launch's ``a_out`` is the final norm of bf16(h'') (``moe_tail.out_stage``, WHOLE_ROWS 2): SGLang's
+# ``_final_norm`` math in the launch, its sum of squares in another order; not the torch norm after it
+F2P = os.environ.get("SGLANG_AMD_MONO_MUSE_TLX_F2P", "0") == "1"
 # the kernels' input-norm eps (``moe_tail.PRE_EPS``): the final norm folds in only with it
 _KERNEL_PRE_EPS = 1e-5
 
@@ -676,6 +679,8 @@ class MuseTlxRunner:
         """The kernel layers that launch variant ``key`` serves."""
         full = key[0]
         js = [j for j in sorted(self.kernel_layers) if self.layers[j].full == full]
+        if key[3] == 2:  # F2': the model's last layer only
+            js = [j for j in js if j + 1 == len(self.modules)]
         if len(key) == 7:  # (..., own, nxt): the layers of that qnext role
             js = [j for j in js if self._plan_of(j, key[1], key[2]) == tuple(key[5:])]
         return js
@@ -802,6 +807,8 @@ class MuseTlxRunner:
             pn = self._plan_of(i, rows, q_len)
             role = () if pn == (True, False) else pn  # qnext roles key (..., own, nxt): served precompiles them too
             out.add((full, rows, q_len, True, False) + role)
+            if F2P and not CHECK and i + 1 == len(self.modules):
+                out.add((full, rows, q_len, 2, False) + role)
             if i + 1 in self.kernel_layers and not CHECK:
                 out.add((full, rows, q_len, False, False) + role)
                 out.add((full, rows, q_len, False, True) + role)
@@ -1018,6 +1025,8 @@ class MuseTlxRunner:
         if checked:
             self._check_positions(positions, seq_len, rows)
         whole = whole_rows(i, self.kernel_layers, checked)
+        if whole and pre_norm_dtype == torch.bfloat16 and self._f2p_folds(i, checked):
+            whole = 2  # F2': the launch's a_out is the final norm
         # a tap on an owned-columns launch is the kernel's (bf16(h'') stored per task); on a
         # whole-rows one (SGLang's successor, check mode) the rows are copied
         tap = aux.unflatten(1, (-1, HIDDEN)) if tapped and not whole else None
@@ -1040,7 +1049,7 @@ class MuseTlxRunner:
             # rounds them to pre_norm_dtype first)
             if not whole:
                 raise RuntimeError(f"Muse Spark TLX launch: layer {i} rounds to {pre_norm_dtype} before its norm, its launch keeps owned columns")  # fmt: skip
-            if self._final_norm_folds(i, checked):
+            if whole == 2 or self._final_norm_folds(i, checked):
                 return stream, a_out
             return stream, self._final_norm(i, stream, pre_norm_dtype)
         return stream, a_out
@@ -1056,6 +1065,21 @@ class MuseTlxRunner:
         if not getattr(self, "_final_norm_logged", False):
             self._final_norm_logged = True
             logger.info("Muse Spark TLX monokernels: rank %d final norm (eps %s) %s", self.rank, eps, "in the last launch" if folds else "as SGLang's torch norm")  # fmt: skip
+        return folds
+
+    def _f2p_folds(self, i: int, checked: bool) -> bool:
+        """Whether layer ``i``'s launch computes the final norm of bf16(h'') (``F2P``): the model's last layer, not
+        in check mode, and only with the kernels' eps."""
+        if not F2P or checked or i + 1 != len(self.modules):
+            return False
+        eps = getattr(getattr(self.boundaries[i], "_pre_norm", None), "eps", None)
+        folds = eps is not None and abs(float(eps) - _KERNEL_PRE_EPS) < 1e-12
+        if not getattr(self, "_f2p_logged", False):
+            self._f2p_logged = True
+            logger.info("Muse Spark TLX monokernels: rank %d final norm (eps %s) %s", self.rank, eps, "of bf16(h'') in the last launch (F2')" if folds else "as SGLang's torch norm")  # fmt: skip
+        if folds and not getattr(self, "_f2p_fold_logged", False):
+            self._f2p_fold_logged = True
+            logger.info("F2P folded layer=%d eps=%s rank=%d", i, eps, self.rank)
         return folds
 
     def _final_norm(self, i: int, stream, dtype):

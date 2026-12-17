@@ -81,6 +81,14 @@ CW = tl.constexpr(os.environ.get("TLX_CW", "0") == "1")
 # [LS2] TLX_LS2=1: up to 8 rows on the SLR path, a lane with at most two positions (the lone lanes: slots 32 + 2 l and
 # 33 + 2 l) gathers, stores and loops over two positions instead of S = 8. The same products and puts per slot.
 LS2 = tl.constexpr(os.environ.get("TLX_LS2", "0") == "1")
+# [PKE] TLX_PKE=1 (with LS2): a lone lane's (two positions) row picks and h1 row offsets are computed right after the
+# union is built (ex1's xq wait), into LDS, and its ex2 gather polls h1 from them: the picks / address math and its
+# LDS round trips leave the path between ex1's end and the h1 poll. The same picks and rows: the same values.
+PKE = tl.constexpr(LS2 and os.environ.get("TLX_PKE", "0") == "1")
+# [LS2B] TLX_LS2B=1 (with LS2): LS2's two-position and S-position lanes as two ifs (as PKE): the one if / else put the
+# two-position code behind a merge with the S-position code's pending prefetches, and its first VGPR writes waited
+# vmcnt(0) on the w2 tiles in flight. The same code per lane: the same values.
+LS2B = tl.constexpr(LS2 and os.environ.get("TLX_LS2B", "0") == "1")
 LT_ROWS = tl.constexpr(8)  # [LT8] the lone-tile path up to 8 rows only
 # [LTN] TLX_LTN=1: up to LT_ROWS rows and 2 L <= EX1_TASKS (L = items - 2 EX1_TASKS lone items: 33 .. 40 distinct
 # experts), lone item l runs on two CTAs: columns 0 .. 31 (intermediates 0 .. 15) on CTA l, columns 32 .. 63 on CTA
@@ -1802,7 +1810,7 @@ def _ex2_tail_batch(mb, task, union, lane, count, w2, w2s, stride_we, stride_se,
 
 @triton.jit
 def ex2_finish(mb, task, loads, expert, union, w2, w2s, stride_we, stride_se, stride_slin, stride_snb,
-               RANK: tl.constexpr):
+               RANK: tl.constexpr, PKEB=None):
     R: tl.constexpr = schedule.rows(mb.plan)
     RP: tl.constexpr = _next_pow2(R)
     S: tl.constexpr = _cmin(RP, EX2_GATHER)
@@ -1821,7 +1829,18 @@ def ex2_finish(mb, task, loads, expert, union, w2, w2s, stride_we, stride_se, st
         else:
             tiles += (_ex2_loads(task, True, _slot_expert(union, lane + k * LANES), w2, w2s, stride_we, stride_se,
                                  stride_slin, stride_snb), )
-    if SLR and LS2:
+    if SLR and (PKE or LS2B):
+        # [PKE] [LS2B] Two ifs, the two-position lane's first: as one if / else the structurizer put the two-position code
+        # after the S-position code's first part, and the merge's pending S-position loads made its first VGPR
+        # writes wait vmcnt(0) (the w2 tiles in flight) before the h1 poll.
+        two = _lane_slot(lane, 2, count) < 0
+        if two:
+            _ex2_slr_lane(mb, task, union, lane, count, tiles, w2, w2s, stride_we, stride_se, stride_slin, stride_snb,
+                          2, A, RANK, PKEB)
+        if not two:
+            _ex2_slr_lane(mb, task, union, lane, count, tiles, w2, w2s, stride_we, stride_se, stride_slin, stride_snb,
+                          S, A, RANK)
+    elif SLR and LS2:
         # [LS2] A lane whose position 2 holds no slot runs two positions; the rest as before (S of them).
         if _lane_slot(lane, 2, count) < 0:
             _ex2_slr_lane(mb, task, union, lane, count, tiles, w2, w2s, stride_we, stride_se, stride_slin, stride_snb,
@@ -1887,12 +1906,100 @@ def ex2_finish(mb, task, loads, expert, union, w2, w2s, stride_we, stride_se, st
 
 
 @triton.jit
+def ex2_pke_prep(mb, union, task2):
+    """[PKE] At the union (before ex1's xq wait): for an SLR lane with two positions (a lone lane), :func:`_ex2_gather_lane`'s
+    picks and h1 row offsets of the two positions into LDS: ``picks_smem`` ``int32 [2, M_DUP]`` (as the gather's),
+    ``rp_smem`` ``int32 [2, RP]`` (the unmasked picks: routed where >= 0) and ``off_smem`` ``int32 [2, RP]``
+    (``row_offset(row) + pick H1_WORDS`` of the row the gather polls). Other lanes store nothing."""
+    R: tl.constexpr = schedule.rows(mb.plan)
+    RP: tl.constexpr = _next_pow2(R)
+    S: tl.constexpr = 2
+    picks_smem = tlx.local_view(tlx.local_alloc((S, M_DUP), tl.int32, 1), 0)
+    rp_smem = tlx.local_view(tlx.local_alloc((S, RP), tl.int32, 1), 0)
+    off_smem = tlx.local_view(tlx.local_alloc((S, RP), tl.int32, 1), 0)
+    lane = task2 // (NB2 // EX2_BLOCKS)
+    ids, owner, slot, count, table = union
+    if _lane_slot(lane, 2, count) < 0:
+        L3: tl.constexpr = _l3(RP)
+        PLs: tl.constexpr = _sl(0, _sl(2, L3))
+        NP: tl.constexpr = table.shape[0]
+        SH: tl.constexpr = [S, NP, RP]
+        j = ar(S, _sl(1, _sl(2, L3)))[:, None, None]
+        want = pin(tl.broadcast_to(_lane_slot(lane, j, count), SH), L3)
+        want = pin(where_in_layout(want >= 0, want, _lane_slot(lane, 0, count)), L3)
+        own = pin(tl.broadcast_to(cvt(owner, PLs)[None, :, None], SH), L3)
+        mine = pin(tl.broadcast_to(cvt(slot, PLs)[None, :, None], SH), L3)
+        t3 = pin(tl.broadcast_to(cvt(table, _sl(0, L3))[None, :, :], SH), L3)
+        hit = pin((own > 0) & (mine == want), L3)
+        TP: tl.constexpr = _sl(1, L3)
+        picks = pin(tl.max(pin(tl.where(hit, t3, -1), L3), axis=1), TP)  # [S, RP]
+        ks = pin(tl.broadcast_to(ar(S, _sl(1, TP))[:, None], [S, RP]), TP)
+        valid = pin(_lane_slot(lane, ks, count) >= 0, TP)
+        tlx.local_store(tlx.local_slice(picks_smem, [0, 0], [S, RP]), pin(tl.where(valid, picks, -1), TP))
+        for k in tl.static_range(4):
+            if (RP << k) < M_DUP:
+                tlx.local_store(tlx.local_slice(picks_smem, [0, RP << k], [S, RP << k]),
+                                pin(tl.full([S, RP << k], -1, tl.int32), L_PICKS_ROW))
+        r = pin(tl.broadcast_to(ar(RP, _sl(0, TP))[None, :], [S, RP]), TP)
+        routed = pin(picks >= 0, TP)
+        first = pin(tl.broadcast_to(tl.min(pin(tl.where(routed, r, RP), TP), axis=1)[:, None], [S, RP]), TP)
+        first_pick = pin(tl.broadcast_to(tl.max(pin(tl.where(r == first, picks, -1), TP), axis=1)[:, None], [S, RP]),
+                         TP)
+        row = pin(tl.where(routed, r, first), TP)
+        pick = pin(tl.where(routed, picks, first_pick), TP)
+        tlx.local_store(rp_smem, picks)
+        tlx.local_store(off_smem, pin(mb.row_offset(row) + pick * H1_WORDS, TP))
+    return picks_smem, rp_smem, off_smem
+
+
+@triton.jit
+def _ex2_gather_pke(mb, S: tl.constexpr, PKEB):
+    """[PKE] :func:`_ex2_gather_lane` (SLR, ``S`` = 2 positions) from ex2_pke_prep's offsets and picks: the same h1
+    rows polled and stored to LDS the same way."""
+    R: tl.constexpr = schedule.rows(mb.plan)
+    RP: tl.constexpr = _next_pow2(R)
+    picks_smem, rp_smem, off_smem = PKEB
+    MS: tl.constexpr = S * M_DUP
+    D: tl.constexpr = M_DUP // RP
+    W4: tl.constexpr = _b([1, D, 1, 1], [1, 1, 1, 64], [8, 1, 1, 1], [3, 2, 1, 0])
+    S4: tl.constexpr = _b([1, D, 1, 2], [1, 1, 16, 4], [8, 1, 1, 1], [3, 2, 1, 0])
+    WL: tl.constexpr = _sl(1, W4)
+    SL: tl.constexpr = _sl(1, S4)
+    SH_W: tl.constexpr = [S, RP, INTER // 8]
+    SH_S: tl.constexpr = [S, RP, NB64]
+    v = pin(tl.broadcast_to(ar(INTER // 8, _sl(0, _sl(1, WL)))[None, None, :], SH_W), WL)
+    b = pin(tl.broadcast_to(ar(NB64, _sl(0, _sl(1, SL)))[None, None, :], SH_S), SL)
+    off_w = pin(tl.broadcast_to(local_load(off_smem, _sl(2, WL))[:, :, None], SH_W), WL)
+    routed_w = pin(tl.broadcast_to(local_load(rp_smem, _sl(2, WL))[:, :, None], SH_W), WL) >= 0
+    off_s = pin(tl.broadcast_to(local_load(off_smem, _sl(2, SL))[:, :, None], SH_S), SL)
+    routed_s = pin(tl.broadcast_to(local_load(rp_smem, _sl(2, SL))[:, :, None], SH_S), SL) >= 0
+    got = mb.poll_pinned("h1", off_w + v, WL)
+    sc = mb.poll_pinned("h1", off_s + INTER // 8 + b, SL)
+    got = pin(tl.where(routed_w, got, 0), WL)
+    sc = pin(tl.where(routed_s, sc, 0), SL)
+    got = pin(tl.broadcast_to(tl.expand_dims(got, 1), [S, D, RP, INTER // 8]), W4)
+    sc = pin(tl.broadcast_to(tl.expand_dims(sc, 1), [S, D, RP, NB64]), S4)
+    b0, b1 = tl.split(pin(tl.reshape(sc, [MS, NB64 // 2, 2]), L_PAIRS3))
+    lo, hi = tl.split(pin(tl.reshape(cvt(b0 | (b1 << 8), L_ACC2), [MS, NB64 // 4, 2]), L_PAIRS3))
+    p_words, p_smem = _a_buffer(MS, INTER // 2)
+    s_words, s_smem = _a_buffer(MS, INTER // 32)
+    tlx.local_store(p_words, tl.reshape(got, [MS, INTER // 8]))
+    tlx.local_store(s_words, lo | (hi << 16))
+    tl.debug_barrier()
+    return p_smem, s_smem
+
+
+@triton.jit
 def _ex2_slr_lane(mb, task, union, lane, count, tiles, w2, w2s, stride_we, stride_se, stride_slin, stride_snb,
-                  S: tl.constexpr, A: tl.constexpr, RANK: tl.constexpr):
+                  S: tl.constexpr, A: tl.constexpr, RANK: tl.constexpr, PKEB=None):
     """[LS2] :func:`ex2_finish`'s SLR lane over its first ``S`` positions: the gather of ``S`` positions, then each
     position's product (``A`` positions' weights ahead, ``tiles`` the first ``A``); a position without a slot is
-    skipped."""
-    p_smem, s_smem, picks_smem = _ex2_gather_lane(mb, union, lane, S, True, 0, True)
+    skipped. [PKE] With ``PKEB`` the gather polls from ex2_pke_prep's picks and offsets."""
+    if PKEB is None:
+        p_smem, s_smem, picks_smem = _ex2_gather_lane(mb, union, lane, S, True, 0, True)
+    else:
+        p_smem, s_smem = _ex2_gather_pke(mb, S, PKEB)
+        picks_smem = PKEB[0]
     for k in tl.static_range(S):
         if k + A < S:
             tiles += (_ex2_loads(task, True, _slot_expert(union, _lane_slot(lane, k + A, count)), w2, w2s, stride_we,

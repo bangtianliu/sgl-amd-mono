@@ -94,6 +94,11 @@ MWG_MIN = tl.constexpr(64)
 # and before out: they idle there (U = 64: comb1 end ~86 / 89 us, out ~94.5). Past MWG_MIN it stays where it is (hidden
 # behind the second ex2 batch on CTAs 0 .. 63, which are then the late ones). Warm loads only, so exact either way.
 MWR_K = tl.constexpr(os.environ.get("TLX_MWR", "0") == "1")
+# [MW0] TLX_MW0=1: the step's first launch (layer 0, BF16 experts) also warms the next layer's q | k | v
+# rows into the MALL, on the unpool CTAs after its dn task. Without it layer 1 is the one MXFP4 layer whose front reads
+# its weights cold (after the draft and layer 0's BF16 experts). The BF16 path builds no union, so the warm is not
+# gated by MWG / MWR there. Warm loads only, so exact either way.
+MW0 = os.environ.get("TLX_MW0", "0") == "1"
 # [XL] TLX_XL=1: a CTA that runs a qkvg task and then a gate task (CTAs 0 .. 127: both stages from base
 # 0, so the two tasks have the same index and K half) loaded the same x rows into LDS twice (64 KiB at 8 rows, 128 KiB
 # at 16). With XL the gate task follows the qkvg entry task at once and reuses its x in LDS
@@ -270,7 +275,7 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
     # MWT (8 or 16 rows of verify requests on the FP8 serving cache, MXFP4 experts, with a next kernel layer): on the
     # unpool CTAs (64 .. 191), after their ex2 task and before their unpool task, which waits for comb2's rows (at
     # least the comb1 hop, 6-7 us after the last ex2): their 160 KiB of touches fit that wait.
-    mwt = rows in (8, 16) and chain == 8 and own_qkvg and not nq and kv_page == 16 and not bf16_experts and warm_next
+    mwt = rows in (8, 16) and chain == 8 and own_qkvg and not nq and kv_page == 16 and (MW0 or not bf16_experts) and warm_next
     mw = qkvg.mw_stages(_bases(rows, nq, "unpool")["unpool"]) if mwt else ()
     attn = attention.stages(abases, splits, rows, chain, own_qkvg, multi_req, ag, kvw)
     if rows > 8 and attn[-1].tasks == 2 * MERGE_HALF:
@@ -548,6 +553,8 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
                 # [SLR] The lane's first slot is by readiness: its expert from the union (built here, before ex1).
                 union = moe_experts.ex1_union(mb)
                 e2 = moe_experts.ex2_first_slr(union, task2)
+                if moe_experts.PKE:
+                    pkeb = moe_experts.ex2_pke_prep(mb, union, task2)  # [PKE] the lone lanes' picks and h1 offsets
             else:
                 e2 = moe_experts.ex2_first_expert(mb, task2)
                 union = moe_experts.ex1_union(mb)
@@ -558,11 +565,14 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
                 moe_experts.ex1_stage(mb, task1, a1, union, first1, w13, w13s, s13_we, s13_se, s13_lin, s13_nb)
         loads2 = moe_experts.ex2_issue(mb, task2, active2, e2, w2, w2s, s2_we, s2_se, s2_lin, s2_nb)
         if active2:
-            moe_experts.ex2_finish(mb, task2, loads2, e2, union, w2, w2s, s2_we, s2_se, s2_lin, s2_nb, RANK)
+            if moe_experts.PKE and moe_experts.slr(schedule.rows(PLAN)) and schedule.rows(PLAN) > moe_experts.KSPLIT_ROWS:
+                moe_experts.ex2_finish(mb, task2, loads2, e2, union, w2, w2s, s2_we, s2_se, s2_lin, s2_nb, RANK, pkeb)
+            else:
+                moe_experts.ex2_finish(mb, task2, loads2, e2, union, w2, w2s, s2_we, s2_se, s2_lin, s2_nb, RANK)
     # MWT: the next layer's q | k | v rows into the MALL (w_next), on the unpool CTAs between ex2 and unpool.
     if schedule.has_stage(PLAN, "mw"):
         task, active = schedule.stage_task(PLAN, "mw")
-        if MWG_K or MWR_K:
+        if (MWG_K or MWR_K) and not BF16_EXPERTS:
             active = active & (union[3] > MWG_MIN)
         if active:
             qkvg.mw_stage(task, w_next, scratch, layer < 0)
@@ -572,7 +582,7 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
     task, active = schedule.stage_task(PLAN, "unpool")
     if active:
         moe_tail.unpool_stages(mb, task, w_post, post_gain, alpha2, beta2, RANK)
-    if MWR_K:
+    if MWR_K and not BF16_EXPERTS:
         if schedule.has_stage(PLAN, "mw"):
             # [MWR] the CTAs past the mw stage's tasks (counted from its base) take its tasks, one each, at <= MWG_MIN
             MWN: tl.constexpr = schedule.stage_tasks(PLAN, "mw")

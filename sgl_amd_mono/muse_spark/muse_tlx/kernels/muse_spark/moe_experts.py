@@ -677,12 +677,14 @@ def xq_stage(mb, task, pre_gain):
     scales = cvt(scales, L_XQ_W)
     pr = grp * G_ + ar(G_, _sl(1, L_XQ_W))[:, None]
     pw = ar(K_SLICE // 8, _sl(0, L_XQ_W))[None, :]
-    mb.store_words("xq", pin(2 * mb.row_offset(pr) + ks * XQ_QUARTER_WORDS + pw, L_XQ_W), words,
-                   mask=pin((pr < R) & (pw >= 0), L_XQ_W))
+    # EACH: when every group row is a real row the masks hold everywhere (the asm stores need no predicate).
+    EACH: tl.constexpr = G_ * XQ_GROUPS == R
+    mb.store_words_pinned("xq", pin(2 * mb.row_offset(pr) + ks * XQ_QUARTER_WORDS + pw, L_XQ_W), words,
+                          pin((pr < R) & (pw >= 0), L_XQ_W), L_XQ_W, EACH)
     sr = grp * G_ + ar(G_, _sl(1, L_XQ_W))[:, None]
     sw = ar(K_SLICE // 128, _sl(0, L_XQ_W))[None, :]
-    mb.store_words("xq", pin(2 * mb.row_offset(sr) + ks * XQ_QUARTER_WORDS + K_SLICE // 8 + sw, L_XQ_W), scales,
-                   mask=pin((sr < R) & (sw >= 0), L_XQ_W))
+    mb.store_words_pinned("xq", pin(2 * mb.row_offset(sr) + ks * XQ_QUARTER_WORDS + K_SLICE // 8 + sw, L_XQ_W),
+                          scales, pin((sr < R) & (sw >= 0), L_XQ_W), L_XQ_W, EACH)
     mb.raise_flag("xqf", ks * XQ_GROUPS + grp)
 
 

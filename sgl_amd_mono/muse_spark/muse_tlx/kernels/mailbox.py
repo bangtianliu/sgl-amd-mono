@@ -217,22 +217,47 @@ def _words_store_asm(P):
 
 
 @triton.constexpr_function
+def _words_store_each_asm(P):
+    """Store ``P`` words a thread (``sc0 sc1``), every copy, with no predicate and no wait: no EXEC save. Operands
+    (pack = P): the dummy outputs $0.. (=s), then the inputs ptrs $P.., words $2P.."""
+    P = int(P)
+    lines = [f"global_store_dword ${P + k}, ${2 * P + k}, off sc0 sc1" for k in range(P)]
+    return "\n".join(lines + [f"s_mov_b32 ${k}, 0" for k in range(P)])
+
+
+@triton.constexpr_function
+def _words_store_each_constraints(P):
+    P = int(P)
+    return ",".join(["=s"] * P + ["v"] * (2 * P))
+
+
+@triton.constexpr_function
 def _words_store_constraints(P):
     P = int(P)
     return ",".join(["=&s"] * P + ["v"] * (3 * P)) + ",~{vcc},~{scc}"
 
 
 @triton.jit
-def _store_words_asm(ptrs, values, LAYOUT: tl.constexpr):
+def _store_words_asm(ptrs, values, LAYOUT: tl.constexpr, mask, EACH: tl.constexpr):
     """uTLX without buffer accesses (no triton-ext #198): the ``sc0 sc1`` stores of 32-bit ``values`` at ``ptrs``
-    (int32 pointers) in layout ``LAYOUT``, the first copy of each value only, a thread's registers in one asm and no
-    wait (uTLX would make each a volatile store and wait after it)."""
+    (int32 pointers) in layout ``LAYOUT``, the first copy of each value only (and only where ``mask`` holds), a
+    thread's registers in one asm and no wait (uTLX would make each a volatile store and wait after it). ``EACH``
+    (``mask`` None): every copy stores its value, without predicates or an EXEC save."""
+    if EACH:
+        tl.static_assert(mask is None, "EACH stores every copy: no mask")
+        P_ALL: tl.constexpr = _regs(LAYOUT, ptrs.shape)
+        asm_in_layout(_words_store_each_asm(P_ALL), _words_store_each_constraints(P_ALL),
+                      [pin(ptrs, LAYOUT), pin(values.to(tl.int32, bitcast=True), LAYOUT)], dtype=tl.int32,
+                      is_pure=False, pack=P_ALL)
+        return
     LIN: tl.constexpr = as_linear(LAYOUT, ptrs.shape)
     P: tl.constexpr = _elems_per_thread(LIN)
     LANE_DUP: tl.constexpr = _broadcast_mask(LIN.lane_bases)
     WARP_DUP: tl.constexpr = _broadcast_mask(LIN.warp_bases)
     tid = tlx.thread_id(0)
     owner = (((tid % 64) & LANE_DUP) | ((tid // 64) & WARP_DUP)) == 0
+    if mask is not None:
+        owner = owner & mask
     pred = pin(tl.full(ptrs.shape, 0, tl.int32) + owner.to(tl.int32), LAYOUT)
     asm_in_layout(_words_store_asm(P), _words_store_constraints(P),
                   [pin(ptrs, LAYOUT), pin(values.to(tl.int32, bitcast=True), LAYOUT), pred], dtype=tl.int64,
@@ -956,6 +981,23 @@ class Mailbox:
         tlx.buffer_store(values.to(tl.int32, bitcast=True), self._words(region), index, mask=mask, cache=".wt")
 
     @triton.jit
+    def store_words_pinned(self, region: tl.constexpr, index, values, mask, LAYOUT: tl.constexpr,
+                           EACH: tl.constexpr):
+        """:meth:`store_words` of ``index`` / ``values`` / ``mask`` in layout ``LAYOUT``. On a uTLX without buffer
+        accesses (triton-ext #198) each ``.wt`` store would wait (``s_waitcnt vmcnt(0)``) for its round trip: the
+        same stores in asm, without the waits. ``EACH``: the caller's ``mask`` holds everywhere, so the asm lets
+        every copy of a value store it (the copies hold one value) with no predicate; the buffer store keeps
+        ``mask``."""
+        if utlx() and not UTLX_BUFFER_ACCESSES:
+            tl.static_assert(not schedule.is_peer(self.plan, region), "store_words is local: use store_words_peer")
+            if EACH:
+                _store_words_asm(self._words(region) + index, values, LAYOUT, None, True)
+            else:
+                _store_words_asm(self._words(region) + index, values, LAYOUT, mask, False)
+        else:
+            self.store_words(region, index, values, mask=mask)
+
+    @triton.jit
     def raise_flag(self, region: tl.constexpr, index):
         """Publish the CTA's earlier :meth:`store_words` with the flag pair ``index`` of ``region``: every wave waits
         for its stores to land (on gfx9 ``vmcnt`` counts stores), the CTA meets at a barrier, then one thread puts
@@ -992,7 +1034,7 @@ class Mailbox:
         if utlx() and not UTLX_BUFFER_ACCESSES:
             tl.static_assert(schedule.is_peer(self.plan, region), "store_words_peer needs a peer region")
             base = self.peers.translate(self._words(region), peer)
-            _store_words_asm(base + index, values, LAYOUT)
+            _store_words_asm(base + index, values, LAYOUT, None, False)
         else:
             self.store_words_peer(region, peer, index, values)
 

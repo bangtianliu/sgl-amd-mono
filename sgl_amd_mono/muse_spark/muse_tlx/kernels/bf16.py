@@ -24,7 +24,7 @@ import triton.language.extra.tlx as tlx
 
 from . import mx
 from . import schedule
-from ._tlx import barrier, dot_operand, linear_layout, mfma, next_pow2, shared, slice_of
+from ._tlx import UTLX_BUFFER_ACCESSES, barrier, dot_operand, linear_layout, mfma, next_pow2, shared, slice_of
 from .glayouts import blocked, pin
 
 KITER = tl.constexpr(32)  # K values per MFMA
@@ -196,11 +196,33 @@ def load_local_word_rows(mb, region: tl.constexpr, k0, KS: tl.constexpr, R: tl.c
     p = tlx.require_layout(tl.arange(0, RP * KP * 16), L)
     row = tlx.require_layout(tl.minimum(p // (KP * 16), R - 1), L)
     at = tlx.require_layout(p % (KP * 16), L)
-    # Row r's words start at word 2 row_offset(r) (Mailbox.store_words); pinned to one layout (uTLX).
-    got = tlx.require_layout(
-        mb.load_words(region, tlx.require_layout(2 * mb.row_offset(row) + k0 // 2 + tl.minimum(at, KS // 2 - 1), L)), L)
+    # Row r's words start at word 2 row_offset(r) (Mailbox.store_words); pinned to one layout (uTLX). On a uTLX
+    # without buffer accesses (no triton-ext #198) the ``.cv`` loads are LLVM volatile, each with its own
+    # ``s_waitcnt vmcnt(0)``: there the thread's words load in asm with one wait an asm (``LAYOUT``), up to 32 words
+    # a thread an asm (8 rows): 64 words' pointers in one asm spill VGPRs, so 16 rows load in two asms, a row half
+    # each.
     words = shared([RP, KP, 16], tl.int32, mx._padded_rows([RP, KP, 16], KP * 16, 8))
-    tlx.local_store(words, tl.reshape(tl.where(at < KS // 2, got, 0), [RP, KP, 16]))
+    W: tl.constexpr = 32 * 64 * tlx.num_warps()  # 32 words a thread
+    if UTLX_BUFFER_ACCESSES or RP * KP * 16 > 2 * W:
+        at_w = tlx.require_layout(2 * mb.row_offset(row) + k0 // 2 + tl.minimum(at, KS // 2 - 1), L)
+        got = tlx.require_layout(mb.load_words(region, at_w), L)
+        tlx.local_store(words, tl.reshape(tl.where(at < KS // 2, got, 0), [RP, KP, 16]))
+    elif RP * KP * 16 > W:
+        RH: tl.constexpr = RP // 2
+        LH: tl.constexpr = blocked([1], [64], [tlx.num_warps()], [0])  # a half's words, as L (a Gluon layout)
+        for h in tl.static_range(2):
+            ph = pin(tl.arange(0, RH * KP * 16), LH)
+            rh = pin(tl.minimum(h * RH + ph // (KP * 16), R - 1), LH)
+            ah = pin(ph % (KP * 16), LH)
+            got = mb.load_words(region, pin(2 * mb.row_offset(rh) + k0 // 2 + tl.minimum(ah, KS // 2 - 1), LH), LH)
+            tlx.local_store(tlx.local_slice(words, [h * RH, 0, 0], [RH, KP, 16]),
+                            tl.reshape(pin(tl.where(ah < KS // 2, got, 0), LH), [RH, KP, 16]))
+    else:
+        at_w = tlx.require_layout(2 * mb.row_offset(row) + k0 // 2 + tl.minimum(at, KS // 2 - 1), L)
+        # The same blocked layout as a Gluon layout (``_regs`` counts the asm's words a thread from it).
+        LB: tl.constexpr = blocked([1], [64], [tlx.num_warps()], [0])
+        got = tlx.require_layout(mb.load_words(region, pin(at_w, LB), LB), L)
+        tlx.local_store(words, tl.reshape(tl.where(at < KS // 2, got, 0), [RP, KP, 16]))
     barrier()
     return tlx.local_reinterpret(words, tl.bfloat16, [RP, KP, 32], layout=mx._padded_rows([RP, KP, 32], KP * 32, 16))
 

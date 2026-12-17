@@ -237,7 +237,7 @@ def _exr_parts(rows: int, next_qkvg: bool) -> int:
 
 
 def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: bool, bf16_experts: bool,
-               multi_req: bool = False, kv_page: int = 16, warm_next: bool = False) -> Plan:
+               multi_req: bool = False, kv_page: int = 16, warm_next: bool = False, _tail: bool = True) -> Plan:
     """The plan of one layer's launch: ``rows`` rows of requests of ``chain`` tokens. ``own_qkvg``: the launch
     computes its own projection (else it reads one, ``proj_in``); ``next_qkvg``: it also runs the next layer's
     (qnext). ``multi_req`` (``chain`` 1): the rows are one-token requests whose attn tasks are shared out over the
@@ -317,7 +317,31 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
     peers = (attention.PEERS + attn_tail.peers(rows) + moe_route.PEERS + moe_pool.PEERS + moe_experts.PEERS +
              moe_tail.PEERS)
     return Plan(grid=256, stages=stages, regions=regions, rows=rows, chain=chain, world=int(WORLD), peers=peers,
-                fixed=attention.FIXED + attn_tail.FIXED + moe_experts.FIXED + moe_tail.FIXED)
+                fixed=attention.FIXED + attn_tail.FIXED + moe_experts.FIXED + moe_tail.FIXED +
+                (() if _tail else moe_tail.TAIL),  # the bound's build: the tail as fixed (over by its pairs)
+                tail=moe_tail.TAIL if _tail else (), tail_at=_tail_at() if moe_tail.TAIL and _tail else 0)
+
+
+_TAIL_AT = []
+
+
+def _tail_at() -> int:
+    """[CZ2] Pair offset of the tail regions (``Plan.tail``): past the end of every plan :func:`layer_plan` builds
+    without them (the regions depend on the rows, the experts and the qnext / KVW choice only), aligned."""
+    if not _TAIL_AT:
+        end = 0
+        for rows in range(1, MAX_ROWS + 1):
+            for bf16 in (False, True):
+                for own, nxt in ((True, False), (True, True), (False, True), (False, False)):
+                    for full in (False, True):
+                        try:
+                            p = layer_plan(full, rows, 1, own, nxt, bf16, _tail=False)
+                        except ValueError:
+                            continue
+                        end = max(end, p.fixed_pairs + p.rows * p.row_pairs)
+        align = 4096  # pairs: 32 KiB, past any region alignment
+        _TAIL_AT.append(-(-end // align) * align)
+    return _TAIL_AT[0]
 
 
 @triton.jit(do_not_specialize=["layer", "code_offset", "code_quads"])
@@ -595,7 +619,7 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
         moe_tail.comb_stages(mb, task, pen_gain, RANK, BF16_EXPERTS)
     task, active = schedule.stage_task(PLAN, "unpool")
     if active:
-        moe_tail.unpool_stages(mb, task, w_post, post_gain, alpha2, beta2, RANK)
+        moe_tail.unpool_stages(mb, task, w_post, post_gain, alpha2, beta2, RANK, BF16_EXPERTS)
     if MWR_K and not BF16_EXPERTS:
         if schedule.has_stage(PLAN, "mw"):
             # [MWR] the CTAs past the mw stage's tasks (counted from its base) take its tasks, one each, at <= MWG_MIN

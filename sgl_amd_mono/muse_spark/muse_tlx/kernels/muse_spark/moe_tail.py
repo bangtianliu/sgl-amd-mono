@@ -40,7 +40,7 @@ from .._tlx import asm_void, barrier, fma_in_layout, next_pow2, utlx
 from ..glayouts import blocked, convert, pin, sliced
 from ..plan import Stage, placement
 from .attn_tail import OWNED, TAIL_COLS, TAIL_TASKS
-from .dims import HIDDEN, RO3, RO3B, RW16, WORLD, ro3
+from .dims import CZ2_ON, CZ_ROW_WORDS, HIDDEN, RO3, RW16, WORLD, cz2, ro3, ro3b
 from .moe_pool import POOLED, pairs_layout
 
 # [CMB1] TLX_CMB1=1: unpool polls its two cmb row groups (16 rows: 8 a task, 4 a group) in one asm, one round trip.
@@ -80,9 +80,16 @@ RZ_ROWS = tl.constexpr(16)  # rows a launch serves at most (layer.MAX_ROWS)
 # [RO3] ``rz`` as [slot][source rank][route][pooled column pair], a slot per row its owner combines (rows / 8 slots,
 # rank ``row // (rows / 8)`` owns row ``row``): at most 2 slots, the words of RZ_ROWS rows.
 RZ_SLOT_WORDS = tl.constexpr(int(WORLD) * int(TOP_K) * int(POOLED) // 2)
+# [CZ2] ``cz``: comb2's combined rows (as ``cmb``, BF16 pairs of the 4096 pooled columns) as zero-sentinel words of
+# every row a launch may serve (dims.cz2): half cmb's bytes. Every unpool task of a row group reads every word of its
+# rows, so no reader re-arms them: the owning rank's xq tasks do, in the launch that writes them (dims.py, [CZ2]).
+CZ_ROWS = tl.constexpr(16)  # rows a launch serves at most (layer.MAX_ROWS)
+assert int(CZ_ROW_WORDS) == int(POOLED) // 2
 FIXED = ("ffz", "rz")
+# [CZ2] cz is a tail region (``Plan.tail``): after every other region of every plan, so no other region moves.
+TAIL = ("cz", ) if CZ2_ON else ()
 
-PEERS = ("ss3", "cmb", "ffz", "rz")
+PEERS = ("ss3", "cmb", "ffz", "rz") + (("cz", ) if CZ2_ON else ())
 
 
 def regions() -> tuple[tuple[str, int], ...]:
@@ -96,7 +103,7 @@ def regions() -> tuple[tuple[str, int], ...]:
         # projection (qnext, not enabled by the runner yet).
         ("anx", int(HIDDEN) // 4),
         ("anxf", int(OUT_TASKS)),
-    )
+    ) + ((("cz", int(CZ_ROWS) * int(CZ_ROW_WORDS) // 2), ) if CZ2_ON else ())  # [CZ2] zero-sentinel words, 2 a pair
 
 
 def stages(bases: dict[str, int], rows: int, out_per_row: int, publish: bool, ep: bool = False) -> tuple[Stage, ...]:
@@ -109,10 +116,15 @@ def stages(bases: dict[str, int], rows: int, out_per_row: int, publish: bool, ep
     c, u = int(COMB_TASKS) * rows, int(UNPOOL_TASKS) * unpool_halves(rows)
     return (
         Stage("comb1", c, comb, reads=(rz_or_rr(rows, ep), "route"), writes=("ss3", )),
-        Stage("comb2", c, comb, reads=("ss3", ), writes=("cmb", )),
-        Stage("unpool", u, unpool, reads=("cmb", "hp"), writes=("ffz", )),
+        Stage("comb2", c, comb, reads=("ss3", ), writes=(cz_or_cmb(rows, ep), )),
+        Stage("unpool", u, unpool, reads=(cz_or_cmb(rows, ep), "hp"), writes=("ffz", )),
         Stage("out", out_per_row * rows, out, reads=("ffz", ), writes=("anx", "anxf") if publish else ()),
     )
+
+
+def cz_or_cmb(rows: int, ep: bool) -> str:
+    """The region comb2 puts the combined rows in: ``cz`` with CZ2 (``dims.cz2``), else ``cmb``."""
+    return "cz" if cz2(rows, ep) else "cmb"
 
 
 def rz_or_rr(rows: int, ep: bool) -> str:
@@ -170,7 +182,7 @@ def comb_stages(mb, task, pen_gain, RANK: tl.constexpr, EP: tl.constexpr = False
     gain_lo = tl.load(pen_gain + c)
     gain_hi = tl.load(pen_gain + c + 1)
     # [RW16] the same hoist on the column-owner path past 8 rows (not EP).
-    HOIST: tl.constexpr = (RO and RO3B) or (RW16 and (not RO) and (not EP) and schedule.rows(mb.plan) > 8)
+    HOIST: tl.constexpr = (RO and ro3b(schedule.rows(mb.plan))) or (RW16 and (not RO) and (not EP) and schedule.rows(mb.plan) > 8)
     if HOIST:
         # [RO3b] The route weights (published before the MoE stages) polled now: the round trip overlaps the rz wait.
         LW: tl.constexpr = blocked([1], [64], [nw], [0])
@@ -240,14 +252,27 @@ def comb_stages(mb, task, pen_gain, RANK: tl.constexpr, EP: tl.constexpr = False
         out_hi = tl.sum(hi * scale[:, None], axis=0)
     CL: tl.constexpr = sliced(0, L2)
     word = pin(_bf16_word(out_lo, out_hi), CL)
+    CZ: tl.constexpr = cz2(schedule.rows(mb.plan), EP)
     if RO:
-        for p in tl.static_range(WORLD):
-            mb.put_peer_pinned("cmb", p, (task * COMB_COLS) // 2 + jj, word, CL)
+        if CZ:
+            # [CZ2] The same words as zero-sentinel words of the row (``cz``); their owner re-armed them (xq).
+            cz_at = pin(row * CZ_ROW_WORDS + (task * COMB_COLS) // 2 + jj, CL)
+            for p in tl.static_range(WORLD):
+                launch_mb.zs_put_peer_pinned("cz", p, cz_at, word, CL)
+        else:
+            for p in tl.static_range(WORLD):
+                mb.put_peer_pinned("cmb", p, (task * COMB_COLS) // 2 + jj, word, CL)
         barrier()
         launch_mb.zs_rearm_pinned("rz", _rz_index_ro3(slot, task, L3), L3)
     else:
-        for p in tl.static_range(WORLD):
-            mb.put_peer_pinned("cmb", p, (RANK * OWNED_OUT + task * COMB_COLS) // 2 + jj, word, CL)
+        if CZ:
+            # [CZ2] As above, the column-owned path's words.
+            cz_at = pin(row * CZ_ROW_WORDS + (RANK * OWNED_OUT + task * COMB_COLS) // 2 + jj, CL)
+            for p in tl.static_range(WORLD):
+                launch_mb.zs_put_peer_pinned("cz", p, cz_at, word, CL)
+        else:
+            for p in tl.static_range(WORLD):
+                mb.put_peer_pinned("cmb", p, (RANK * OWNED_OUT + task * COMB_COLS) // 2 + jj, word, CL)
         if not EP and schedule.rows(mb.plan) > 1:
             # [TR1b] Every wave's rz poll is behind the ssq reduction's barrier; this one keeps that explicit. The
             # re-arm follows the cmb puts, off the comb's path; the next store to these words comes two launches later.
@@ -405,7 +430,7 @@ def _unpool_layout(num_warps):
 
 
 @triton.jit
-def unpool_stages(mb, task, w, post_gain, alpha, beta, RANK: tl.constexpr):
+def unpool_stages(mb, task, w, post_gain, alpha, beta, RANK: tl.constexpr, EP: tl.constexpr = False):
     """Unpool task ``task``: owned hidden columns ``16 (task % 64) ..`` of row group ``task // 64``.
 
     Args:
@@ -413,6 +438,7 @@ def unpool_stages(mb, task, w, post_gain, alpha, beta, RANK: tl.constexpr):
         post_gain: FP32 ``bf16(w + 1)`` of the post-FFN norm, all 8192 columns.
         alpha: FP32 residual-gate coefficient of the FFN, owned columns.
         beta: FP32 residual-gate coefficient of the FFN, all 8192 columns.
+        EP: BF16 EP experts (``moe_ep``): the rows come in ``cmb`` (no CZ2).
     """
     H: tl.constexpr = unpool_halves(schedule.rows(mb.plan))
     R: tl.constexpr = schedule.rows(mb.plan) // H
@@ -453,10 +479,16 @@ def unpool_stages(mb, task, w, post_gain, alpha, beta, RANK: tl.constexpr):
     hc = task * UNPOOL_COLS + 2 * pin(tl.arange(0, UNPOOL_COLS // 2), sliced(0, P2))
     hat = pin(mb.row_offset(hr) + hc[None, :], P2)
     hp_lo_w, hp_hi_w = mb.poll_group(("hp", "hp"), (hat, hat + 1), P2)
-    if R > 1:
-        # Past one row every wave of many CTAs polls several whole rows: one wave spins on hints first.
-        mb.row(R - 1).pre_poll_spread("cmb", POOLED // 2)
-    x_smem = bf16.load_rows(mb, "cmb", 0, POOLED, R, CMB1)
+    if cz2(schedule.rows(launch_mb.plan), EP):
+        # [CZ2] The rows as zero-sentinel words (``cz``): one wave spins on hints of the group's last row first (past
+        # one row every wave of many CTAs polls several whole rows), then every word is polled.
+        launch_mb.zs_pre_poll_spread("cz", (row0 + R - 1) * CZ_ROW_WORDS, POOLED // 2)
+        x_smem = bf16.load_rows_zs(launch_mb, "cz", row0 * CZ_ROW_WORDS, CZ_ROW_WORDS, POOLED, R, CMB1)
+    else:
+        if R > 1:
+            # Past one row every wave of many CTAs polls several whole rows: one wave spins on hints first.
+            mb.row(R - 1).pre_poll_spread("cmb", POOLED // 2)
+        x_smem = bf16.load_rows(mb, "cmb", 0, POOLED, R, CMB1)
     out = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)  # [RP, 16]
     RP: tl.constexpr = out.shape[0]
     # split needs a pair's two values in one thread.

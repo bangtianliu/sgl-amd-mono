@@ -34,7 +34,7 @@ import triton.language as tl
 import triton.language.extra.tlx as tlx
 
 from . import schedule
-from ._tlx import (aggregate, asm_in_layout, asm_multi, asm_void, barrier, lanes, regs_per_thread, utlx,
+from ._tlx import (aggregate, asm_in_layout, asm_multi, asm_void, barrier, lane_layout, lanes, regs_per_thread, utlx,
                    UTLX_ATOMIC_STORE, UTLX_BUFFER_ACCESSES,
                    where_in_layout)
 from .glayouts import G, as_linear, blocked, elems, pin
@@ -864,6 +864,98 @@ def _zs_poll_pinned(ptrs, LAYOUT: tl.constexpr):
     return pin(out[0], LAYOUT) ^ -1
 
 
+# [CZ2] _poll2off_asm's two row groups for zero-sentinel words: one global_load_dword a word from two uniform bases.
+@triton.constexpr_function
+def _zs_poll2off_asm(P):
+    """Spin until none of a thread's ``2 P`` words (``P`` from base 0, ``P`` from base 1, at the same byte offsets) is
+    0, in one round trip, re-loading only the zero words. Operands (pack = P): outputs words of group 0 ``$0..``, of
+    group 1 ``$P..`` (=&v i32), acc / saved EXEC ``$2P``, ``$2P+1`` (=&s i64), retries ``$3P`` (=&s i32); inputs
+    offsets ``$4P..`` (v i32), base 0 ``$5P`` (s i64), base 1 ``$6P`` (s i64). Traps after ``MAX_RETRIES`` retries."""
+    P = int(P)
+    assert P >= 2
+    w0 = [f"${j}" for j in range(P)]
+    w1 = [f"${P + j}" for j in range(P)]
+    acc, save, retries = f"${2 * P}", f"${2 * P + 1}", f"${3 * P}"
+    off = [f"${4 * P + j}" for j in range(P)]
+    b0, b1 = f"${5 * P}", f"${6 * P}"
+    words = [(w, o, b0) for w, o in zip(w0, off)] + [(w, o, b1) for w, o in zip(w1, off)]
+    lines = [f"s_mov_b32 {retries}, 0"]
+    lines += [f"global_load_dword {w}, {o}, {b} sc0 sc1" for w, o, b in words]
+    lines += ["1:", "s_waitcnt vmcnt(0)", f"s_mov_b64 {acc}, 0"]
+    for w, _, _ in words:
+        lines += [f"v_cmp_eq_u32 vcc, 0, {w}", f"s_or_b64 {acc}, {acc}, vcc"]
+    lines += [f"s_cmp_eq_u64 {acc}, 0", "s_cbranch_scc1 2f"]
+    lines += [f"s_add_u32 {retries}, {retries}, 1", f"s_cmp_gt_u32 {retries}, {MAX_RETRIES}", "s_cbranch_scc1 3f",
+              "s_sleep 1", f"s_mov_b64 {save}, exec"]
+    for w, o, b in words:
+        lines += [f"v_cmp_eq_u32 vcc, 0, {w}", f"s_and_b64 exec, {save}, vcc",
+                  f"global_load_dword {w}, {o}, {b} sc0 sc1", f"s_mov_b64 exec, {save}"]
+    lines += ["s_branch 1b", "3:", "s_trap 2", "2:"]
+    return "\n".join(lines)
+
+
+@triton.constexpr_function
+def _zs_poll2off_constraints(P):
+    P = int(P)
+    outs = ["=&v"] * (2 * P) + ["=&s"] * P + ["=&s"] * P
+    ins = ["v"] * P + ["s"] * P + ["s"] * P
+    return ",".join(outs + ins) + ",~{vcc},~{scc}"
+
+
+@triton.jit
+def _zs_poll2off_pinned(base0, base1, offs, LAYOUT: tl.constexpr):
+    """[CZ2] The zero-sentinel words at byte offsets ``offs`` (int32, pinned to ``LAYOUT``) from the uniform addresses
+    ``base0`` and ``base1`` (int64) once none is 0, in one round trip, decoded (``~word``): two tensors."""
+    shape: tl.constexpr = offs.shape
+    P: tl.constexpr = elems(LAYOUT, shape)
+    z64 = tl.zeros(shape, tl.int64)
+    args = (pin(offs, LAYOUT), pin(base0 + z64, LAYOUT), pin(base1 + z64, LAYOUT))
+    out = asm_multi(_zs_poll2off_asm(P), _zs_poll2off_constraints(P), args,
+                    dtype=(tl.int32, tl.int32, tl.int64, tl.int32), is_pure=False, pack=P)
+    return pin(out[0], LAYOUT) ^ -1, pin(out[1], LAYOUT) ^ -1
+
+
+@triton.constexpr_function
+def _zs_pre_poll_asm():
+    """[CZ2] Spin until the thread's word is not 0, on the lanes whose spin operand is non-zero only (EXEC is
+    narrowed to them; the others skip the loads and the waits), re-loading only the zero words. Operands: outputs
+    the word $0 (=&v i32), the saved EXEC $1 (=&s i64), retries $2 (=&s i32); inputs the pointer $3, spin $4.
+    Traps after ``MAX_RETRIES`` retries."""
+    return "\n".join([
+        "s_mov_b32 $2, 0",
+        "s_mov_b64 $1, exec",
+        "v_cmp_ne_u32 vcc, 0, $4",
+        "s_and_b64 exec, exec, vcc",
+        "s_cbranch_execz 2f",
+        "global_load_dword $0, $3, off sc0 sc1",
+        "1:",
+        "s_waitcnt vmcnt(0)",
+        "v_cmp_eq_u32 vcc, 0, $0",
+        "s_cmp_eq_u64 vcc, 0",
+        "s_cbranch_scc1 2f",
+        "s_add_u32 $2, $2, 1",
+        f"s_cmp_gt_u32 $2, {MAX_RETRIES}",
+        "s_cbranch_scc1 3f",
+        "s_sleep 1",
+        "s_mov_b64 exec, vcc",
+        "global_load_dword $0, $3, off sc0 sc1",
+        "s_branch 1b",
+        "3:",
+        "s_trap 2",
+        "2:",
+        "s_mov_b64 exec, $1",
+    ])
+
+
+@triton.jit
+def _zs_pre_poll(ptrs, spin, LAYOUT: tl.constexpr):
+    """[CZ2] Wave(s) with ``spin`` set spin on the zero-sentinel words at ``ptrs`` (one a thread, in ``LAYOUT``), then
+    the CTA meets at a barrier. A throttle only: the wide poll after it still checks every word."""
+    asm_multi(_zs_pre_poll_asm(), "=&v,=&s,=&s,v,v,~{vcc},~{scc}", [pin(ptrs, LAYOUT), pin(spin, LAYOUT)],
+              dtype=(tl.int32, tl.int64, tl.int32), is_pure=False, pack=1)
+    barrier()
+
+
 @triton.constexpr_function
 def _bcast_reps(layout, shape, DIM):
     """The registers of a thread in ``layout`` (over ``shape``) whose element is first along every dimension but
@@ -1261,6 +1353,24 @@ class Mailbox:
         as for :meth:`zs_poll_pinned`."""
         return _zs_pairs_poll_pinned(word_ptrs, self.scratch + self._base(region) + index, self.tag,
                                      _scope(self.plan, region), LAYOUT, DIM)
+
+    @triton.jit
+    def zs_poll2_rows(self, region: tl.constexpr, index, DELTA: tl.constexpr, LAYOUT: tl.constexpr):
+        """[CZ2] :meth:`zs_poll_pinned` of words ``index`` and ``index + DELTA`` of zero-sentinel region ``region``
+        (``LAYOUT``), in one round trip, the second tensor's addresses from a second uniform base (as
+        :meth:`poll2_rows`). Returns the two tensors of words, decoded."""
+        tl.static_assert(schedule.is_fixed(self.plan, region), "zero-sentinel words need a fixed region")
+        base0 = (self.scratch + self._base(region)).to(tl.int64)
+        return _zs_poll2off_pinned(base0, base0 + DELTA * 4, (index * 4).to(tl.int32), LAYOUT)
+
+    @triton.jit
+    def zs_pre_poll_spread(self, region: tl.constexpr, at, N: tl.constexpr):
+        """[CZ2] :meth:`pre_poll_spread` of zero-sentinel region ``region``: wave 0 spins on up to 64 of the ``N``
+        words ``at ..``, spread evenly; then a barrier."""
+        tl.static_assert(schedule.is_fixed(self.plan, region), "zero-sentinel words need a fixed region")
+        i = lanes()
+        LL: tl.constexpr = lane_layout(tlx.num_warps())
+        _zs_pre_poll(self._words(region) + at + tl.minimum((i % 64) * N // 64, N - 1), (i < 64).to(tl.int32), LL)
 
     @triton.jit
     def zs_rearm_pinned(self, region: tl.constexpr, index, LAYOUT: tl.constexpr):

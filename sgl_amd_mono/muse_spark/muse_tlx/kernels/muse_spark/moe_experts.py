@@ -34,8 +34,8 @@ from triton.experimental.gluon.language.amd.cdna4 import get_mfma_scale_layout
 
 from .. import mx, schedule
 from .._tlx import asm_multi, barrier, in_layout_of, lanes, shared, utlx, where_in_layout
-from ..glayouts import G, local_load, pin
-from .dims import ro3, ro3d
+from ..glayouts import G, blocked, local_load, pin
+from .dims import CZ_ROW_WORDS, cz2, ro3, ro3d
 
 TOP_K = tl.constexpr(8)
 EXPERTS = tl.constexpr(256)
@@ -757,6 +757,19 @@ def _xq_quantize(got, ks, pre_gain):
 
 
 @triton.jit
+def _rearm_cz(mb, row0, ks, ROWS: tl.constexpr):
+    """[CZ2] Store 0 to words ``(CZ_ROW_WORDS / KSPLIT) ks ..`` of cz rows ``row0 .. row0 + ROWS - 1`` (``mb``: the
+    launch's mailbox), system scope: a lane a word, the lanes past the words repeat the last one."""
+    nw: tl.constexpr = tlx.num_warps()
+    N: tl.constexpr = CZ_ROW_WORDS // KSPLIT
+    M: tl.constexpr = ROWS * N if ROWS * N > 64 * nw else 64 * nw
+    tl.static_assert(M % (64 * nw) == 0)
+    RL: tl.constexpr = blocked([M // (64 * nw)], [64], [nw], [0])
+    i = tl.minimum(ar(M, RL), ROWS * N - 1)
+    mb.zs_rearm_pinned("cz", pin((row0 + i // N) * CZ_ROW_WORDS + ks * N + i % N, RL), RL)
+
+
+@triton.jit
 def xq_stage(mb, task, pre_gain):
     R: tl.constexpr = schedule.rows(mb.plan)
     RP: tl.constexpr = _next_pow2(R)
@@ -767,6 +780,11 @@ def xq_stage(mb, task, pre_gain):
     q = ar(KSPLIT, L_CG_Q)[None, :, None]
     j = ar(K_SLICE // 2, L_CG_J)
     pair = q * (K_SLICE // 2) + j[None, None, :]
+    if cz2(R):
+        # [CZ2] Re-arm this rank's cz words of the launch (pooled pairs 512 ks .. of the group's rows) while waiting
+        # for cg: raise_flag's vmcnt wait lands them before xqf, so before any rz put (ex2 runs after ex1, which
+        # polls every xqf flag), so before any comb task's cz put to this rank.
+        _rearm_cz(mb, grp * G_, ks, G_)
     got = mb.poll_pinned("cg", mb.row_offset(grp * G_ + gr) + pair, L_CG)
     words, scales = _xq_quantize(got, ks, pre_gain)
     words = cvt(words, L_XQ_W)

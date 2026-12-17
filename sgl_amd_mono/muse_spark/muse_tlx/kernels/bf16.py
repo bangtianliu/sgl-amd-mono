@@ -302,6 +302,41 @@ def load_rows(mb, region: tl.constexpr, k0, KS: tl.constexpr, R: tl.constexpr, J
 
 
 @triton.jit
+def load_rows_zs(mb, region: tl.constexpr, at0, ROW_WORDS: tl.constexpr, KS: tl.constexpr, R: tl.constexpr,
+                 JOIN2: tl.constexpr = False):
+    """[CZ2] :func:`load_rows` (``k0 = 0``) of rows whose producers put BF16 pairs as zero-sentinel words of fixed
+    region ``region`` (``mb``: the launch's mailbox): row ``r``'s word ``k / 2`` at ``at0 + r * ROW_WORDS + k / 2``.
+    The same groups of rows a round trip (``JOIN2``: both groups in one, as :func:`load_rows`), one 4-byte word a
+    pair instead of a tagged pair."""
+    tl.static_assert(KS % 32 == 0)
+    KI: tl.constexpr = KS // 32
+    KP: tl.constexpr = next_pow2(KI)
+    RP: tl.constexpr = next_pow2(R)
+    G: tl.constexpr = _poll_group_rows(RP, KP, tlx.num_warps())
+    LANES: tl.constexpr = blocked([1], [64], [tlx.num_warps()], [0])
+    p = pin(tl.arange(0, G * KP * 16), LANES)
+    at = p % (KP * 16)
+    pair = tl.minimum(at, KS // 2 - 1)
+    words = _word_rows_smem(RP, KP)
+    row = tl.minimum(p // (KP * 16), R - 1)
+    if JOIN2 and RP // G == 2:
+        # As load_rows' [CMB1] path: group 1's words are group 0's plus G rows, from a second uniform base.
+        tl.static_assert(R == RP)
+        got, more = mb.zs_poll2_rows(region, at0 + row * ROW_WORDS + pair, G * ROW_WORDS, LANES)
+        _store_word_rows(words, tl.where(at < KS // 2, got, 0), 0, G, RP, KP)
+        _store_word_rows(words, tl.where(at < KS // 2, more, 0), 1, G, RP, KP)
+    else:
+        got = mb.zs_poll_pinned(region, pin(at0 + row * ROW_WORDS + pair, LANES), LANES)
+        _store_word_rows(words, tl.where(at < KS // 2, got, 0), 0, G, RP, KP)
+        for g in tl.static_range(1, RP // G):
+            row = tl.minimum(g * G + p // (KP * 16), R - 1)
+            more = mb.zs_poll_pinned(region, pin(at0 + row * ROW_WORDS + pair, LANES), LANES)
+            _store_word_rows(words, tl.where(at < KS // 2, more, 0), g, G, RP, KP)
+    barrier()
+    return _bf16_rows_view(words, RP, KP)
+
+
+@triton.jit
 def _word_rows_smem(RP: tl.constexpr, KP: tl.constexpr):
     """The LDS words of ``RP`` activation rows: ``KP * 16`` int32 words, then 8 words of padding, a row. Allocated
     2-D (the bytes of a padded ``[RP, KP, 16]`` buffer): the BF16 view (:func:`_bf16_rows_view`) then changes

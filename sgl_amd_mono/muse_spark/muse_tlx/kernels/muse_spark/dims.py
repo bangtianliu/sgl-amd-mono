@@ -26,7 +26,17 @@ _RO3 = int(os.environ.get("TLX_RO3", "0"))
 RO3 = tl.constexpr(_RO3)
 # [RO3b] With the row-owned combine: comb polls the route weights next to its gain loads, before the rz poll (they
 # were published before the MoE stages), not after the ss3 put. The same words: bit-exact.
-RO3B = tl.constexpr(int(os.environ.get("TLX_RO3B", "0")))
+_RO3B = int(os.environ.get("TLX_RO3B", "0"))
+RO3B = tl.constexpr(_RO3B)
+
+
+@triton.constexpr_function
+def ro3b(rows):
+    """[RO3b] The route-weight hoist at ``rows`` rows: TLX_RO3B=1 at every row-owned row count, TLX_RO3B=16 at 16 only
+    (on an MI350X bench the hoist costs ~0.5 us/layer at 8 rows; 16 rows keep it)."""
+    return _RO3B == 1 or _RO3B == int(rows)
+
+
 # [RW16] (c=2): the RO3b hoist on the column-owner comb path past 8 rows: the route-weight poll right after the
 # gain loads, before the rz poll (same words, so exact). Rows <= 8 and the EP path unchanged.
 RW16 = tl.constexpr(int(os.environ.get("TLX_RW16", "0")))
@@ -35,6 +45,22 @@ RW16 = tl.constexpr(int(os.environ.get("TLX_RW16", "0")))
 # re-laying them out through LDS (L_RO3: 2 barriers a put site, serial in the U >= 64 tail batch). The same words to
 # the same addresses: exact. 8 rows unchanged.
 _RO3D = int(os.environ.get("TLX_RO3D", "0"))
+
+
+# [CZ2] (c=2): comb2 -> unpool combined rows as 4-byte zero-sentinel words (``cz``) instead of 8-byte tagged
+# pairs (``cmb``), on the MXFP4 experts. The rank that owns a cz copy re-arms it itself in the launch that writes it,
+# before any peer can: its xq tasks store the zeros before they raise xqf (every ex1 task polls every xqf flag, ex2
+# needs ex1's h1, and a comb task puts cz only after it polled its rows' rz from every rank's ex2). TLX_CZ2=1: past 8
+# rows; TLX_CZ2=2: past one row. Off: cmb as before.
+_CZ2 = int(os.environ.get("TLX_CZ2", "0"))
+CZ2_ON = _CZ2 != 0
+CZ_ROW_WORDS = tl.constexpr(2048)  # a combined row's BF16 pairs (moe_pool.POOLED / 2), one word a pair
+
+
+@triton.constexpr_function
+def cz2(rows, ep=False):
+    """[CZ2] comb2 -> unpool rows as zero-sentinel words (``cz``) at ``rows`` token rows (MXFP4 experts only)."""
+    return (not ep) and ((_CZ2 == 1 and int(rows) > 8) or (_CZ2 == 2 and int(rows) > 1))
 
 
 @triton.constexpr_function

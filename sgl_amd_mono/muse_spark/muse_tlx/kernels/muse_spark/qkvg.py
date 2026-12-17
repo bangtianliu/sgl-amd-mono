@@ -71,6 +71,21 @@ def stages(bases: dict[str, int], own: bool) -> tuple[Stage, ...]:
 MW_TASKS = 128
 MW_LINES = tl.constexpr(int(GATE_ROW) * int(HIDDEN) * 2 // 128 // MW_TASKS)  # 1280
 assert int(MW_LINES) * MW_TASKS * 128 == int(GATE_ROW) * int(HIDDEN) * 2
+# [XMW] (rows <= 8): the warm's shards matched to the XCD that reads them. The next launch's qkvg task
+# j (CTA qkvg base + j, XCD (base + j) % 8) reads 128 KiB chunk j of these rows (block j // 2, K half j % 2). As
+# placed above, an mw task warms 160 KiB that another XCD reads in 7 cases of 8, so only the MALL keeps it. With
+# TLX_XMW=1 (rows <= 8) the 16 mw tasks on XCD x (task t, CTA % 8 == x, r = t // 8) warm the 20 chunks read on XCD x,
+# 1280 lines each as before, so the lines can sit in that XCD's L2 too. Same lines, same count, loads only: exact.
+_XMW = os.environ.get("TLX_XMW", "0") == "1"
+XMW_CHUNK_LINES = tl.constexpr(128 * 1024 // 128)  # 1024 lines of a qkvg task's 128 KiB
+assert int(GATE_ROW) * int(HIDDEN) * 2 == 160 * int(XMW_CHUNK_LINES) * 128 and MW_TASKS % 8 == 0
+assert (MW_TASKS // 8) * int(MW_LINES) == 20 * int(XMW_CHUNK_LINES)
+
+
+@triton.constexpr_function
+def xmw(rows):
+    """XMW in a launch of ``rows`` rows (:data:`_XMW`, at most 8 rows)."""
+    return _XMW and int(rows) <= 8
 
 
 def mw_stages(base: int) -> tuple[Stage, ...]:
@@ -79,11 +94,12 @@ def mw_stages(base: int) -> tuple[Stage, ...]:
 
 
 @triton.jit
-def mw_stage(task, w, sink, never):
+def mw_stage(task, w, sink, never, XM: tl.constexpr = False, QB: tl.constexpr = 0):
     """MW task ``task`` (:func:`mw_stages`): read one dword of each of the :data:`MW_LINES` 128-byte lines of its
     share of the next layer's q | k | v rows (``w``: its fused weight, BF16 ``[2304, 8192]`` in 16-row blocks).
     ``sink``: an int64 buffer the values would go to, ``never``: a runtime false (the masked store keeps the loads,
-    and the CTA waits for them before it moves on)."""
+    and the CTA waits for them before it moves on). ``XM`` (XMW): the shard of this CTA's XCD's chunks; ``QB``: the
+    qkvg stage's base CTA."""
     wd = w.to(tl.pointer_type(tl.int32), bitcast=True)
     NW: tl.constexpr = tlx.num_warps()
     L: tl.constexpr = blocked([4], [64], [NW], [0])
@@ -92,7 +108,14 @@ def mw_stage(task, w, sink, never):
     acc = pin(tl.zeros([BLOCK], tl.int32), L)
     for k in tl.static_range(0, MW_LINES, BLOCK):
         line = k + i
-        at = (task * MW_LINES + line).to(tl.int64) * 32
+        if XM:
+            # [XMW] chunk j is read on XCD (QB + j) % 8, so XCD x reads chunks j = xq + 8 c, xq = (x - QB) % 8, c < 20;
+            # line ll of those 20 MB/8 is line ll % 1024 of chunk xq + 8 (ll // 1024).
+            xq = (tl.program_id(0) + 8 - QB % 8) % 8
+            ll = task // 8 * MW_LINES + line
+            at = ((xq + 8 * (ll // XMW_CHUNK_LINES)) * XMW_CHUNK_LINES + ll % XMW_CHUNK_LINES).to(tl.int64) * 32
+        else:
+            at = (task * MW_LINES + line).to(tl.int64) * 32
         acc = pin(acc ^ pin(tl.load(wd + at, mask=line < MW_LINES, other=0), L), L)
     tl.store(sink + i, acc.to(tl.int64), mask=(i < 16) & never)
 

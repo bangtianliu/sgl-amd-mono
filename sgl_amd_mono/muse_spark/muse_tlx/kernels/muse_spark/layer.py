@@ -608,12 +608,15 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
             else:
                 moe_experts.ex2_finish(mb, task2, loads2, e2, union, w2, w2s, s2_we, s2_se, s2_lin, s2_nb, RANK)
     # MWT: the next layer's q | k | v rows into the MALL (w_next), on the unpool CTAs between ex2 and unpool.
+    # [XMW] the warm's shards by the XCD of the next launch's qkvg CTAs (its plan has this one's qkvg base: the mw
+    # stage exists only in a launch that projects its own q | k | v, and so does the next one).
     if schedule.has_stage(PLAN, "mw"):
         task, active = schedule.stage_task(PLAN, "mw")
         if (MWG_K or MWR_K) and not BF16_EXPERTS:
             active = active & (union[3] > MWG_MIN)
         if active:
-            qkvg.mw_stage(task, w_next, scratch, layer < 0)
+            qkvg.mw_stage(task, w_next, scratch, layer < 0,
+                           qkvg.xmw(schedule.rows(PLAN)), schedule._stage_base(PLAN, "qkvg"))
     task, active = schedule.stage_task(PLAN, "comb1")
     if active:
         moe_tail.comb_stages(mb, task, pen_gain, RANK, BF16_EXPERTS)
@@ -629,7 +632,8 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
             r_task, r_active = schedule.stage_task(PLAN, "mw")
             r_task = r_task - MWN
             if (r_task >= 0) & (r_task < MWN) & (union[3] <= MWG_MIN):
-                qkvg.mw_stage(r_task, w_next, scratch, layer < 0)
+                qkvg.mw_stage(r_task, w_next, scratch, layer < 0,
+                               qkvg.xmw(schedule.rows(PLAN)), schedule._stage_base(PLAN, "qkvg"))
     task, active = schedule.stage_task(PLAN, "out")
     OPR: tl.constexpr = schedule.stage_tasks(PLAN, "out") // schedule.rows(PLAN)
     if schedule.has_stage(PLAN, "qnext") and schedule.rows(PLAN) > 8 and QN_WIDE_K:

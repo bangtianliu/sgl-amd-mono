@@ -19,13 +19,15 @@ This is version 2. Version 1 is commit b326b96e. [Version 2](#version-2) says wh
 | Parallelism | TP8, EP8; at the first forward each rank builds TP8 slices of every expert for the kernels (47.8 GiB a rank) |
 | Widths | 1, 2, 4, 8 and 16 rows; 3, 5-7 and 9-15 requests replay the next width's graph with padded rows; a DFlash2 verify of 8 rows a request, for one or two requests |
 | KV cache | `--kv-cache-dtype fp8_e4m3 --page-size 16` (or bf16 in 64-key pages), aiter backend |
-| Compiles | every width at startup, none while serving (a serve-time compile is logged as an error) |
+| Compiles | every width at startup, none while serving. A serve-time compile of this monokernel is logged as an error: `Muse Spark TLX monokernels: rank R compiled N launch variants while serving`. SGLang also logs warnings `Triton kernel 'K' took T s to compile after serving started` for kernels outside this monokernel, mostly on an empty Triton cache; they are not this error. |
 | Triton | one with TLX: fbtriton, or upstream Triton with uTLX (triton-ext); DFlash2 verify needs upstream Triton with uTLX for now (see [Known limits](#known-limits)) |
 
 ## Enable
 
 Install this branch into the server's Python environment from a directory of its own, and run the
-commands below from that checkout:
+commands below from that checkout. On Meta's stack, the server's environment is a container of
+the kit's image: start it first (see [On Meta's TLX SGLang stack](#on-metas-tlx-sglang-stack)) and
+run these commands in its shell:
 
 ```bash
 git clone -b muse-tlx-monokernel-v2 https://github.com/bangtianliu/sgl-amd-mono.git sgl-amd-mono-tlx
@@ -132,15 +134,20 @@ hand-off, which is off. Other combinations of the switches were not measured.
 ### Triton cache
 
 When the runner builds the kernels, after the model loads, it sets `TRITON_CACHE_DIR` to a
-`ckey-<16 hex digits>` subdirectory of the cache directory (`TRITON_CACHE_DIR`, or
-`~/.triton/cache` when that is unset). This holds for the rest of the server process, so every
-Triton kernel compiled after it goes there too: SGLang's, and on Meta's stack Meta's TLX kernels.
-The digest covers the value of every environment variable whose name starts with `TLX_` (and
-`UTLX_FIXUPS`, which normal runs do not set), and the package's `.py` and `.ll` files. So two
-`TLX_*` switch sets, or two source trees, never share a compiled variant, and the first start
-with a new set or new sources compiles every kernel cold. That can take several minutes or more.
-`TLX_CKEY=0` turns this off; then do not share one cache directory between switch sets. The `.md`
-files and the comment lines of `tlx_v2.env` are not in the digest.
+`ckey-<16 hex digits>` subdirectory of the cache directory (the variable's earlier value; when the
+variable is unset, SGLang sets it at import to `$SGLANG_CACHE_DIR/triton`, by default
+`~/.cache/sglang/triton`). This holds for the rest of the server process, so every Triton kernel
+compiled after it goes there too: SGLang's, and on Meta's stack Meta's TLX kernels. The digest
+covers the value of every environment variable whose name starts with `TLX_` other than `TLX_CKEY`
+(and `UTLX_FIXUPS`, which normal runs do not set), and the package's `.py` and `.ll` files. So two
+`TLX_*` switch sets, or two source trees, never share a compiled variant, and the first start with a
+new set or new sources compiles every kernel cold. With `TLX_CKEY=0`, the runner uses the cache
+directory itself, without a `ckey-` subdirectory; then use one cache directory per switch set. The
+`.md` files and the comment lines of `tlx_v2.env` are not in the digest.
+
+A server start on an empty Triton cache is slow. On 8 x MI350X with Meta's stack, version 2's
+first server start took 15 to 16 minutes until the server was ready, about 11 minutes of it in the
+build of the five widths. A later server start on the filled Triton cache took 2.5 to 5 minutes.
 
 ## Serve
 
@@ -155,21 +162,22 @@ python3 -m sglang.launch_server \
   --context-length 32768 --mem-fraction-static 0.72 --max-running-requests 128 \
   --swa-full-tokens-ratio 0.2 --prefill-decode-interval 20 --scheduler-recv-interval 20 \
   --tokenizer-worker-num 4 --reasoning-parser muse --tool-call-parser muse \
-  --admin-api-key "$ADMIN_KEY" \
+  --admin-api-key repro \
   --enable-amd-monokernel
 ```
 
 This command is plain decode (no speculative decoding). For DFlash2, see
-[DFlash2 verify](#dflash2-verify). The baseline is the same command without `tlx_v2.env`,
-`SGLANG_AMD_MONO_MUSE_IMPL=tlx` and `--enable-amd-monokernel`, started from a new shell (`set -a`
-exports the switches). Both use `--mem-fraction-static 0.72`, because the expert slices (47.8 GiB a
-rank) live outside the static fraction. The startup log names every reason when a setup is refused.
-A run in check mode (`SGLANG_AMD_MONO_CHECK=1`, eager) compares each kernel layer with SGLang's. The
-serving test (`test/e2e/test_muse_spark_tlx_server.py`, run by hand: the checkpoint is not on the CI
-nodes) launches the server with the flags in `test/e2e/muse_spark_tlx_server.py` and
-`--enable-amd-monokernel --watchdog-timeout 600`. It leaves out the scheduler, tokenizer and admin
-flags of this command. It passes its shell's environment on, so load `tlx_v2.env` first to test
-version 2's switches.
+[DFlash2 verify](#dflash2-verify). Keep the admin key `repro`: the benchmark client sends it when it
+flushes the prefix cache (see [Reproduce](#reproduce)). The baseline is the same command without
+`tlx_v2.env`, `SGLANG_AMD_MONO_MUSE_IMPL=tlx` and `--enable-amd-monokernel`, started from a new
+shell (`set -a` exports the switches). Both use `--mem-fraction-static 0.72`, because the expert
+slices (47.8 GiB a rank) live outside the static fraction. The startup log names every reason when a
+setup is refused. A run in check mode (`SGLANG_AMD_MONO_CHECK=1`, eager) compares each kernel layer
+with SGLang's. The serving test (`test/e2e/test_muse_spark_tlx_server.py`, run by hand: the
+checkpoint is not on the CI nodes) launches the server with the flags in
+`test/e2e/muse_spark_tlx_server.py` and `--enable-amd-monokernel --watchdog-timeout 600`. It leaves
+out the scheduler, tokenizer and admin flags of this command. It passes its shell's environment on,
+so load `tlx_v2.env` first to test version 2's switches.
 
 ### On Meta's TLX SGLang stack
 
@@ -181,7 +189,31 @@ package installed into it. On fbtriton, DFlash2 verify does not compile yet (see
 **Current build:** `muse-fbtriton-tlx` at 172673f4, in the image of its Dockerfile (fbtriton
 6f4f919e). This is the setup of the version 2 measurement (see [Results](#results)).
 
-In that image, with this branch installed (see [Enable](#enable)):
+The kit's `serve.sh` runs the server as the container's command, so there is no shell in which to
+install this branch first. Instead, start the kit's image with the devices and mounts of `serve.sh`,
+one more mount for the Triton cache, and a command that waits. Then open a shell in it. If a
+container that `serve.sh` started still runs (`muse-tlx`, `muse-stock` or `muse-control`), remove it
+first with `docker rm -f`: it holds port 30000 and all 8 GPUs.
+
+```bash
+export MODEL_DIR=/path/to/Muse-Spark-Open-816B-A42B-Quark-MXFP4   # revision 17159bf7
+export DATA_DIR=/path/to/data            # holds ShareGPT_V3_unfiltered_cleaned_split.json
+export CACHE_DIR=/path/to/triton-cache   # the Triton cache, kept between containers
+docker run -d --name muse-tlx-v2 --network host --ipc host --pids-limit -1 \
+  --device /dev/kfd --device /dev/dri --group-add video --security-opt seccomp=unconfined \
+  -v "$MODEL_DIR":/models/mxfp4:ro -v "$DATA_DIR":/data \
+  -v "$CACHE_DIR":/triton-cache -e TRITON_CACHE_DIR=/triton-cache \
+  muse-fbtriton-tlx sleep infinity
+docker exec -it muse-tlx-v2 bash
+```
+
+`MODEL_DIR` and `DATA_DIR` are the same as for `serve.sh`; the full checkpoint revision is
+17159bf7d2e7d6c79961efe1530ff40aea608ae2. `CACHE_DIR` keeps the Triton cache on the host, so that a
+later server start finds it, even in a new container (see [Triton cache](#triton-cache)).
+`muse-fbtriton-tlx` is the image tag that the kit's README gives to the `docker build` of its
+`Dockerfile` (the same name as the SGLang branch). In that shell, run the commands of
+[Enable](#enable) (the `git clone` needs github.com from the container; behind a proxy, first run
+`export https_proxy=...` in that shell), then start the server:
 
 ```bash
 set -a; . sgl_amd_mono/muse_spark/muse_tlx/tlx_v2.env; set +a
@@ -194,12 +226,12 @@ SGLANG_USE_AITER=1 SGLANG_USE_AITER_UNIFIED_ATTN=1 MUSE_MOE_BACKEND=flydsl \
   SGLANG_TLX_QKV_ROWS=1-64 SGLANG_TLX_PAGED_DECODE_FULL_MAX_ROWS=1073741824 \
   SGLANG_TLX_RMSNORM_GATE_MIN_ROWS=1 SGLANG_TLX_ALL_REDUCE_MAX_ROWS=64 \
 python3 -m sglang.launch_server \
-  --model-path amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --model-path /models/mxfp4 \
   --tp-size 8 --ep-size 8 --attention-backend aiter --page-size 16 --kv-cache-dtype fp8_e4m3 \
   --context-length 32768 --mem-fraction-static 0.72 --max-running-requests 128 \
   --swa-full-tokens-ratio 0.2 --prefill-decode-interval 20 --scheduler-recv-interval 20 \
   --tokenizer-worker-num 4 --reasoning-parser muse --tool-call-parser muse \
-  --admin-api-key "$ADMIN_KEY" \
+  --admin-api-key repro --port 30000 \
   --enable-amd-monokernel
 ```
 
@@ -218,6 +250,14 @@ These are the flags and the switches of the kit's `serve.sh tlx` at 172673f4, wi
    TPMOE and K2. We did not run TPMOE or K2 together with this monokernel. The results cover batch
    sizes 1-16.
 4. Add `tlx_v2.env` (it also sets `SGLANG_AMD_MONO_MUSE_IMPL=tlx`) and `--enable-amd-monokernel`.
+
+The container also differs from the one of `serve.sh`: `TRITON_CACHE_DIR=/triton-cache` on a host
+directory moves only the Triton cache, and the server runs in a shell of the container, from the
+clone, after the install of this branch. To restart the server in this container, stop it and run
+the block above again in the same shell. The clone and its install live in the container: to start
+in a new container, first run `docker rm -f muse-tlx-v2`, then the `docker run` block, the commands
+of [Enable](#enable) and the block above again. When you are done, remove the container with
+`docker rm -f muse-tlx-v2`.
 
 **Older build** (version 1's results below): the kit's image built at SGLang c8749c00 (a commit that
 is not in the public zztbit/sglang repository) with fbtriton 0e44fb48, and the kit's `serve.sh` at
@@ -290,45 +330,108 @@ there). The module is `target/release/libmem_cache.so`.
 
 ## Reproduce
 
-Speed: the random 8K-in / 1K-out workload. A run of the command below sends 4C timed requests
-after 4C warm-up requests at concurrency C, with the cache flushed. For each server start:
+Speed: the random 8K-in / 1K-out workload. For each server start (on Meta's stack, see below):
 
-1. A warm-up pass at each concurrency C to be measured: the command below with
-   `--random-output-len 128 --num-prompts $((2 * C)) --seed 2`, and without `--warmup-requests`
-   and `--flush-cache` (the warm-up pass of the kit's `bench.sh`).
-2. Then at each concurrency, one untimed run, then the timed runs. The untimed run keeps most of
-   SGLang's serve-time compiles out of the numbers; on a new Triton cache, run the whole sweep
-   once first.
+1. A warm-up pass at each concurrency C to be measured (the warm-up pass of the kit's `bench.sh`):
+
+   ```bash
+   cd /tmp   # not /sgl-workspace: its sglang/ checkout hides the installed sglang
+   C=1   # the concurrency of this pass
+   python3 -m sglang.benchmark.serving --backend sglang \
+     --host 127.0.0.1 --port 30000 --dataset-name random \
+     --random-input-len 8192 --random-output-len 128 --random-range-ratio 0.8 \
+     --num-prompts $((2 * C)) --max-concurrency $C --seed 2
+   ```
+
+2. Then at each concurrency, one untimed run, then the timed runs. A run is the command below. At
+   concurrency C, it sends 4C warm-up requests, flushes SGLang's prefix cache, and then sends the
+   4C requests that it measures. The untimed run is a full run whose numbers you discard; it keeps
+   most of SGLang's serve-time compiles out of the numbers.
+
+   ```bash
+   cd /tmp   # not /sgl-workspace: its sglang/ checkout hides the installed sglang
+   C=1   # the concurrency of this run
+   SGLANG_ADMIN_API_KEY=repro python3 -m sglang.benchmark.serving --backend sglang \
+     --host 127.0.0.1 --port 30000 --dataset-name random \
+     --random-input-len 8192 --random-output-len 1024 --random-range-ratio 0.8 \
+     --num-prompts $((4 * C)) --warmup-requests $((4 * C)) --max-concurrency $C \
+     --seed 1 --flush-cache
+   ```
 
 Plain decode: three timed runs; report the median TPOT. DFlash2 verify: five timed runs; see
 [its results](#dflash2-verify-on-mi355x-upstream-sglang) for the metric.
 
+On an empty Triton cache (see [Triton cache](#triton-cache); with `TLX_CKEY` on, a new switch set or
+new sources also start in an empty `ckey-` subdirectory), some Triton kernels outside this
+monokernel compile during the first runs (the warnings in the Compiles row at the top). So on an
+empty Triton cache, first do steps 1 and 2 at every concurrency once and discard the numbers; that
+fills the Triton cache. Then do steps 1 and 2 again and report these numbers, in the same server
+start or in a new server start on the same Triton cache.
+
+`--flush-cache` calls the server's `/flush_cache`. When the server sets `--admin-api-key`, this
+call needs that key: the client sends the value of `SGLANG_ADMIN_API_KEY` (`repro` in step 2). The
+DFlash2 command sets no admin key, so with DFlash2 the flush needs no key.
+
+The random workload takes its prompt text from `ShareGPT_V3_unfiltered_cleaned_split.json`.
+Without `--dataset-path`, the client downloads that file from Hugging Face; to use a local copy,
+add `--dataset-path` with its path.
+
+**On Meta's stack** (see [On Meta's TLX SGLang stack](#on-metas-tlx-sglang-stack)), run the client
+in the server's container. Unless `--tokenizer` is given, the client loads its tokenizer from the
+path that the server reports at `/model_info`, here `/models/mxfp4`, which exists only in the
+container; `--model` does not change this. To do steps 1 and 2 by hand, open a second shell with
+`docker exec -it muse-tlx-v2 bash` and add
+`--dataset-path /data/ShareGPT_V3_unfiltered_cleaned_split.json` to both commands. The `cd /tmp` at
+the top of both blocks matters there: the shell starts in the image's working directory,
+`/sgl-workspace`, whose `sglang/` checkout hides the installed `sglang.benchmark` (the client stops
+with `No module named sglang.benchmark.serving`).
+
+The kit's `bench.sh` does steps 1 and 2 in the container, from `/tmp`. It reads the prompt text
+from `/data/ShareGPT_V3_unfiltered_cleaned_split.json` and sends the admin key `repro`. After
+step 2 it also times five 8K prefills, which our table does not use. In a second terminal on the
+host, from the root of your `zztbit/sglang` checkout (where you built the image), wait for the
+server (if the server stops at startup, this loop does not end) and run `bench.sh`:
+
 ```bash
-SGLANG_ADMIN_API_KEY="$ADMIN_KEY" python3 -m sglang.benchmark.serving --backend sglang \
-  --host 127.0.0.1 --port 30000 --dataset-name random \
-  --random-input-len 8192 --random-output-len 1024 --random-range-ratio 0.8 \
-  --num-prompts $((4 * C)) --warmup-requests $((4 * C)) --max-concurrency $C \
-  --seed 1 --flush-cache
+until curl -sf -m 60 127.0.0.1:30000/health_generate >/dev/null; do sleep 10; done
+# Only on an empty Triton cache: the call that fills it. Discard its numbers.
+docker exec -i -e CONCS="1 2 4 8 16" -e RUNS=4 muse-tlx-v2 bash -s -- tlx-v2-fill \
+  < benchmark/muse_fbtriton_tlx/bench.sh
+# The measured call.
+docker exec -i -e CONCS="1 2 4 8 16" -e RUNS=4 muse-tlx-v2 bash -s -- tlx-v2 \
+  < benchmark/muse_fbtriton_tlx/bench.sh
 ```
 
-`ADMIN_KEY` is the server's `--admin-api-key` (any string; the kit's scripts use `repro`).
-`--flush-cache` calls the server's `/flush_cache`, which needs the admin key when the server sets
-one. The DFlash2 command sets none, so there the flush needs no key.
+The last argument of each call is a label: it names the result files. The default `CONCS` of
+`bench.sh` also runs 32 and 64. `bench.sh` has no untimed run, so `RUNS=4` makes four runs at each
+concurrency; treat run 1 as the untimed run. The summary that `bench.sh` prints counts all four
+runs, so compute the medians of runs 2-4 with the code below: the median TPOT and the median output
+tokens/s per GPU (`output_throughput` / 8). Each run writes its result to
+`/data/results/tlx-v2_c<C>_r<R>.jsonl` in the container (`$DATA_DIR/results` on the host). The
+client appends to these files, and the code reads the last line of each file.
 
-For plain decode with the kit's `bench.sh` (see
-[On Meta's TLX SGLang stack](#on-metas-tlx-sglang-stack)), start the server with `ADMIN_KEY=repro`
-(the key that `bench.sh` sends) and set `CONCS="1 2 4 8 16"` (its default also runs 32 and 64) and
-`RUNS=4`. Then report the median TPOT and the median output tokens/s of runs 2-4 at each
-concurrency: `bench.sh` has no untimed run, and its summary counts every run.
+```bash
+docker exec -i muse-tlx-v2 python3 - <<'PY'
+import json, statistics as st
+for c in (1, 2, 4, 8, 16):
+    runs = [json.loads(open(f"/data/results/tlx-v2_c{c}_r{r}.jsonl").readlines()[-1])
+            for r in (2, 3, 4)]
+    print(f"c={c}: median TPOT {st.median(r['median_tpot_ms'] for r in runs):.2f} ms, "
+          f"{st.median(r['output_throughput'] for r in runs) / 8:.1f} output tokens/s per GPU")
+PY
+```
 
 Accuracy: [sgl-eval](https://github.com/sgl-project/sgl-eval) 0.1.3, from its own virtualenv,
-with the model's recommended sampling. The chat template reads `reasoning_effort`. Use
-`--num-threads C` at concurrency C.
+with the model's recommended sampling. The chat template reads `reasoning_effort`. Version 2's
+scores in [Results](#results) used 16 threads, as in the command below; version 1's scores at
+concurrency C used C threads. On Meta's stack the server serves the checkpoint as `/models/mxfp4`.
+SGLang's chat completions endpoint, which sgl-eval uses, does not check the model name of a request,
+so the command works there as it is.
 
 ```bash
 sgl-eval run gsm8k --base-url http://127.0.0.1:30000/v1 \
   --model amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
-  --num-examples 200 --num-threads 8 --temperature 1.0 --top-p 1.0 --seed 42 \
+  --num-examples 200 --num-threads 16 --temperature 1.0 --top-p 1.0 --seed 42 \
   --chat-template-kwarg reasoning_effort=xhigh --max-tokens 30000
 ```
 
@@ -373,9 +476,9 @@ The current build above, with this branch's code: 8 x MI350X, checkpoint revisio
 `tlx_v2.env`, `--mem-fraction-static 0.72`, FP8 KV cache, the workload above. One server ran the
 kit's `bench.sh` warm-up pass at each concurrency (2C requests, 8K in and 128 out), then
 concurrencies 1, 2, 4, 8 and 16 in that order, each with one untimed run and three timed runs, and
-then GSM8K. An earlier sweep with the same switches and sources had filled its Triton cache. That
-first sweep, on an empty cache, is not reported: a few of SGLang's Triton kernels compiled during
-two of its three timed runs at concurrency 4. Median TPOT in ms, median of 3 runs; at each
+then GSM8K. An earlier server start with the same switches and sources had filled its Triton cache.
+Its runs, on an empty Triton cache, are not reported: a few of SGLang's Triton kernels compiled
+during two of its three timed runs at concurrency 4. Median TPOT in ms, median of 3 runs; at each
 concurrency the TPOTs of the three runs differ by at most 0.4%. Output tokens/s per GPU: the median
 of the same 3 runs, over 8 GPUs. The measured checkout had the code of commit 26accf35 with older
 comments and docstrings.

@@ -238,6 +238,50 @@ def bf16_expert_tiles(experts, rank: int, npes: int, layout: dict) -> tuple:
     )  # fmt: skip
 
 
+# [BCS] TLX_BCS=1: layers 0 / 61's BF16 experts column-split over the ranks (kernels ``moe_ep``, ``dims.BCS``)
+BCS = int(os.environ.get("TLX_BCS", "0")) != 0
+
+
+def bcs_expert_tiles(experts, rank: int, npes: int, layout: dict, group) -> tuple:
+    """[BCS] A BF16 layer's column-split launch operands ``(w13, w13 scales, w2, w2 scales)``:
+    every expert's w13 gate rows ``512 rank ..`` then up rows ``512 rank ..`` (``[256 x 1024,
+    4096]``) and w2 output rows ``512 rank ..`` (``[256 x 512, 4096]``), in N16 tiles
+    (``bf16_tiles``, which permutes within 16-row blocks only, so these are row slices of the
+    EP tiles, bit for bit). Collective: an all-to-all of the ranks' EP experts (every rank
+    calls it for every BF16 layer in the same order)."""
+    import torch.distributed as dist
+
+    from sgl_amd_mono.muse_spark.muse_tlx.kernels.weights import bf16_tiles
+
+    w13, w2 = experts.w13_weight.data, experts.w2_weight.data
+    want13 = (BF16_EP_LOCAL, 2 * BF16_EP_INTER, BF16_EP_HIDDEN)
+    want2 = (BF16_EP_LOCAL, BF16_EP_HIDDEN, BF16_EP_INTER)
+    if npes * BF16_EP_LOCAL != 256 or tuple(w13.shape) != want13 or tuple(w2.shape) != want2:
+        raise ValueError(f"BF16 experts w13 {tuple(w13.shape)} w2 {tuple(w2.shape)} over {npes} ranks, the launch takes {want13} {want2} over 8")  # fmt: skip
+    S, S2 = BF16_EP_INTER // npes, BF16_EP_HIDDEN // npes  # a rank's inter rows, its output rows
+
+    def a2a(parts):
+        sent = torch.stack(parts).contiguous()
+        if npes == 1:
+            return sent.flatten(0, 1)
+        got = torch.empty_like(sent)
+        dist.all_to_all_single(got, sent, group=group)
+        del sent
+        # rank d sent its experts 32 d ..: the received slices are in global expert order
+        return got.flatten(0, 1)
+
+    dev = w13.device
+    scales = [torch.zeros(64, dtype=torch.uint8, device=dev).as_strided((1,) * len(st), st) for _, st in (layout["s13"], layout["s2"])]  # fmt: skip
+    with torch.no_grad():
+        g13 = a2a([torch.cat((w13[:, S * d:S * (d + 1)], w13[:, BF16_EP_INTER + S * d:BF16_EP_INTER + S * (d + 1)]), dim=1) for d in range(npes)])  # fmt: skip
+        t13 = bf16_tiles(g13.reshape(-1, BF16_EP_HIDDEN))
+        del g13
+        g2 = a2a([w2[:, S2 * d:S2 * (d + 1)] for d in range(npes)])
+        t2 = bf16_tiles(g2.reshape(-1, BF16_EP_INTER))
+        del g2
+    return t13, scales[0], t2, scales[1]
+
+
 def sglang_reads_stored_experts() -> bool:
     """Whether SGLang's own MoE reads the stored MXFP4 experts. Upstream SGLang never does:
     its Muse Spark MoE reads the a4w4 preshuffled copy, and the stored one is the
@@ -561,6 +605,13 @@ class MuseTlxRunner:
                 time.time() - t0,
             )  # fmt: skip
 
+    def _bf16_operands(self, experts, lay) -> tuple:
+        """A BF16 layer's launch operands: EP tiles (``bf16_expert_tiles``), or with
+        ``TLX_BCS=1`` the column-split tiles (``bcs_expert_tiles``, collective)."""
+        if BCS:
+            return bcs_expert_tiles(experts, self.rank, self.npes, lay, self.device_group)
+        return bf16_expert_tiles(experts, self.rank, self.npes, lay)
+
     def _build_bf16_tiles(self) -> None:
         """The BF16 EP layers' launch operands (``bf16_expert_tiles``: a copy of the rank's
         32 experts in N16 tiles, ``BF16_EP_BYTES`` a layer), local to the rank. Made at the
@@ -580,7 +631,7 @@ class MuseTlxRunner:
             start = int(self.modules[i].mlp.local_expert_start)
             if start != self.rank * BF16_EP_LOCAL:
                 raise ValueError(f"layer {i}: BF16 experts from {start} on rank {self.rank}: EP's contiguous {BF16_EP_LOCAL} a rank")  # fmt: skip
-            self.layers[i] = dataclasses.replace(self.layers[i], experts=bf16_expert_tiles(experts, self.rank, self.npes, lay))  # fmt: skip
+            self.layers[i] = dataclasses.replace(self.layers[i], experts=self._bf16_operands(experts, lay))
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         logger.info(
@@ -626,7 +677,7 @@ class MuseTlxRunner:
             start = int(self.modules[i].mlp.local_expert_start)
             if start != self.rank * BF16_EP_LOCAL:
                 raise ValueError(f"layer {i}: BF16 experts from {start} on rank {self.rank}: EP's contiguous {BF16_EP_LOCAL} a rank")  # fmt: skip
-            self.layers[i] = dataclasses.replace(self.layers[i], experts=bf16_expert_tiles(experts, self.rank, self.npes, lay))  # fmt: skip
+            self.layers[i] = dataclasses.replace(self.layers[i], experts=self._bf16_operands(experts, lay))
         for i in sorted(mx_layers):
             experts = self.modules[i].mlp.experts
             start = int(self.modules[i].mlp.local_expert_start)

@@ -74,3 +74,10 @@ def ro3(rows):
     """[RO3] The row-owned combine at ``rows`` token rows (MXFP4 experts)."""
     # TLX_RO3=1: at 8 and 16 rows; TLX_RO3=8 or 16: at that row count only (the other keeps the column owner).
     return int(rows) in (8, 16) and (_RO3 == 1 or _RO3 == int(rows))
+
+
+# [BCS] (layers 0 / 61): the BF16 experts column-split over the ranks instead of expert-parallel. Rank r holds
+# inter rows 512 r .. (gate and up) and pooled output columns 512 r .. of every expert (``runner.bcs_expert_tiles``);
+# ug runs the launch's union experts on the rank's 32 inter blocks and pushes the mid slices to every rank, dn runs
+# the union experts' 32 owned output blocks over the whole K. Same gemv calls on the same tile bytes: exact.
+BCS = int(os.environ.get("TLX_BCS", "0")) != 0

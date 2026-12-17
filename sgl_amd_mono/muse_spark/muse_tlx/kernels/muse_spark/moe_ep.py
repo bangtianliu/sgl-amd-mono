@@ -27,11 +27,14 @@ Weights: ``w13`` ``[32 * 8192, 4096]`` and ``w2`` ``[32 * 4096, 4096]`` BF16, th
 
 from __future__ import annotations
 
+import os
+
 import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
 
 from .. import bf16, mx, schedule
+from .._scheduling import wave_uniform_i32
 from .._tlx import barrier, next_pow2, shared
 from ..glayouts import blocked, convert, pin
 from .dims import WORLD
@@ -160,6 +163,17 @@ def _slot_rows(union, expert, R: tl.constexpr, RP: tl.constexpr):
 
 
 # ---------------------------------------------------------------------------------------------------- ug
+# [SCAN] ug walks its local experts with s_ff1 on a wave-uniform remainder mask instead of two 32-step scans an
+# expert (``_local_expert(bits, j)`` and ``(bits, j + 1)``). Same experts, same order: control and indices only.
+SCAN = tl.constexpr(os.environ.get("TLX_SCAN", "0") == "1")
+
+
+@triton.jit
+def _ff1(bits):
+    """[SCAN] Index of the lowest set bit of the wave-uniform ``bits``, -1 if none (``s_ff1_i32_b32``)."""
+    return tl.inline_asm_elementwise("s_ff1_i32_b32 $0, $1", "=s,s", [bits], dtype=tl.int32, is_pure=True, pack=1)
+
+
 UG_CHUNK = tl.constexpr(32)  # k-iterations a ug chunk (8 tiles of SPLIT 4: 32 VGPRs a wave); 4 chunks an expert
 DN_CHUNK = tl.constexpr(64)  # k-iterations a dn chunk (8 tiles of SPLIT 8: 32 VGPRs a wave); 2 chunks a block
 
@@ -224,9 +238,18 @@ def ug_stage(mb, task, w13, RANK: tl.constexpr):
     barrier()
     x_smem = _load_xb_rows(mb, R)
     NK: tl.constexpr = POOLED // 32 // CH
+    if SCAN:
+        rem = wave_uniform_i32(bits.to(tl.int32))
+    else:
+        rem = bits.to(tl.int32)
     for j in range(n):
-        le = _local_expert(bits, j)
-        nxt = tl.maximum(_local_expert(bits, j + 1), 0)  # past the last: expert 0's chunk, read and unused
+        if SCAN:
+            le = _ff1(rem)
+            rem = rem & (rem - 1)
+            nxt = tl.maximum(_ff1(rem), 0)  # past the last: expert 0's chunk, read and unused
+        else:
+            le = _local_expert(bits, j)
+            nxt = tl.maximum(_local_expert(bits, j + 1), 0)  # past the last: expert 0's chunk, read and unused
         acc = tlx.require_layout(tl.zeros([4, 16, 32], tl.float32), bf16.mfma_layout(4, 2))
         # K chunks streamed: the next chunk's loads (the next expert's first after the last) go out before this
         # chunk's MFMAs, so the loads never drain between chunks or experts; 2 chunks (64 VGPRs) a wave at most
@@ -386,3 +409,187 @@ def _dn_put(mb, out, block, pick, routed, R: tl.constexpr, RANK: tl.constexpr):
     owner = block // (OWNED_OUT // 16)
     at = mb.row_offset(row) + ((RANK * TOP_K + pk) * OWNED_OUT + (block % (OWNED_OUT // 16)) * 16) // 2 + p
     mb.put_peer_pinned("rr", owner, at, word, WL, mask=ok & (row < R), EACH=True)  # rows r, r + 8 a thread at 16
+
+
+# ---------------------------------------------------------------------------------------------------- [BCS]
+# Kept after every EP definition so that, with TLX_BCS unset, the EP stages' source lines (and so their ISA) are unchanged.
+from .dims import BCS  # noqa: E402
+from .moe_experts import _slot_expert  # noqa: E402
+
+# [BCS] mid and midf cross the ranks (every rank's ug pushes its inter slice of every union expert to every rank)
+BCS_ON = tl.constexpr(BCS)
+PEERS = ("mid", "midf") if BCS else ()
+BCS_INTER = tl.constexpr(512)  # [BCS] a rank's inter rows (gate and up each) and owned output columns of an expert
+BCS_BLOCKS = tl.constexpr(32)  # [BCS] BCS_INTER // 16: a rank's ug blocks and dn blocks of an expert
+
+
+@triton.jit
+def ug_any(mb, task, w13, RANK: tl.constexpr):
+    """ug task ``task``: :func:`bcs_ug_stage` with TLX_BCS=1, else :func:`ug_stage`."""
+    if BCS_ON:
+        bcs_ug_stage(mb, task, w13, RANK)
+    else:
+        ug_stage(mb, task, w13, RANK)
+
+
+@triton.jit
+def dn_any(mb, task, w2, RANK: tl.constexpr):
+    """dn task ``task``: :func:`bcs_dn_stage` with TLX_BCS=1, else :func:`dn_stage`."""
+    if BCS_ON:
+        bcs_dn_stage(mb, task, w2, RANK)
+    else:
+        dn_stage(mb, task, w2, RANK)
+# Column split (TLX_BCS=1). Weights (``runner.bcs_expert_tiles``): ``w13`` ``[256 * 1024, 4096]``, expert ``e``'s gate
+# rows ``512 r ..`` then up rows ``512 r ..`` (r this rank); ``w2`` ``[256 * 512, 4096]``, expert ``e``'s output rows
+# ``512 r ..``; both in ``weights.bf16_tiles`` order (a 16-row-aligned row slice of the EP tiles, bit for bit).
+# * ug: task ``t`` runs block ``b = t % 32`` (inter values ``512 r + 16 b ..``) of union slots ``t // 32, + 8, ..``;
+#   its BF16 mid words go to every rank's ``mid`` (at the whole-inter offset), then flag
+#   ``midf[slot u: row u // 8, (u % 8) * 256 + 32 r + b]`` on every rank.
+# * dn: the union experts share the 256 tasks (:func:`_dn_share` over the union count); a task waits for its slot's 256
+#   flags (8 ranks x 32 blocks), loads the whole mid rows, and runs its blocks of the rank's 32 output blocks over the
+#   whole K, put into this rank's ``rr`` at the expert's EP source slot (``e // 32``): comb reads what it read in EP.
+# Slots index the flags: every rank builds the same union from the same route words.
+
+
+@triton.jit
+def _bcs_ug_tiles(w13, e, b, KIT0: tl.constexpr, CH: tl.constexpr):
+    """:func:`_ug_tiles` on the column-split w13: expert ``e``'s 1024 rows (gate 512, then up 512), block ``b``."""
+    return bf16.load_weight_tiles(
+        w13 + e.to(tl.int64) * (2 * BCS_INTER * POOLED),
+        nb0=b,
+        K=POOLED,
+        kit0=KIT0,
+        KITS=CH,
+        SPLIT=4,
+        NW=2,
+        GROUP=1,
+        GROUP_STRIDE=BCS_BLOCKS,
+    )
+
+
+@triton.jit
+def _bcs_midf(mb, u):
+    """Pair offset (row 0 relative) of union slot ``u``'s 256 midf flags."""
+    return mb.row_offset(u // TOP_K) + (u % TOP_K) * UG_TASKS
+
+
+@triton.jit
+def bcs_ug_stage(mb, task, w13, RANK: tl.constexpr):
+    """[BCS] ug task ``task``: inter values ``512 RANK + 16 (task % 32) ..`` of union slots ``task // 32, + 8, ..``."""
+    R: tl.constexpr = schedule.rows(mb.plan)
+    RP: tl.constexpr = next_pow2(R)
+    CH: tl.constexpr = chunk(UG_CHUNK, R)
+    union = union_of(ex1_poll_slt(mb))
+    _, _, _, count, _ = union
+    b = task % BCS_BLOCKS
+    u0 = task // BCS_BLOCKS
+    tiles = _bcs_ug_tiles(w13, tl.maximum(_slot_expert(union, u0), 0), b, 0, CH)  # in flight under the xb wait
+    f = pin(tl.arange(0, 64), L_LANES)
+    NG: tl.constexpr = next_pow2(R) // xq_rows(R)  # xb row groups
+    f = tl.minimum(f, KSPLIT * NG - 1)
+    mb.poll_many_pinned(("xbf", ), (pin((f // NG) * XQ_GROUPS + f % NG, L_LANES), ), L_LANES)
+    barrier()
+    x_smem = _load_xb_rows(mb, R)
+    NK: tl.constexpr = POOLED // 32 // CH
+    for u in range(u0, count, TOP_K):
+        e = _slot_expert(union, u)
+        nxt = tl.maximum(_slot_expert(union, u + TOP_K), 0)  # past the last: expert 0's chunk, read and unused
+        acc = tlx.require_layout(tl.zeros([4, 16, 32], tl.float32), bf16.mfma_layout(4, 2))
+        for k in tl.static_range(NK):  # streamed as ug_stage's
+            if k + 1 < NK:
+                nt = _bcs_ug_tiles(w13, e, b, (k + 1) * CH, CH)
+            else:
+                nt = _bcs_ug_tiles(w13, nxt, b, 0, CH)
+            acc = _gemv_acc(x_smem, tiles, k * CH, acc, R)
+            tiles = nt
+        out = mx.gemv_result(acc, RP)  # FP32 [RP, 32]: gate 0 .. 15, up 16 .. 31
+        pick, routed = _slot_rows(union, e, R, RP)
+        _bcs_ug_epilogue(mb, out, b, pick, routed, u, R, RANK)
+
+
+@triton.jit
+def _bcs_ug_epilogue(mb, out, b, pick, routed, u, R: tl.constexpr, RANK: tl.constexpr):
+    """:func:`_ug_epilogue`'s words (inter block ``32 RANK + b``) into every rank's ``mid``, then slot ``u``'s flag of
+    this block on every rank."""
+    RP: tl.constexpr = out.shape[0]
+    nw: tl.constexpr = tlx.num_warps()
+    o3 = tl.reshape(out, [RP, 2, 16])
+    half = tl.broadcast_to(tl.arange(0, 2)[None, :, None], [RP, 2, 16])
+    gate = tl.sum(tl.where(half == 0, o3, 0.0), axis=1)
+    up = tl.sum(tl.where(half == 1, o3, 0.0), axis=1)
+    gate = gate.to(tl.bfloat16).to(tl.float32)
+    up = up.to(tl.bfloat16).to(tl.float32)
+    h = gate / (1.0 + tl.exp(-gate)) * up  # FP32 [RP, 16]
+    word, row, p = bf16_words(h, 16)
+    WL: tl.constexpr = split_pairs(pairs_layout(nw), RP, 16)
+    pk = pin(tl.reshape(tl.broadcast_to(pick[:, None], [RP, 8]), [RP, 8]), WL)
+    ok = pin(tl.reshape(tl.broadcast_to(routed[:, None], [RP, 8]), [RP, 8]), WL)
+    at = 2 * mb.row_offset(row) + pk * (EP_INTER // 2) + (RANK * BCS_BLOCKS + b) * 8 + p
+    words = word.to(tl.int32, bitcast=True)
+    for q in tl.static_range(WORLD):
+        base = mb.peers.translate(mb._words("mid"), q)
+        tlx.buffer_store(words, base, at, mask=ok & (row < R), cache=".wt")
+    mb.raise_flag_peers("midf", _bcs_midf(mb, u) + RANK * BCS_BLOCKS + b)
+
+
+@triton.jit
+def _bcs_dn_tiles(w2, e, block, KIT0: tl.constexpr, CH: tl.constexpr):
+    """:func:`_dn_tiles` on the column-split w2: expert ``e``'s 512 output rows, block ``block`` (of 32)."""
+    return bf16.load_weight_tiles(
+        w2 + e.to(tl.int64) * (BCS_INTER * EP_INTER) + block.to(tl.int64) * (EP_INTER // 32 * 512),
+        nb0=0,
+        K=EP_INTER,
+        kit0=KIT0,
+        KITS=CH,
+        SPLIT=8,
+        NW=1,
+        GROUP=1,
+        GROUP_STRIDE=0,
+    )
+
+
+@triton.jit
+def bcs_dn_stage(mb, task, w2, RANK: tl.constexpr):
+    """[BCS] dn task ``task``: output blocks of one union expert (:func:`_dn_share` over the union), of the rank's 32
+    (pooled columns ``512 RANK ..``), over the whole K, into this rank's ``rr``."""
+    R: tl.constexpr = schedule.rows(mb.plan)
+    RP: tl.constexpr = next_pow2(R)
+    union = union_of(ex1_poll_slt(mb))
+    _, _, _, n, _ = union
+    if n > 0:
+        j, sub, step = _dn_share(task, n)
+        if sub < BCS_BLOCKS:
+            e = _slot_expert(union, j)
+            CH: tl.constexpr = chunk(DN_CHUNK, R)
+            tiles = _bcs_dn_tiles(w2, e, sub, 0, CH)  # in flight under the midf wait
+            pick, routed = _slot_rows(union, e, R, RP)
+            f = pin(tl.arange(0, UG_TASKS), L_LANES)
+            mb.poll_many_pinned(("midf", ), (_bcs_midf(mb, j) + f, ), L_LANES)
+            barrier()
+            x_smem = _mid_rows(mb, pick, R)
+            NK: tl.constexpr = EP_INTER // 32 // CH
+            for b in range(sub, BCS_BLOCKS, step):
+                nb = tl.minimum(b + step, BCS_BLOCKS - 1)  # past the last: a block read and unused
+                acc = tlx.require_layout(tl.zeros([8, 16, 16], tl.float32), bf16.mfma_layout(8, 1))
+                for k in tl.static_range(NK):
+                    if k + 1 < NK:
+                        nt = _bcs_dn_tiles(w2, e, b, (k + 1) * CH, CH)
+                    else:
+                        nt = _bcs_dn_tiles(w2, e, nb, 0, CH)
+                    acc = _gemv_acc(x_smem, tiles, k * CH, acc, R)
+                    tiles = nt
+                out = mx.gemv_result(acc, RP)  # FP32 [RP, 16]
+                _bcs_dn_put(mb, out, b, pick, routed, e // LOCAL_EXPERTS, R, RANK)
+
+
+@triton.jit
+def _bcs_dn_put(mb, out, b, pick, routed, src, R: tl.constexpr, RANK: tl.constexpr):
+    """:func:`_dn_put` of local block ``b`` into this rank's own ``rr`` at source slot ``src`` (the expert's EP rank)."""
+    RP: tl.constexpr = out.shape[0]
+    nw: tl.constexpr = tlx.num_warps()
+    word, row, p = bf16_words(out, 16)
+    WL: tl.constexpr = split_pairs(pairs_layout(nw), RP, 16)
+    pk = pin(tl.reshape(tl.broadcast_to(pick[:, None], [RP, 8]), [RP, 8]), WL)
+    ok = pin(tl.reshape(tl.broadcast_to(routed[:, None], [RP, 8]), [RP, 8]), WL)
+    at = mb.row_offset(row) + ((src * TOP_K + pk) * OWNED_OUT + b * 16) // 2 + p
+    mb.put_peer_pinned("rr", RANK, at, word, WL, mask=ok & (row < R), EACH=True)

@@ -315,7 +315,7 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
                               bf16_experts) +
               (qkvg.next_stages(_bases(rows, nq, "qnext")) if next_qkvg else ()))
     peers = (attention.PEERS + attn_tail.peers(rows) + moe_route.PEERS + moe_pool.PEERS + moe_experts.PEERS +
-             moe_tail.PEERS)
+             moe_tail.PEERS + (moe_ep.PEERS if bf16_experts else ()))
     return Plan(grid=256, stages=stages, regions=regions, rows=rows, chain=chain, world=int(WORLD), peers=peers,
                 fixed=attention.FIXED + attn_tail.FIXED + moe_experts.FIXED + moe_tail.FIXED +
                 (() if _tail else moe_tail.TAIL),  # the bound's build: the tail as fixed (over by its pairs)
@@ -553,10 +553,10 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
     if BF16_EXPERTS:
         task, active = schedule.stage_task(PLAN, "ug")
         if active:
-            moe_ep.ug_stage(mb, task, w13, RANK)
+            moe_ep.ug_any(mb, task, w13, RANK)
         task, active = schedule.stage_task(PLAN, "dn")
         if active:
-            moe_ep.dn_stage(mb, task, w2, RANK)
+            moe_ep.dn_any(mb, task, w2, RANK)
     else:
         task1, active1 = schedule.stage_task(PLAN, "ex1")
         task2, active2 = schedule.stage_task(PLAN, "ex2")

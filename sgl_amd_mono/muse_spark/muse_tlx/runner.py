@@ -8,14 +8,14 @@ TLX layer kernel (``kernels/``, vendored): q | k | v | gate, the KV write and th
 attention over the cache, o_proj with its TP reduction, the residual
 gate, the router and top-8, the pooler, the MXFP4 experts on this rank's slices of every
 expert, the unpooler and the FFN boundary. Layers 0 and 61 (BF16 experts) run the same
-launch with the rank's 32 whole experts (EP, ``moe_ep``); the last one writes whole rows and
-SGLang's final norm follows it (``launch``). ``SGLANG_AMD_MONO_MUSE_BF16_MONO=0`` (FlyDSL's
-switch) runs them on SGLang's own layer instead.
+launch with the rank's 32 whole experts (EP, ``moe_ep``; ``TLX_BCS=1``: every expert, split by
+columns); the last one writes whole rows and SGLang's final norm follows it (``launch``), or
+with ``F2P`` the launch computes it. ``SGLANG_AMD_MONO_MUSE_BF16_MONO=0`` runs them on SGLang's layer.
 
 Between two kernel layers a rank keeps only its 1024 hidden columns of the residual
-(``_owned``) and hands the caller's ``stream`` back unread; a launch whose next layer
-is SGLang's, whose output a DFlash2 draft reads, or that check mode compares writes the
-whole rows into ``stream`` (``whole_rows``).
+(``_owned``; ``TLX_TLF=1``: whole rows, up to 8 rows) and hands ``stream`` back unread;
+a launch whose next layer is SGLang's, or that check mode compares, writes the whole rows
+into ``stream`` (``whole_rows``; a DFlash2 tap stores its aux row itself, ``tap``).
 
 What the launch reads of SGLang (``launch``; the glue below is CPU-tested):
 
@@ -206,7 +206,7 @@ def _to_host(t: torch.Tensor) -> torch.Tensor:
 
 def bf16_experts(module) -> bool:
     """Whether decoder layer ``module``'s routed experts are BF16 (SGLang's unquantized
-    layers 0 and 61): the launch runs them expert-parallel (``moe_ep``)."""
+    layers 0 and 61): the launch runs them in ``moe_ep`` (EP, or by columns with ``TLX_BCS=1``)."""
     experts = getattr(getattr(module, "mlp", None), "experts", None)
     w13 = getattr(experts, "w13_weight", None)
     return w13 is not None and w13.dtype == torch.bfloat16
@@ -401,8 +401,8 @@ def kernel_layer_ids(n: int, ends: bool) -> frozenset:
 def whole_rows(i: int, kernel_layers, checked: bool) -> bool:
     """Whether layer ``i``'s launch writes whole residual rows (into the caller's
     ``stream``): its next layer is SGLang's, or check mode compares it. Else it keeps the
-    rank's 1024 owned columns for the next launch (a DFlash2 tap included: the launch
-    stores the bf16 aux row itself, ``tap``)."""
+    rank's 1024 owned columns for the next launch (``TLX_TLF=1``: whole rows, up to 8 rows;
+    a DFlash2 tap included: the launch stores the bf16 aux row itself, ``tap``)."""
     return i + 1 not in kernel_layers or checked
 
 
@@ -432,7 +432,7 @@ class MuseTlxRunner:
         self.use_kernels = USE_KERNELS
         # the layers a launch runs: every layer, or all but the BF16-expert ends (BF16_MONO off)
         self.kernel_layers = kernel_layer_ids(len(self.modules), BF16_MONO)
-        # the kernel layers whose experts are BF16 (EP: a rank's 32 whole experts, ``moe_ep``)
+        # the kernel layers whose experts are BF16 (``moe_ep``: EP, or by columns with TLX_BCS=1)
         self.bf16_layers = frozenset(i for i in self.kernel_layers if bf16_experts(self.modules[i]))  # fmt: skip
         self.qnext = QNEXT
         self._proj = None  # [2, CHAIN_ROWS, PROJ_WORDS] int32: the qnext hand-offs, by layer parity
@@ -613,7 +613,7 @@ class MuseTlxRunner:
         return bf16_expert_tiles(experts, self.rank, self.npes, lay)
 
     def _build_bf16_tiles(self) -> None:
-        """The BF16 EP layers' launch operands (``bf16_expert_tiles``: a copy of the rank's
+        """The BF16 layers' launch operands (``_bf16_operands``; EP: a copy of the rank's
         32 experts in N16 tiles, ``BF16_EP_BYTES`` a layer), local to the rank. Made at the
         build, before SGLang sizes the KV cache, so the copy counts against the static
         fraction: SGLang's own MoE goes on reading the row-major experts (prefill, extend
@@ -730,7 +730,7 @@ class MuseTlxRunner:
             self._proj[(i + 1) & 1, :rows] if nxt_qkvg else None,  # proj_out: this launch's qnext
             self.layers[i + 1].qkvg if nxt_qkvg else None,  # next_qkvg: the next layer's fused weight
             self.rank, full, rows, chain,
-            whole, i in self.bf16_layers,  # bf16_experts: EP BF16 experts (moe_ep)
+            whole, i in self.bf16_layers,  # bf16_experts: BF16 experts (moe_ep)
             compile_only,
             multi_req=None,  # the per-kind mode (layer.served_multi_req)
             kv_page=self.kv[1], window=self.kv[2],
@@ -1053,7 +1053,7 @@ class MuseTlxRunner:
         (bf16) goes to ``aux[:, slot * HIDDEN : (slot + 1) * HIDDEN]``. ``pre_norm_dtype``
         (the last layer's, bf16): the stream is rounded to it before the final norm, as
         SGLang's boundary does; a kernel layer's launch then writes whole rows and the
-        norm runs here (``FusedPostNormResidualPreNorm.forward_native``'s math)."""
+        norm runs here (``FusedPostNormResidualPreNorm.forward_native``'s math), or with ``F2P`` in the launch."""
         if not (self.use_kernels and i in self.kernel_layers and rows % q_len == 0):
             # (a kernel layer's successor: the launch wrote whole rows, ``_owned`` is None)
             assert self._owned is None, f"layer {i}: residual columns still owned"

@@ -14,7 +14,7 @@ aux, check mode, SGLang's logits processor. What differs is the runner
   model's own forward;
 * the KV caches: FP8 e4m3 in 16-key pages (the cookbook's) or bf16 in 64-key pages;
 * TLX (``triton.language.extra.tlx``) instead of FlyDSL;
-* no unread step metadata: layers 0 and 61 run SGLang's attention, which reads it.
+* no unread step metadata: SGLang's attention reads it (steps the launches do not take).
 
 The build packs the dense weights (``pack``), compiles every launch variant of the
 served widths for the server's KV format, and puts the ranks through one CPU barrier;

@@ -5,7 +5,7 @@ The rank's BF16 weight is ``[2304, 8192]``: 144 blocks of 16 rows. A task takes 
 
 * qkvg, 160 tasks: the q | k | v blocks (rows 0 .. 1279).
 * gate, 128 tasks: the output-gate blocks (rows 1280 .. 2303).
-* qnext, 160 tasks: the fused next-layer QKV projection (not enabled by the runner yet, see ``layer.layer_plan``):
+* qnext, 160 tasks: the fused next-layer QKV projection (the runner's ``qnext``, default off; ``layer.layer_plan``):
   the next layer's qkvg tasks at the end of this launch. Their input is this launch's output rows, which the out
   tasks publish as plain words (``moe_tail``); their partial sums go to global memory, where the next launch's head
   and attention tasks read them with plain loads instead of polling ``qkvg``. That launch has no qkvg stage: its

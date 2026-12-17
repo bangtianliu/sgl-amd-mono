@@ -132,7 +132,7 @@ def regions() -> tuple[tuple[str, int], ...]:
         ("ffz", int(FFZ_ROWS) * int(FFZ_ROW_WORDS) // 2),  # zero-sentinel words (see FIXED), 2 a pair
         ("rz", int(RZ_ROWS) * int(RR_ROW_WORDS) // 2),  # zero-sentinel words (see RZ_ROWS), 2 a pair
         # BF16 words of the next attention input, and a flag per out task: the input of the fused next-layer QKV
-        # projection (qnext, not enabled by the runner yet).
+        # projection (qnext; off by default: SGLANG_AMD_MONO_MUSE_TLX_QNEXT).
         ("anx", int(HIDDEN) // 4),
         ("anxf", int(OUT_TASKS)),
     ) + ((("cz", int(CZ_ROWS) * int(CZ_ROW_WORDS) // 2), ) if CZ2_ON else ())  # [CZ2] zero-sentinel words, 2 a pair

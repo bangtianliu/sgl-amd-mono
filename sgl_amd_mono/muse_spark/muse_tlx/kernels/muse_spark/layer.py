@@ -1,12 +1,12 @@
-"""One Muse Spark decode layer (layers 1 .. 60: MXFP4 experts) of one TP8 rank as one persistent launch.
+"""One Muse Spark decode layer (layers 0 .. 61) of one TP8 rank as one persistent launch.
 
 The kernel runs the stages in plan order (``layer_plan``: the task split and placement), with the ``layer & 1``
 peer-region parity, one region layout for sliding and full layers, and the code warm stage first. The launcher
 compiles first (``warmup``) and passes the compiled binary's code range to the code warm stage.
 
-With ``BF16_EXPERTS`` (layers 0 and 61) the experts are BF16 and expert-parallel (``moe_ep``). A launch can also run the fused next-layer
-QKV projection (``qnext``: ``proj_out``, ``next_qkvg``), and a launch can read one (``proj_in``); the runner does
-not enable them yet.
+With ``BF16_EXPERTS`` (layers 0 and 61) the experts are BF16: expert-parallel, or split by columns with TLX_BCS=1
+(``moe_ep``). A launch can also run the fused next-layer QKV projection (``qnext``: ``proj_out``, ``next_qkvg``),
+and a launch can read one (``proj_in``); the runner turns both on with SGLANG_AMD_MONO_MUSE_TLX_QNEXT=1 (default 0).
 """
 
 from __future__ import annotations

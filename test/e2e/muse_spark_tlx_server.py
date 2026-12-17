@@ -1,8 +1,8 @@
 """The Muse Spark server the TLX monokernel's serving test launches: gfx950, TP8,
 plain decode (no speculative decoding), FP8 KV cache in 16-key pages.
 
-This is not the cookbook's MI355X recipe (TP4, DFlash2): the TLX launches serve
-TP8 decode steps of up to 16 one-token requests. The checkpoint is not staged on
+This is not the cookbook's MI355X recipe (DFlash2 speculative decoding): it serves
+TP8 plain decode steps of up to 16 one-token requests. The checkpoint is not staged on
 the CI nodes, so the test is run by hand (``MUSE_SPARK_MODEL_PATH``).
 """
 

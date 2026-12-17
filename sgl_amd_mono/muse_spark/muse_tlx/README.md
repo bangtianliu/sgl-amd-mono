@@ -241,8 +241,9 @@ These are the flags and the switches of the kit's `serve.sh tlx` at 172673f4, wi
    the static fraction. With aiter and a context length above 8192, SGLang multiplies the value
    by 0.85 (unless `SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION` is set), so the server runs at
    0.612 (0.86 becomes 0.731).
-2. Leave out `SGLANG_TLX_MONOKERNEL` and `SGLANG_TLX_MONOKERNEL_WIDTHS` (Meta's monokernel). This
-   monokernel replaces it: it runs layers 0-61 at batch sizes 1-16.
+2. Leave out `SGLANG_TLX_MONOKERNEL` and `SGLANG_TLX_MONOKERNEL_WIDTHS` (the `tlx.ops` monokernel
+   of facebookexperimental/triton#5665). This monokernel replaces it: it runs layers 0-61 at batch
+   sizes 1-16.
 3. Leave out `SGLANG_MUSE_TLX_TPMOE` and `SGLANG_MUSE_TLX_K2`. Both act only in decode steps of
    layers 1-60. At batch sizes 1-16 this monokernel runs those steps itself, so there they would
    only add TPMOE's tensor-parallel copy of the experts, about 51 GB a GPU (the README of
@@ -479,7 +480,7 @@ concurrencies 1, 2, 4, 8 and 16 in that order, each with one untimed run and thr
 then GSM8K. An earlier server start with the same switches and sources had filled its Triton cache.
 Its runs, on an empty Triton cache, are not reported: a few of SGLang's Triton kernels compiled
 during two of its three timed runs at concurrency 4. Median TPOT in ms, median of 3 runs; at each
-concurrency the TPOTs of the three runs differ by at most 0.4%. Output tokens/s per GPU: the median
+concurrency the TPOTs of the three runs differ by at most 0.5%. Output tokens/s per GPU: the median
 of the same 3 runs, over 8 GPUs. The measured checkout had the code of commit 26accf35 with older
 comments and docstrings.
 
@@ -493,8 +494,9 @@ comments and docstrings.
 
 GSM8K (sgl-eval 0.1.3, 200 examples, the settings above, 16 threads): 0.990. No baseline runs in
 this measurement. Version 1's table below is on the older build, so the two tables are not an A/B
-comparison. Meta's own numbers for its TLX stack use TPMOE, K2, Meta's monokernel at batch sizes
-1-8 and `--mem-fraction-static 0.86`, so they are not an A/B with this table either.
+comparison. Meta's own numbers for its TLX stack use TPMOE, K2, the `tlx.ops` monokernel of
+facebookexperimental/triton#5665 at batch sizes 1-8 and `--mem-fraction-static 0.86`, so they are
+not an A/B with this table either.
 
 ### Version 1 results
 
